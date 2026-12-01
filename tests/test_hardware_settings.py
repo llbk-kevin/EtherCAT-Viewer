@@ -31,6 +31,11 @@ class ConfiguredSlave(Slave):
     def _fprd(self,address,size,timeout):
         if 0x0810 <= address < 0x0818:
             return super()._fprd(address,size,timeout)
+        # 2498 对应 100 µs 时基，定时寄存器随 set_watchdog 的结果更新。
+        if address == 0x0400:
+            return (2498).to_bytes(size, "little")
+        if address == 0x0420:
+            return round(self.watchdog * 10).to_bytes(size, "little")
         return bytes(size)
 
 class ConfiguredMaster(Master):

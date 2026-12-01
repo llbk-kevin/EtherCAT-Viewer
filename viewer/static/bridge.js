@@ -91,6 +91,7 @@ class BridgePanel {
     this.field(group,"客户端自动重新接管",this.select([["yes","允许 · 先归零"],["no","等待再次授权"]],card.auto_reauthorize?"yes":"no",v=>card.auto_reauthorize=v==="yes"));
     this.field(group,"原版 AO 量程",this.select([["original","中瑞 0–3.3 V"],["bipolar","映射 −10 至 +10 V"]],card.ao_range,v=>card.ao_range=v),"原版码值 0 在双极性映射下是 −10 V；人工清零始终请求物理 0 V。扩展输出直接使用物理电压。");
     this.field(group,"采样策略",this.select([["hold","兼容保持 · 补点"],["native","真实采样 · 不补点"]],card.sampling,v=>card.sampling=v),"保持补点不会增加实际测量细节。采样能力与有效源速率见本卡运行详情。");
+    if(card.profile==="legacy")this.field(group,"源数据缺口",this.select([["pause","暂停，恢复后继续"],["strict","结束采集并断开控制连接"]],card.source_gap_policy||"pause",v=>card.source_gap_policy=v),"原版报文没有完整的时间缺口字段。暂停模式兼容旧客户端，但不能把恢复前后的数据解释为连续采样；严格模式只停止本卡，并按 TCP 失联策略处理输出。");
     this.field(group,"发送批量 / ms",this.input(card.send_ms,"number",v=>card.send_ms=v,5,1000));
     this.field(group,"积压上限 / ms",this.input(card.backlog_ms,"number",v=>card.backlog_ms=v,100,10000));
     if(card.profile==="extended")for(const kind of["ai","ao"]){

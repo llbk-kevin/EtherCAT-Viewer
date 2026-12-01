@@ -10,6 +10,7 @@ from .settings import Settings, BusSettings, bus_defaults
 from .settings import validate
 from .system import set_login
 from .console import console_message, log_stop
+from .requests import RequestLedger
 
 
 class BusJournal:
@@ -37,6 +38,8 @@ class BusManager:
         self.controller = None
         self.journal = Journal(data_root()/"logs"/"diagnostics")
         self.results = {}
+        self.http_requests = RequestLedger()
+        self.closing = False
         self.lock = asyncio.Lock()
         for bus in self.settings.data["buses"]:
             self.add_runtime(bus["id"])
@@ -50,8 +53,10 @@ class BusManager:
         return runtime
 
     def start_runtime(self, runtime):
+        if self.closing:
+            raise RuntimeError("管理服务正在退出，不能创建新的总线任务")
         self.tasks[runtime.settings.data["id"]] = [
-            asyncio.create_task(task()) for task in (runtime.pump,runtime.source_pump,runtime.supervise)
+            runtime.spawn_task(task(),task.__name__,critical=True) for task in (runtime.pump,runtime.source_pump,runtime.supervise)
         ]
 
     def start(self):
@@ -98,7 +103,7 @@ class BusManager:
         if self.controller == token:
             self.claim(None)
         if not self.clients:
-            asyncio.create_task(self.presence(False))
+            self.runtime().spawn_task(self.presence(False),"web-presence")
 
     def check_interface(self, bus_id, interface):
         for ident,runtime in self.runtimes.items():
@@ -138,7 +143,13 @@ class BusManager:
                 await self.close_runtime(bus_id)
                 data = deepcopy(self.settings.data)
                 data["buses"] = [b for b in data["buses"] if b["id"] != bus_id]
-                await asyncio.to_thread(self.settings.save,data,data["revision"])
+                try:
+                    await asyncio.to_thread(self.settings.save,data,data["revision"])
+                except Exception:
+                    replacement = self.add_runtime(bus_id)
+                    replacement.manual_lock = True
+                    self.start_runtime(replacement)
+                    raise
                 self.runtimes.pop(bus_id)
                 return dict(selected_bus_id=next(iter(self.runtimes)))
             if action == "bus_rename":
@@ -159,11 +170,19 @@ class BusManager:
             if action == "confirm_topology":
                 async with runtime.config_lock:
                     result = await runtime.bridge_request("confirm_topology",dict(fingerprint=args["fingerprint"]))
-                    candidate = result.pop("bus_config")
+                    confirmed = result.pop("bus_config")
                     current = runtime.settings.data
-                    for ident, profile in candidate["channels"].items():
-                        if ident in current["channels"]:
-                            profile["name"] = current["channels"][ident]["name"]
+                    # 扫描只拥有拓扑/接口，不能覆盖扫描期间新保存的卡、启动项或参数。
+                    candidate = deepcopy(current)
+                    candidate["topology"] = confirmed["topology"]
+                    candidate["hardware"]["interface"] = confirmed["hardware"]["interface"]
+                    valid_channels = {row["id"] for rows in candidate["topology"]["channels"].values() for row in rows}
+                    valid_modules = {row["id"] for row in candidate["topology"]["modules"]}
+                    valid_outputs = {row["id"] for row in candidate["topology"]["channels"]["ao"]}
+                    candidate["channels"] = {ident:profile for ident,profile in current["channels"].items() if ident in valid_channels}
+                    candidate["modules"] = {ident:profile for ident,profile in current["modules"].items() if ident in valid_modules}
+                    for kind,rules in candidate["faults"]["policies"].items():
+                        candidate["faults"]["policies"][kind] = {ident:rule for ident,rule in rules.items() if ident in valid_outputs}
                     saved = await asyncio.to_thread(runtime.settings.save,candidate,current["revision"])
                     runtime.status.update(result)
                     return dict(config=saved)
@@ -190,14 +209,17 @@ class BusManager:
                 raise
             finally:
                 self.runtimes.clear()
-                for bus in self.settings.data["buses"]:
-                    runtime = self.add_runtime(bus["id"])
-                    runtime.manual_lock = True
-                    self.start_runtime(runtime)
+                if not self.closing:
+                    for bus in self.settings.data["buses"]:
+                        runtime = self.add_runtime(bus["id"])
+                        runtime.manual_lock = True
+                        self.start_runtime(runtime)
             return self.settings.data
 
     async def close_runtime(self, bus_id):
         runtime = self.runtimes[bus_id]
+        runtime.task_health.closing = True
+        runtime.stopping = True
         runtime.stop.set()
         if runtime.operation_task:
             runtime.operation_task.cancel()
@@ -211,11 +233,18 @@ class BusManager:
             log_stop("worker_stop_timeout",bus_id=bus_id,worker_pid=runtime.worker.pid,zero="unknown")
             runtime.worker.terminate()
             await asyncio.to_thread(runtime.worker.join,.25)
-        for stamp,ident,generation in runtime.fault_clips:
-            self.journal.update(ident,generation,fragment_state="incomplete",
-                                after=runtime.history.query(stamp-5000,time.time()*1000,2000))
+        remaining = list(runtime.background_tasks)
+        for task in remaining:
+            task.cancel()
+        await asyncio.gather(*remaining,return_exceptions=True)
+        runtime.record_stop()
+        if runtime.csv_writer:
+            await asyncio.to_thread(runtime.csv_writer.close,2)
+        await asyncio.to_thread(runtime.fault_clips.finish)
 
     async def close(self):
         console_message("正在停止各条 EtherCAT 总线并确认零输出…")
+        self.closing = True
+        await self.http_requests.close()
         await asyncio.gather(*(self.close_runtime(i) for i in self.runtimes))
         await asyncio.to_thread(self.journal.close)
