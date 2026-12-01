@@ -2,7 +2,7 @@
 (function(root){
   const clone=value=>value==null?null:JSON.parse(JSON.stringify(value));
   const same=(a,b)=>JSON.stringify(a??null)===JSON.stringify(b??null);
-  function valueAt(config,path){let value=config;for(const key of path){value=Array.isArray(value)?value.find(c=>c.id===key):value?.[key];}return clone(value);}
+  function valueAt(config,path){let value=config;for(const key of path){value=Array.isArray(value)?(/^\d+$/.test(String(key))?value[Number(key)]:value.find(c=>c.id===key)):value?.[key];}return clone(value);}
   class DraftStore{
     constructor(config={}){this.config=config;this.entries=new Map();}
     entry(path,fallback=null){const key=path.join("/");if(!this.entries.has(key)){const base=valueAt(this.config,path);this.entries.set(key,{path:[...path],base,draft:base??clone(fallback),fallback:clone(fallback),dirty:false,conflict:false,serial:0});}return this.entries.get(key);}

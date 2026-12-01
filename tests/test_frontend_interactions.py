@@ -143,11 +143,11 @@ const {panel}=setup(),nodes=new Map();
 context.document={getElementById:id=>{if(!nodes.has(id))nodes.set(id,{});return nodes.get(id);}};
 let message='';panel.notify=text=>{message=text;};
 const select=version=>panel.importFile({target:{files:[{text:async()=>JSON.stringify({
-  version,hardware:{interface:'test'},bridge:{cards:[]}
+  version,buses:[],startup:{open_browser:true,minimized:false,login:false}
 })}]}});
-await select(3);assert.equal(panel.importDraft.version,3);assert.equal(nodes.get('import-preview').hidden,false);
+await select(4);assert.equal(panel.importDraft.version,4);assert.equal(nodes.get('import-preview').hidden,false);
 await select(2);assert.equal(panel.importDraft,null);assert.equal(nodes.get('import-preview').hidden,true);
-assert.match(message,/配置版本必须为 3/);
+assert.match(message,/配置版本必须为 4/);
 """)
 
 

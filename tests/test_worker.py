@@ -10,7 +10,12 @@ from viewer.hardware import signed_default
 from viewer.worker import LEASE_NS, Worker
 
 def worker():
-    return Worker(Queue(), Queue(), Queue(), mp.Array("q", 2), mp.Event())
+    from test_bridge import catalog
+    result = Worker(Queue(), Queue(), Queue(), mp.Array("q", 2), mp.Event())
+    result.channels = catalog()
+    result.values = [0.0] * len(result.channels["ao"])
+    result.confirmed = list(result.values)
+    return result
 
 @pytest.mark.parametrize("fault", ["wkc", "state"])
 def test_bus_fault_invalidates_sample_and_clears_nonzero_command(fault):

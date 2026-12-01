@@ -10,6 +10,7 @@ from .settings import Settings
 def main():
     parser = argparse.ArgumentParser(description="EtherCAT 零输出长测")
     parser.add_argument("--adapter-guid", required=True, help="所选物理有线网卡的 InterfaceGuid")
+    parser.add_argument("--bus-id", required=True, help="已确认拓扑的总线 ID")
     parser.add_argument("--seconds", type=int, default=180)
     args = parser.parse_args()
     duration = args.seconds
@@ -19,7 +20,10 @@ def main():
         guid = adapter_guid(args.adapter_guid)
     except ValueError as exc:
         parser.error(str(exc))
-    bus = Hardware(fr"\Device\NPF_{{{guid}}}")
+    configuration = next((b for b in Settings().data["buses"] if b["id"] == args.bus_id), None)
+    if configuration is None:
+        parser.error("总线 ID 不存在")
+    bus = Hardware(fr"\Device\NPF_{{{guid}}}", bus_id=args.bus_id, topology=configuration["topology"])
     intervals, roundtrips = [], []
     report = {"target_period_ms": 10, "duration_s": duration, "cycles": 0, "wkc_errors": 0}
     try:

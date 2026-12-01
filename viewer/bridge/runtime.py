@@ -34,8 +34,9 @@ class Card:
 
 
 class Bridge:
-    def __init__(self, request, critical):
+    def __init__(self, request, critical, bus_id="default"):
         self.request, self.critical = request, critical
+        self.bus_id = bus_id
         self.config, self.last_error = empty_config(), ""
         self.cards, self.servers = {}, []
         self.channels = {"ai": [], "ao": []}
@@ -57,7 +58,7 @@ class Bridge:
         self.fault_pending = False
 
     def log(self, message):
-        self.events.append(dict(time=time.time(), message=message))
+        self.events.append(dict(time=time.time(), bus_id=self.bus_id, message=message))
         console_message("TCP 桥接 · " + message)
         if self.event_callback:
             self.event_callback("control", "TCP 桥接 · " + message)
@@ -79,7 +80,7 @@ class Bridge:
     def make_preset(self, profile, status):
         if profile not in ("legacy", "extended") or not status.get("fingerprint"):
             raise ValueError("请先连接实机并选择有效模板")
-        return preset(status["channels"], status["fingerprint"], profile)
+        return preset(status["channels"], status["fingerprint"], profile, self.bus_id)
 
     def writable(self, config):
         permissions = config.get("ao_writable", [True]*len(config["ao"]))
@@ -88,8 +89,11 @@ class Bridge:
     async def start(self, status, card_id=None):
         if status.get("connection") != "OP" or not status.get("ready"):
             raise ValueError("请先连接实机并等待通信稳定")
+        if status.get("bus_id", self.bus_id) != self.bus_id:
+            raise ValueError("虚拟卡运行状态所属总线不匹配")
         self.channels = status["channels"]
-        config = validate_config(self.config, self.channels, status["fingerprint"], await asyncio.to_thread(local_addresses))
+        config = validate_config(self.config, self.channels, status["fingerprint"],
+                                 await asyncio.to_thread(local_addresses), self.bus_id)
         self.replace_config(config)
         selected = [c for c in config["cards"] if c["enabled"] and c["id"] not in self.cards and (card_id is None or c["id"] == card_id)]
         if not selected:
@@ -141,9 +145,9 @@ class Bridge:
         card.ever_authorized = False
         server = self.server_cards.pop(ident)
         server.close()
-        await server.wait_closed()
         self.servers.remove(server)
         await asyncio.gather(*(s.close("本卡停止发布",release=False) for s in tuple(card.sessions)),return_exceptions=True)
+        await server.wait_closed()
         if not self.suspended:
             await self.request("bridge_disable",dict(card=ident))
         self.cards.pop(ident,None)
@@ -170,12 +174,12 @@ class Bridge:
         self.active = False
         for server in self.servers:
             server.close()
+        sessions = [s for c in self.cards.values() for s in c.sessions]
+        await asyncio.gather(*(s.close(reason, release=False) for s in sessions), return_exceptions=True)
         for server in self.servers:
             await server.wait_closed()
         self.servers = []
         self.server_cards = {}
-        sessions = [s for c in self.cards.values() for s in c.sessions]
-        await asyncio.gather(*(s.close(reason, release=False) for s in sessions), return_exceptions=True)
         if was_active and not shutdown:
             try:
                 await self.request("bridge_stop", {})
@@ -211,6 +215,9 @@ class Bridge:
             await self.persist_callback(self.config, updates=updates)
 
     def feed(self, status, samples):
+        if status.get("bus_id", self.bus_id) != self.bus_id or any(
+                sample.get("bus_id", self.bus_id) != self.bus_id for sample in samples):
+            raise ValueError("桥接数据源所属总线不匹配")
         self.source_status = status
         if samples:
             self.latest_sample = samples[-1]
@@ -301,7 +308,7 @@ class Bridge:
                              self.source_status.get("wkc") == self.source_status.get("expected_wkc"))
                 outputs.append(volts(raw_voltage(actual[index])) if confirmed and index is not None
                                and index < len(actual) else None)
-            result.append(dict(id=config["id"], name=config["name"], profile=config["profile"],
+            result.append(dict(id=config["id"], bus_id=self.bus_id, name=config["name"], profile=config["profile"],
                                address=f"{config['host']}:{config['port']}", authorized=card.authorized,
                                controller=card.controller.peer if card.controller else None,
                                connections=len(card.sessions), error=card.last_error, physical_ao=outputs, ao_writable=config.get("ao_writable"),
@@ -314,7 +321,7 @@ class Bridge:
                       age_ms=(time.perf_counter_ns()-self.last_source_ns)/1e6 if self.last_source_ns else None,
                       interval_ms=self.latest_sample.get("interval_ms") if fresh else None,
                       roundtrip_ms=self.latest_sample.get("roundtrip_ms") if fresh else None)
-        return dict(active=self.active, suspended=self.suspended, last_error=self.last_error, cards=result, source=source,
+        return dict(bus_id=self.bus_id, active=self.active, suspended=self.suspended, last_error=self.last_error, cards=result, source=source,
                     native_hz=self.native_hz if fresh else None, events=list(self.events), config=self.config,
                     source_batch_ms=50, timestamp_source="host_pdo_exchange")
 
@@ -358,6 +365,15 @@ class Session:
         self.last_command = None
         self.last_stats = {}
         self.last_output = []
+        self.typed_channels = []
+        self.typed_rate = None
+        self.typed_next_ns = 0
+        self.typed_previous = None
+        self.typed_sequence = 0
+        self.typed_count = 0
+        self.typed_block = bytearray()
+        self.typed_first_ns = None
+        self.typed_last_flush = time.monotonic()
 
     @property
     def legacy(self):
@@ -471,7 +487,9 @@ class Session:
         self.card.last_error = reason
         self.bridge.log(f"{self.card.config['name']} {self.peer}：{reason}")
 
-    def stop_stream(self, discard=True):
+    def stop_stream(self, discard=True, stop_typed=True):
+        if stop_typed:
+            self.stop_typed_stream()
         if self.sampler:
             self.last_stats = dict(logical_samples=self.sampler.generated, held=self.sampler.held,
                                    sources=self.sampler.sources, clipped=self.sampler.clipped)
@@ -492,7 +510,9 @@ class Session:
 
     def summary(self):
         sampler = self.sampler
-        return dict(peer=self.peer, controller=self.owner, streaming=sampler is not None,
+        return dict(peer=self.peer, controller=self.owner, streaming=sampler is not None or bool(self.typed_channels),
+                    typed_channels=list(self.typed_channels), typed_rate_hz=self.typed_rate,
+                    typed_samples=self.typed_count,
                     rate_hz=sampler.rate if sampler else None,
                     logical_samples=sampler.generated if sampler else self.last_stats.get("logical_samples", 0),
                     held=sampler.held if sampler else self.last_stats.get("held", 0),
@@ -503,10 +523,13 @@ class Session:
                     latency_ms=getattr(self, "latency_ms", None))
 
     def capabilities(self):
-        return dict(card=self.card.config, channels=self.bridge.channels,
+        return dict(card=self.card.config, bus_id=self.bridge.bus_id, channels=self.bridge.channels,
+                    typed_channels=[c for c in self.bridge.channels.get("typed", [])
+                                    if c["id"] in self.card.config.get("typed", [])],
+                    typed_encoding="json-native-number", typed_policy="native", typed_writable=False,
                     timestamp_source="host_pdo_exchange", target_period_ms=self.bridge.source_status.get("period_ms", 10),
-                    native_hz=self.bridge.native_hz, supported=["adc", "dc", "table_wave", "range", "info"],
-                    unsupported=["pwm", "dio", "counter", "uart", "trigger", "external_clock", "network_write"],
+                    native_hz=self.bridge.native_hz, supported=["adc", "dc", "table_wave", "range", "info", "typed_read"],
+                    unsupported=["pwm", "dio", "counter_write", "uart", "trigger", "external_clock", "network_write"],
                     source_batch_ms=50, max_payload=p.MAX_PAYLOAD, max_clients=32)
 
     async def send_status(self):
@@ -535,7 +558,7 @@ class Session:
             raise ValueError("至少选择一个输入通道")
         sampler = Sampler(mappings, rate, self.card.config["sampling"], 5 if self.range == 1 else 10,
                           1000/self.bridge.source_status.get("period_ms", 10))
-        self.stop_stream()
+        self.stop_stream(stop_typed=False)
         self.sampler = sampler
         self.stream_started_ns = time.perf_counter_ns()
         self.stream_channels = virtual_channels
@@ -551,7 +574,10 @@ class Session:
         self.paused = True
 
     def feed(self, samples):
-        if self.failed or not self.sampler:
+        if self.failed:
+            return
+        self.feed_typed(samples)
+        if not self.sampler:
             return
         for sample in samples:
             if self.sampler is None:
@@ -579,12 +605,13 @@ class Session:
                         self.sent_samples += 720 // len(self.stream_channels)
                         if self.frame_limit and self.sent_frames >= self.frame_limit:
                             self.flush()
-                            self.stop_stream(discard=False)
+                            self.stop_stream(discard=False, stop_typed=False)
                             break
                 else:
                     meta["engineering"] = [sample.get("engineering", [])[self.bridge.index("ai", self.card.config["ai"][ch])] if self.card.config["ai"][ch] and self.bridge.index("ai", self.card.config["ai"][ch]) < len(sample.get("engineering", [])) else None for ch in self.stream_channels]
                     meta["channel_profiles"] = {ident:self.bridge.source_status.get("channel_profiles",{}).get(ident,{}) for ident in self.card.config["ai"] if ident}
-                    meta.update(sample_count=count, channel_count=len(self.stream_channels),
+                    meta.update(bus_id=self.bridge.bus_id,
+                                sample_count=count, channel_count=len(self.stream_channels),
                                 channels=self.stream_channels, encoding="i16le", sequence=self.sent_frames+1)
                     if not self.block:
                         self.buffer_first_ns = meta["logical_start_ns"]
@@ -593,7 +620,7 @@ class Session:
                     self.sent_samples += count
                     if self.frame_limit and self.sent_frames >= self.frame_limit:
                         self.flush()
-                        self.stop_stream(discard=False)
+                        self.stop_stream(discard=False, stop_typed=False)
                         break
                 if len(self.block) > 512*1024:
                     self.flush()
@@ -607,6 +634,109 @@ class Session:
             self.buffer_first_ns = None
             self.block.clear()
         self.last_flush = time.monotonic()
+
+    def start_typed_stream(self, channels, rate=None):
+        if self.legacy:
+            raise ValueError("类型化采集需要扩展协议")
+        allowed = set(self.card.config.get("typed", []))
+        available = {channel["id"] for channel in self.bridge.channels.get("typed", [])}
+        if (not isinstance(channels, list) or not channels or
+                any(not isinstance(ident, str) for ident in channels) or
+                len(set(channels)) != len(channels) or not set(channels) <= allowed & available):
+            raise ValueError("类型化采集通道必须属于本卡已映射的本总线通道")
+        target_rate = 1000/self.bridge.source_status.get("period_ms", 10)
+        rate = target_rate if rate is None else rate
+        if type(rate) not in (int, float) or not math.isfinite(rate) or not 0 < rate <= target_rate:
+            raise ValueError(f"类型化采集速率必须大于 0 且不超过当前 PDO 目标更新率 {target_rate:g} Hz")
+        self.stop_typed_stream()
+        self.typed_channels = list(channels)
+        self.typed_rate = rate
+        self.typed_next_ns = time.perf_counter_ns()
+        self.typed_sequence = self.typed_count = 0
+        self.typed_last_flush = time.monotonic()
+
+    def stop_typed_stream(self):
+        self.typed_channels = []
+        self.typed_rate = None
+        self.typed_previous = None
+        self.typed_block.clear()
+        self.typed_first_ns = None
+        retained = []
+        while not self.queue.empty():
+            entry = self.queue.get_nowait()
+            if entry[2] == "typed":
+                self.queued_bytes -= len(entry[1])
+            else:
+                retained.append(entry)
+        for entry in retained:
+            self.queue.put_nowait(entry)
+
+    def feed_typed(self, samples):
+        if not self.typed_channels:
+            return
+        descriptors = {c["id"]:c for c in self.bridge.channels.get("typed", [])}
+        for sample in samples:
+            stamp = Sampler.stamp(sample)
+            if sample.get("bus_id", self.bridge.bus_id) != self.bridge.bus_id:
+                raise ValueError("类型化源样本总线不匹配")
+            if sample.get("health") == "TOLERATING":
+                self.typed_previous = None
+                self.typed_block.clear()
+                self.typed_first_ns = None
+                continue
+            if self.typed_previous is not None:
+                previous_session, previous_seq, previous_stamp = self.typed_previous
+                freshness_ns = max(100_000_000, self.bridge.source_status.get("period_ms", 10)*3_000_000)
+                if (sample["session"] != previous_session or sample["seq"] != previous_seq+1 or
+                        stamp <= previous_stamp or stamp-previous_stamp > freshness_ns):
+                    raise ValueError("类型化源样本连接代次、序号或时间中断")
+            self.typed_previous = (sample["session"], sample["seq"], stamp)
+            if stamp < self.typed_next_ns:
+                continue
+            period_ns = 1_000_000_000/self.typed_rate
+            self.typed_next_ns += (math.floor((stamp-self.typed_next_ns)/period_ns)+1)*period_ns
+            actual = {value["id"]:value for value in sample.get("typed", [])}
+            values = []
+            for ident in self.typed_channels:
+                descriptor = descriptors[ident]
+                source = actual.get(ident, {})
+                value = source.get("value")
+                valid = bool(source.get("valid")) and type(value) in (int, float) and math.isfinite(value)
+                row = dict(id=ident, kind=descriptor["kind"], unit=source.get("unit", descriptor["unit"]),
+                           module_id=descriptor.get("module_id"), station_id=descriptor.get("station_id"),
+                           value=value if valid else None, valid=valid,
+                           raw=source.get("raw"), flags=source.get("flags", {}), mapped=bool(source))
+                if "width" in source:
+                    row["width"] = source["width"]
+                for field in ("period_ns", "frequency_hz"):
+                    if field in source:
+                        measurement = source[field]
+                        row[field] = measurement if valid and type(measurement) in (int, float) and math.isfinite(measurement) else None
+                values.append(row)
+            self.typed_sequence += 1
+            self.typed_count += 1
+            packet = p.extended_json(p.TYPED_DATA, dict(
+                bus_id=self.bridge.bus_id, card_id=self.card.config["id"], sequence=self.typed_sequence,
+                source_sequence=sample["seq"], session=sample["session"],
+                connection_epoch=sample.get("connection_epoch"),
+                host_send_ns=sample.get("host_send_ns", sample["time_ns"]),
+                host_return_ns=sample.get("host_return_ns"), timestamp_source="host_pdo_exchange",
+                policy="native", held=False, values=values))
+            if not self.typed_block:
+                self.typed_first_ns = stamp
+            self.typed_block.extend(packet)
+            if len(self.typed_block) >= 512*1024:
+                self.flush_typed()
+        if time.monotonic()-self.typed_last_flush >= self.card.config["send_ms"]/1000:
+            self.flush_typed()
+
+    def flush_typed(self):
+        if self.typed_block:
+            self.latency_ms = max(0, (time.perf_counter_ns()-self.typed_first_ns)/1e6)
+            self.enqueue(bytes(self.typed_block), "typed")
+            self.typed_block.clear()
+            self.typed_first_ns = None
+        self.typed_last_flush = time.monotonic()
 
     def output_indices(self, channels):
         indices = []
@@ -775,6 +905,10 @@ class Session:
                                   args.get("rate_hz", 100), frames)
             elif opcode == p.STOP:
                 self.stop_stream()
+            elif opcode == p.TYPED_START:
+                self.start_typed_stream(args.get("channels", self.card.config.get("typed", [])), args.get("rate_hz"))
+            elif opcode == p.TYPED_STOP:
+                self.stop_typed_stream()
             elif opcode == p.OUTPUT:
                 await self.dc(args["channels"], args["volts"])
             elif opcode == p.WAVE:

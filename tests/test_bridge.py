@@ -41,11 +41,13 @@ def test_topology_multiple_modules_and_channel_identity():
     validate_topology(slaves)
     channels, signature = channel_catalog(slaves)
     assert len(channels["ai"]) == len(channels["ao"]) == 8
-    assert channels["ai"][0]["id"] == "s3:EL3104:AI1"
+    first = channels["ai"][0]
+    assert first["id"] == first["module_id"]+":AI1"
+    assert first["slave_position"] == 3 and first["module"] == "EL3104"
     slaves[-1].rev = 2
     assert channel_catalog(slaves)[1] != signature
     slaves[-1].id = 123
-    with pytest.raises(ValueError, match="不支持"):
+    with pytest.raises(ValueError, match="未支持"):
         validate_topology(slaves)
 
 
@@ -177,6 +179,12 @@ class FakeBus:
 def make_worker():
     worker = Worker(Queue(), Queue(), Queue(), mp.Array("q", 2), mp.Event())
     worker.channels = catalog()
+    worker.settings["id"] = "default"
+    worker.settings["topology"].update(channels=worker.channels, fingerprint="signature", confirmed=True)
+    from viewer.settings import validate_bus
+    worker.settings = validate_bus(worker.settings)
+    worker.topology = copy.deepcopy(worker.settings["topology"])
+    worker.channels = worker.topology["channels"]
     worker.bus = FakeBus(worker.channels)
     worker.values = [0.]*4
     worker.mapping = {"fingerprint": "signature"}
@@ -188,7 +196,7 @@ def make_worker():
 def apply(worker, action, **args):
     now = time.perf_counter_ns()
     worker.lease[:] = [1, now]
-    worker.command(dict(id="command", action=action, args=args, owner=1), now)
+    worker.command(dict(id="command", action=action, args=dict(args, internal=True), owner=1), now)
     worker.cycle(time.perf_counter_ns())
     return worker.events.get_nowait()
 
@@ -462,16 +470,20 @@ def test_slow_sender_timeout_revokes_only_its_card(monkeypatch):
 def test_saved_range_and_divider_survive_new_runtime(tmp_path, monkeypatch):
     from viewer.bridge.runtime import Card, Session
     from viewer.server import Service
-    from viewer.settings import Settings
+    from viewer.settings import Settings, BusSettings, bus_defaults, stored_bus
 
     async def check():
         monkeypatch.setattr("viewer.settings.settings_path", lambda: tmp_path/"settings.json")
         _, manager, feeder = await fixture_bridge(monkeypatch)
         service = Service.__new__(Service)
-        service.settings = Settings()
+        store = Settings()
+        data = bus_defaults("default")
+        data["topology"].update(channels=manager.channels, fingerprint="signature", confirmed=True)
+        data["bridge"] = manager.config
+        store.save(dict(store.data, buses=[stored_bus(data)]), 0)
+        service.settings = BusSettings(store, "default")
         service.config_lock = asyncio.Lock()
         service.bridge = manager
-        service.settings.save(dict(service.settings.data, bridge=manager.config), 0)
         manager.persist_callback = service.persist_bridge
         card = next(iter(manager.cards.values()))
         reader, writer = await asyncio.open_connection("127.0.0.1", card.config["port"])
@@ -485,7 +497,7 @@ def test_saved_range_and_divider_survive_new_runtime(tmp_path, monkeypatch):
             loaded = Settings()
             assert not loaded.error and loaded.data["revision"] == 3
             replacement = Bridge(manager.request, manager.critical)
-            replacement.replace_config(loaded.data["bridge"])
+            replacement.replace_config(BusSettings(loaded,"default").data["bridge"])
             peer = SimpleNamespace(get_extra_info=lambda _name: ("127.0.0.1", 1234))
             resumed = Session(replacement, Card(replacement.config["cards"][0]), None, peer)
             assert (resumed.range, resumed.divider) == (1, 32500)
@@ -569,4 +581,5 @@ def test_output_only_fault_keeps_empty_input_vectors_and_csv_width():
     worker.bus.close = lambda: False
     sample = worker.cycle(time.perf_counter_ns())
     assert sample["raw"] == sample["ai"] == sample["valid"] == sample["flags"] == []
-    assert len(next(csv.reader(io.StringIO(csv_rows([sample]))))) == 19
+    row = next(csv.reader(io.StringIO(csv_rows([sample]))))
+    assert len(row) == 21 and row[-2:] == ["default", "[]"]

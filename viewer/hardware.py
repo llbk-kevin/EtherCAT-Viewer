@@ -6,7 +6,9 @@ import time
 from uuid import UUID
 
 from .paths import powershell_path
-from .pdo import Mapping, read_int, read_mapping, raw_voltage, volts
+from .pdo import Mapping, Entry, read_int, read_mapping, raw_voltage, volts
+from .topology import PRODUCTS, discover
+from .drivers.typed import TemperatureCodec, EncoderCodec
 
 EXPECTED = [(0x044C2C52, "EK1100"), (0x0C203052, "EL3104"), (0x10263052, "EL4134")]
 INIT, PREOP, SAFEOP, OP = 1, 2, 4, 8
@@ -123,30 +125,18 @@ class BusLock:
             self.handle = None
 
 def validate_topology(slaves):
-    if len(slaves) < 2 or (slaves[0].man, slaves[0].id) != (2, EXPECTED[0][0]):
-        raise ValueError("从站链必须以 EK1100 开始，并至少包含一个支持的 IO 模块")
-    for position, slave in enumerate(slaves[1:], 2):
-        if slave.man != 2 or slave.id not in (EXPECTED[1][0], EXPECTED[2][0]):
-            raise ValueError(f"从站 {position} 不支持：{slave.name} / 0x{slave.id:08X}")
+    topology = discover(slaves)
+    if topology["issues"]:
+        raise ValueError("；".join(topology["issues"]))
 
 
 def channel_catalog(slaves):
-    import hashlib
-    signature = [(i, s.man, s.id, s.rev) for i, s in enumerate(slaves, 1)]
-    channels = {"ai": [], "ao": []}
-    for position, slave in enumerate(slaves[1:], 2):
-        kind = "ai" if slave.id == EXPECTED[1][0] else "ao"
-        model = "EL3104" if kind == "ai" else "EL4134"
-        for ch in range(1, 5):
-            channels[kind].append(dict(id=f"s{position}:{model}:{kind.upper()}{ch}",
-                                      label=f"从站 {position} · {model} · {kind.upper()}{ch}",
-                                      slave_position=position, module=model, channel=ch))
-    fingerprint = hashlib.sha256(json.dumps(signature).encode()).hexdigest()
-    return channels, fingerprint
+    topology = discover(slaves)
+    return topology["channels"], topology["fingerprint"]
 
 
 class Hardware:
-    def __init__(self, ifname):
+    def __init__(self, ifname, bus_id="", topology=None):
         adapter = check_adapter(ifname)
         self.master = load_driver().Master()
         self.opened = self.output_ready = False
@@ -154,6 +144,10 @@ class Hardware:
         self.channels = {"ai": [], "ao": []}
         self.fingerprint = ""
         self.ai_modules, self.ao_modules = [], []
+        self.typed_modules = []
+        self.typed_samples = []
+        self.topology = None
+        self.bus_id = bus_id
         self.expected = self.watchdog = None
         self.bus_lock = BusLock(adapter["guid"])
         try:
@@ -161,13 +155,34 @@ class Hardware:
             self.opened = True
             self.master.config_init()
             self.devices = identities(self.master)
-            validate_topology(self.master.slaves)
-            self.channels, self.fingerprint = channel_catalog(self.master.slaves)
-            for slave in self.master.slaves[1:]:
-                (self.ai_modules if slave.id == EXPECTED[1][0] else self.ao_modules).append([slave, None])
+            self.topology = discover(self.master.slaves, bus_id, topology, inspect=True)
+            self.channels = self.topology["channels"]
+            self.fingerprint = self.topology["fingerprint"]
+            self.refresh_devices()
+            for slave, module in zip(self.master.slaves, self.topology["modules"]):
+                if module["kind"] == "ai":
+                    self.ai_modules.append([slave, None])
+                elif module["kind"] == "ao":
+                    self.ao_modules.append([slave, None])
+                elif module["kind"] in ("counter", "temperature"):
+                    self.typed_modules.append([slave, module, None])
         except Exception:
             self.close()
             raise
+
+    def refresh_devices(self):
+        self.devices = identities(self.master)
+        for device, module in zip(self.devices, self.topology["modules"]):
+            device.update({key:module[key] for key in ("module_id","station_id","station_index","slot","position","slave_position","kind","label")})
+        self.topology["devices"] = self.devices
+        return self.devices
+
+    def module_id(self, slave):
+        position = self.master.slaves.index(slave)+1
+        if getattr(self,"topology",None):
+            return self.topology["modules"][position-1]["id"]
+        matches = [c for kind in ("ai","ao","typed") for c in self.channels.get(kind,[]) if c["slave_position"] == position]
+        return matches[0]["module_id"] if matches else f"s{position}:{slave.name}"
 
     @staticmethod
     def dc_parameters(slave):
@@ -180,6 +195,10 @@ class Hardware:
         raise ValueError(f"{slave.name} Revision 0x{slave.rev:08X} 的 DC ESI 参数尚未核对；请选择帧同步或自由运行")
 
     def configure(self, configuration=None):
+        if getattr(self,"topology",None):
+            saved = (configuration or {}).get("topology",{})
+            if self.topology["issues"] or not saved.get("confirmed") or saved.get("fingerprint") != self.fingerprint:
+                raise ValueError("请先确认当前扫描拓扑和受影响映射")
         self.configuration = configuration
         self.zero_values = [0.0] * len(self.channels["ao"])
         self.hardware_details = []
@@ -196,6 +215,7 @@ class Hardware:
                 pending.append((pair, output, read_mapping(slave, 0x1C12 if output else 0x1C13)))
         if configuration is not None:
             self.apply_configuration(configuration)
+        typed_pending = self.configure_typed(configuration or {})
         self.master.manual_state_change = 1
         self.master.config_map()
         sm_details = []
@@ -212,6 +232,15 @@ class Hardware:
             sm_details.append({"original": sm[4], "active": slave._fprd(0x0814, 1, 2000)[0]})
         for pair, output, entries in pending:
             pair[1] = Mapping(entries, len(pair[0].output if output else pair[0].input), output)
+        for pair, inputs, outputs, options in typed_pending:
+            slave,module,_ = pair
+            if module["kind"] == "counter":
+                codec = EncoderCodec(inputs,len(slave.input),outputs,len(slave.output))
+                codec.scaling = options
+                slave.output = codec.output()
+            else:
+                codec = TemperatureCodec(inputs,len(slave.input),options)
+            pair[2] = codec
         self.output_ready = True
         self.mapping = dict(ai=[m.describe() for _, m in self.ai_modules],
                             ao=[m.describe() for _, m in self.ao_modules],
@@ -220,7 +249,7 @@ class Hardware:
         for slave, _ in self.ao_modules:
             from .settings import module_settings
             position = self.master.slaves.index(slave)+1
-            target = module_settings(configuration,position,slave.name).get("watchdog_ms",600) if configuration else 100
+            target = configuration.get("modules",{}).get(self.module_id(slave),{}).get("watchdog_ms",600) if configuration else 100
             value = slave.get_watchdog("processdata")
             if abs(value-target) > 1:
                 slave.set_watchdog("processdata", target)
@@ -230,6 +259,8 @@ class Hardware:
             watchdogs.append(value)
         self.watchdog = max(watchdogs) if watchdogs else None
         self.mapping["watchdogs_ms"] = watchdogs
+        for slave,module,codec in getattr(self,"typed_modules",[]):
+            self.hardware_details.append(dict(id=module["id"],position=module["position"],name=module["name"],kind=module["kind"],sync_mode=0,supported_modes=1))
         self.expected = self.master.expected_wkc
         if self.expected <= 0:
             raise RuntimeError("PDO 预期 WKC 无效")
@@ -242,7 +273,7 @@ class Hardware:
                     shift, sync1 = self.dc_parameters(slave)
                     slave.dc_sync(True, configuration["hardware"]["period_ms"]*1000000, shift, sync1)
                     detail["dc"] = dict(sync0_shift_ns=shift, sync1_delta_ns=sync1, cycle_ns=configuration["hardware"]["period_ms"]*1000000)
-        self.parameter_values, self.parameter_modes = {}, {}
+        self.parameter_values, self.parameter_modes = dict(self.typed_parameter_values), {}
         self.parameter_poll_start()
         self.master.state = SAFEOP
         self.master.write_state()
@@ -307,7 +338,7 @@ class Hardware:
         for kind, modules in (("ai", self.ai_modules), ("ao", self.ao_modules)):
             for module_index, (slave, _) in enumerate(modules):
                 position = self.master.slaves.index(slave)+1
-                module = module_settings(configuration,position,slave.name)
+                module = configuration.get("modules",{}).get(self.module_id(slave),{})
                 selection = module.get("filter","current")
                 parameter = 0x1C33 if kind == "ai" else 0x1C32
                 supported = read_int(slave, parameter, 4, 2)
@@ -334,7 +365,7 @@ class Hardware:
                 elif kind == "ai" and selection != "current":
                     self.set_filter(slave, selection, checked_write)
                     mode = read_int(slave, parameter, 1, 2)
-                detail = dict(id=f"s{position}:{slave.name}",position=position,name=slave.name, kind=kind, sync_mode=mode, supported_modes=supported,
+                detail = dict(id=self.module_id(slave),position=position,name=slave.name, kind=kind, sync_mode=mode, supported_modes=supported,
                               minimum_cycle_ns=minimum)
                 if kind == "ai":
                     detail.update(filter_enabled=read_int(slave, 0x8000, 6, 1), filter_index=read_int(slave, 0x8000, 0x15, 2))
@@ -361,6 +392,91 @@ class Hardware:
             index = 0 if selection == "fir50" else 1 if selection == "fir60" else int(selection[3:])+1
             checked_write(slave, 0x8000, 0x15, index, 2)
             checked_write(slave, 0x8000, 6, 1, 1)
+
+    def configure_typed(self, configuration):
+        pending = []
+        self.typed_parameter_values = {}
+        for pair in getattr(self, "typed_modules", []):
+            slave, module, _ = pair
+            revision = slave.rev >> 16
+            supported = (16,20) if module["kind"] == "counter" else (22,)
+            if revision not in supported:
+                raise ValueError(f"{slave.name} Revision {revision} 的参数尚未核对")
+            options = configuration.get("modules",{}).get(module["id"],{})
+            def write(index, sub, value, size):
+                slave.sdo_write(index,sub,int(value).to_bytes(size,"little"))
+                if read_int(slave,index,sub,size) != value:
+                    raise ValueError(f"{slave.name} 参数 {index:04X}:{sub:02X} 回读不一致")
+            inputs = read_mapping(slave,0x1C13)
+            outputs = read_mapping(slave,0x1C12) if module["kind"] == "counter" else []
+            # 新类型使用各自明确支持的自由运行模式，电压模块的全局同步选择不扩散到此处。
+            slave.dc_sync(False,0)
+            if module["kind"] == "counter":
+                write(0x1C32,1,0,2)
+                write(0x1C33,1,0,2)
+                modes = options.get("counter_modes",["encoder","encoder"])
+                scaling = []
+                for i in range(2):
+                    write(0x8000+16*i,3,int(modes[i] == "counter"),1)
+                    if read_int(slave,0x8000+16*i,10,1):
+                        raise ValueError("EL5152 启用了微增量，当前驱动需要关闭微增量后核对")
+                    scale = dict(period_ns=read_int(slave,0x8000+16*i,0x14,2),frequency=read_int(slave,0x8000+16*i,0x13,2))
+                    if not scale["frequency"] or not scale["period_ns"]:
+                        raise ValueError("EL5152 周期或频率比例无效")
+                    scaling.append(scale)
+                self.typed_parameter_values[f"modules/{module['id']}/counter_modes"] = list(modes)
+                pending.append((pair,inputs,outputs,scaling))
+            else:
+                write(0x1C33,1,0,2)
+                sensors, wires = options.get("sensor_types",[0,0]),options.get("wire_modes",[0,0])
+                presentations = []
+                for i in range(2):
+                    index = 0x8000+16*i
+                    if read_int(slave,index,1,1) or read_int(slave,index,5,1) or read_int(slave,index,10,1):
+                        raise ValueError("EL3202 用户缩放、Siemens 编码或用户校准已启用，需要先核对")
+                    presentation = read_int(slave,index,2,1)
+                    if presentation not in (0,1,2):
+                        raise ValueError("EL3202 数值表示方式不受支持")
+                    presentations.append(presentation)
+                    write(index,0x19,sensors[i],2)
+                    write(index,0x1A,wires[i],2)
+                    write(index,6,1,1)
+                write(0x8000,0x15,options.get("filter",0),2)
+                for key,value in (("sensor_types",sensors),("wire_modes",wires),("filter",options.get("filter",0))):
+                    self.typed_parameter_values[f"modules/{module['id']}/{key}"] = value
+                pending.append((pair,inputs,outputs,presentations))
+        return pending
+
+    def read_typed(self):
+        self.typed_samples = []
+        acknowledged = getattr(self,"last_wkc",None) == self.expected
+        for slave,module,codec in getattr(self,"typed_modules",[]):
+            values = codec.decode(slave.input,acknowledged) if module["kind"] == "counter" else codec.decode(slave.input)
+            channels = [c for c in self.channels["typed"] if c["module_id"] == module["id"]]
+            for channel,value in zip(channels,values):
+                if not acknowledged:
+                    value.update(value=None,valid=False)
+                self.typed_samples.append(dict(id=channel["id"],channel_id=channel["id"],**value))
+
+    def request_counter(self, channel_id, value):
+        channel = next((c for c in self.channels.get("typed",[]) if c["id"] == channel_id and c["kind"] == "counter"),None)
+        if channel is None:
+            raise ValueError("找不到已配置的计数通道")
+        pair = next(p for p in self.typed_modules if p[1]["id"] == channel["module_id"])
+        pair[2].request(channel["channel"]-1,value)
+
+    def counter_status(self):
+        result = {}
+        for slave,module,codec in getattr(self,"typed_modules",[]):
+            if module["kind"] == "counter" and codec:
+                for index,status in codec.results.items():
+                    result[f"{module['id']}:CNT{index+1}"] = dict(status)
+        return result
+
+    def cancel_counters(self, reason):
+        for slave,module,codec in getattr(self,"typed_modules",[]):
+            if module["kind"] == "counter" and codec:
+                codec.cancel(reason)
 
     def diagnostic_snapshot(self):
         import time
@@ -416,7 +532,7 @@ class Hardware:
         for slave, _ in self.ai_modules + self.ao_modules:
             position = positions[id(slave)]
             kind = "ai" if slave.id == EXPECTED[1][0] else "ao"
-            ident = f"s{position}:{slave.name}"
+            ident = self.module_id(slave)
             self.parameter_modes.setdefault(ident,None)
             jobs.append(("sync", slave, ident, kind, None))
             if kind == "ai":
@@ -425,6 +541,10 @@ class Hardware:
                 jobs.append(("watchdog", slave, ident, kind, None))
                 for index in range(4):
                     jobs.append(("policy", slave, ident, kind, index))
+        for slave,module,_ in getattr(self,"typed_modules",[]):
+            fields = ["counter_modes"] if module["kind"] == "counter" else ["sensor_types","wire_modes","rtd_filter"]
+            for field in fields:
+                jobs.append((field,slave,module["id"],module["kind"],None))
         self.parameter_jobs = iter(jobs)
         self.parameter_polling = True
 
@@ -444,9 +564,18 @@ class Hardware:
             path = "modules/"+ident+"/watchdog_ms"
         if field == "policy":
             path = f"faults/policies/bus/{ident}:AO{index+1}"
+        if kind in ("counter","temperature"):
+            path = "modules/"+ident+"/"+("filter" if field == "rtd_filter" else field)
         value, error = None, None
         try:
-            if field == "sync":
+            if field == "counter_modes":
+                value = ["counter" if read_int(slave,0x8000+16*i,3,1) else "encoder" for i in range(2)]
+            elif field in ("sensor_types","wire_modes"):
+                sub = 0x19 if field == "sensor_types" else 0x1A
+                value = [read_int(slave,0x8000+16*i,sub,2) for i in range(2)]
+            elif field == "rtd_filter":
+                value = read_int(slave,0x8000,0x15,2)
+            elif field == "sync":
                 parameter = 0x1C33 if kind == "ai" else 0x1C32
                 raw = read_int(slave, parameter, 1, 2)
                 value = {0:"freerun",1:"sm",2:"dc",3:"dc"}.get(raw)
@@ -493,16 +622,20 @@ class Hardware:
             raise ValueError("输出通道数量不匹配")
         for i, (slave, mapping) in enumerate(self.ao_modules):
             slave.output = mapping.encode(values[i*4:i*4+4])
+        for slave,module,codec in getattr(self,"typed_modules",[]):
+            if module["kind"] == "counter":
+                slave.output = codec.output()
         self.last_send_ns = time.perf_counter_ns()
         self.master.send_processdata()
         try:
-            return self.master.receive_processdata((getattr(self, "configuration", None) or {}).get("hardware", {}).get("receive_timeout_us", 2000))
+            self.last_wkc = self.master.receive_processdata((getattr(self, "configuration", None) or {}).get("hardware", {}).get("receive_timeout_us", 2000))
+            return self.last_wkc
         finally:
             self.last_receive_ns = time.perf_counter_ns()
 
     def check_op(self):
         self.master.read_state()
-        self.devices = identities(self.master)
+        self.devices = self.refresh_devices() if getattr(self,"topology",None) else identities(self.master)
         return all(s.state == OP and s.al_status == 0 for s in self.master.slaves)
 
     def read(self):
@@ -511,10 +644,12 @@ class Hardware:
             r, f = mapping.decode(slave.input)
             raw.extend(r)
             flags.extend(f)
+        self.read_typed()
         return raw, flags
 
     def close(self, safe=True):
         zero_ack = False
+        self.cancel_counters("连接关闭，计数预置已撤销")
         try:
             if not self.opened:
                 return False

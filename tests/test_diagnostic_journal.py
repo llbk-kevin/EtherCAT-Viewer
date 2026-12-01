@@ -177,7 +177,7 @@ def test_event_api_lazy_details_and_manager_only_clear(tmp_path):
                               controller="manager",command_results={},fault_clips=[(1,"old","old")],
                               heartbeat=lambda:None,status_for=lambda _token:dict(connection="OP",targets=[0]*4))
     def request(token):
-        return Request(dict(type="http",app=SimpleNamespace(state=SimpleNamespace(service=service)),
+        return Request(dict(type="http",query_string=b"",app=SimpleNamespace(state=SimpleNamespace(service=service)),
                             headers=[(b"host",b"127.0.0.1"),(b"origin",b"http://127.0.0.1"),
                                      (b"x-viewer-session",token.encode())]))
     async def exercise():

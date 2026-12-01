@@ -13,9 +13,73 @@ for(const box of document.querySelectorAll("[data-icon]"))box.replaceChildren(ui
 function infoButton(help){const b=document.createElement("button");b.type="button";b.className="info";b.textContent="i";b.dataset.help=help;b.setAttribute("aria-label","查看说明");return b;}
 for(const button of document.querySelectorAll(".info[data-help]")){const text=button.parentElement.textContent.replace(/\s*i\s*$/,"").trim();button.setAttribute("aria-label","查看"+text+"说明");}
 function moduleIdentity(position,name){return "s"+position+":"+name;}
+const modulePresentation={
+  EK1100:{image:"ek1100.png",description:"EtherCAT 耦合器"},
+  EL3104:{image:"el3104.png",description:"4 路电压输入"},
+  EL4134:{image:"el4134.png",description:"4 路电压输出"},
+  EL5152:{image:"el5152.png",description:"2 路增量编码器 / 计数输入"},
+  EL3202:{image:"el3202.png",description:"2 路热电阻温度输入"}
+};
 function modulePicture(name){
-  if(!["EK1100","EL3104","EL4134"].includes(name))return uiIcon("rack");
-  const image=document.createElement("img");image.className="module-picture";image.src="/static/images/modules/"+name.toLowerCase()+".png";image.alt=name+" 产品图";return image;
+  const fallback=()=>{const box=document.createElement("span");box.className="module-picture picture-fallback";box.textContent="暂无产品图";return box;};
+  const file=modulePresentation[name]?.image;
+  if(!file)return fallback();
+  const image=document.createElement("img");image.className="module-picture";image.alt=name+" 产品图";
+  image.onerror=()=>image.replaceWith(fallback());
+  image.src="/static/images/modules/"+file;return image;
+}
+function channelDisplayName(source,profiles={}){
+  const name=profiles?.[source.id]?.name;
+  if(name)return name;
+  const kind={counter:"计数 ",temperature:"温度 ",frequency:"频率 ",period:"脉冲周期 ",ai:"AI",ao:"AO"}[source.kind];
+  return kind?kind+source.channel:source.label||source.id;
+}
+function channelOrigin(source,busName){
+  const label=source.label||[source.station_index&&"耦合器 "+source.station_index,source.module,source.id.split(":").at(-1)].filter(Boolean).join(" / ");
+  const parts=label.split(/\s*[/／]\s*/);
+  if(busName&&parts[0]!==busName)parts.unshift(busName);
+  return parts.join(" / ");
+}
+function unitDisplay(unit){return unit==="count"?"计数":unit||"";}
+const channelAlarms={underrange:"欠量程",overrange:"超量程",error:"通道错误",sync_error:"同步错误",invalid:"数据无效",open_circuit:"探头断线",overflow:"计数溢出",underflow:"计数下溢"};
+function channelStatus(value,availability="live"){
+  if(availability==="offline")return {kind:"offline",label:"离线"};
+  if(availability==="stale")return {kind:"stale",label:"数据过期 · 等待新样本"};
+  if(availability==="waiting"||!value)return {kind:"waiting",label:"等待数据"};
+  const flags=value.flags||{},alarms=Object.keys(channelAlarms).filter(key=>flags[key]).map(key=>channelAlarms[key]);
+  if(!alarms.length&&(flags.status&0x6043))alarms.push("模块状态异常");
+  if(!alarms.length&&(value.valid===false||(Object.hasOwn(value,"value")&&!Number.isFinite(value.value))))alarms.push("读数无效");
+  if(alarms.length)return {kind:"alarm",label:"报警 · "+alarms.join("、")};
+  return value.valid===true?{kind:"normal",label:value.kind==="counter"?"正常 · 计数数据有效":"正常"}:{kind:"waiting",label:"等待数据"};
+}
+function paintChannelStatus(node,status){
+  node.dataset.status=status.kind;node.textContent=status.label;
+}
+function typedStatus(value,availability){return channelStatus(value,availability).label;}
+function typedReading(value,source,availability="live"){
+  if(!value||!Number.isFinite(value.value)||channelStatus(value,availability).kind!=="normal")return "—";
+  const digits=source.kind==="counter"?0:source.kind==="temperature"?(value.resolution===0.01?2:1):3;
+  return value.value.toFixed(digits)+" "+unitDisplay(value.unit||source.unit);
+}
+function pulsePeriod(ns){
+  if(!Number.isFinite(ns))return "—";
+  const [scale,unit]=ns>=1e9?[1e9,"s"]:ns>=1e6?[1e6,"ms"]:ns>=1e3?[1e3,"μs"]:[1,"ns"];
+  return Number((ns/scale).toFixed(3))+" "+unit;
+}
+function typedMeasurements(value,availability="live"){
+  if(value?.kind!=="counter"||channelStatus(value,availability).kind!=="normal")return "";
+  const parts=[];
+  if(Object.hasOwn(value,"period_ns"))parts.push("脉冲周期 "+pulsePeriod(value.period_ns));
+  if(Object.hasOwn(value,"frequency_hz"))parts.push("频率 "+(Number.isFinite(value.frequency_hz)?Number(value.frequency_hz.toFixed(3))+" Hz":"—"));
+  for(const phase of ["a","b"]){const level=value.flags?.["input_"+phase];if(typeof level==="boolean")parts.push(phase.toUpperCase()+" "+(level?"高":"低"));}
+  if(value.flags?.extrapolation_stall)parts.push("脉冲外推停滞");
+  if(value.value===0)parts.push("计数为 0，请核对输入脉冲");
+  return parts.join(" · ");
+}
+const encoderSignalHelp="A、B 表示采样时两路输入的电平。脉冲周期是输入信号相邻脉冲的间隔，主站通信周期见通信诊断。计数为 0 时，请让编码器转动并观察计数与 A/B 电平变化，以确认接线和信号。";
+function encoderSignalInfo(){
+  const help=infoButton(encoderSignalHelp);
+  help.setAttribute("aria-label","查看计数、A/B 电平与脉冲周期说明");return help;
 }
 function revealInStrip(strip,item){if(!strip||!item||!strip.getClientRects().length)return;const a=strip.getBoundingClientRect(),b=item.getBoundingClientRect();if(b.left<a.left+4)strip.scrollLeft+=b.left-a.left-4;else if(b.right>a.right-4)strip.scrollLeft+=b.right-a.right+4;}
 function wireTabKeys(parent){parent.onkeydown=event=>{const current=event.target.closest('[role="tab"]');if(!current)return;const tabs=[...parent.querySelectorAll('[role="tab"]')],index=tabs.indexOf(current);let next;

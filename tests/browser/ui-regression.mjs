@@ -111,27 +111,27 @@ export async function fieldIsolationAndRetry(page){
 
 export async function twoPointPreviewRace(page){
   await page.click("[data-page=calibration]");const aiModule=(await json(page,"/api/config")).config.topology.channels.ai[0].id.split(":").slice(0,-1).join(":");await page.click('#module-tabs [data-module="'+aiModule+'"]');
-  const id=await page.evaluate(()=>document.querySelector('#channel-settings .channel-profile:not([hidden])').dataset.channel),first='#channel-settings [data-channel="'+id+'"]';
+  const id=await page.evaluate(()=>document.querySelector('#module-settings .channel-profile:not([hidden])').dataset.channel),first='#module-settings [data-channel="'+id+'"]';
   // 通过页面实际展开，不改生产状态；两点预览不应用校准。
   await page.click(first+' [data-function="calibration"]');await page.selectOption(first+" .calibration-method select","two-point");
   const box=first+" .two-point-calculation",values=[0,0,1,2];
   for(let i=0;i<4;i++)await page.fill(box+" input >> nth="+i,String(values[i]));
   await page.evaluate(()=>{window.__twoPointReply=false;const original=window.fetch;window.__twoPointOriginal=original;window.fetch=async(...args)=>{const response=await original(...args);if(args[0]==="/api/commands"&&JSON.parse(args[1]?.body||"{}").action==="calibration_two_point"){await new Promise(resolve=>setTimeout(resolve,1000));window.__twoPointReply=true;}return response;};});
   try{await page.click(box+' button:text-is("计算并预览")');await page.fill(box+" input >> nth=3","1");await page.waitForFunction(()=>window.__twoPointReply);
-    assert.equal(await page.evaluate(()=>{const box=document.querySelector('#channel-settings .channel-profile:not([hidden]) .two-point-calculation');return [...box.querySelectorAll("button")].some(b=>b.textContent.includes("应用两点")&&!b.hidden);}),false);
-    assert.ok((await page.evaluate(()=>document.querySelector('#channel-settings .channel-profile:not([hidden]) .two-point-calculation .setting-plan').textContent)).includes("重新计算"));
+    assert.equal(await page.evaluate(()=>{const box=document.querySelector('#module-settings .channel-profile:not([hidden]) .two-point-calculation');return [...box.querySelectorAll("button")].some(b=>b.textContent.includes("应用两点")&&!b.hidden);}),false);
+    assert.ok((await page.evaluate(()=>document.querySelector('#module-settings .channel-profile:not([hidden]) .two-point-calculation .setting-plan').textContent)).includes("重新计算"));
   }finally{await page.evaluate(()=>window.fetch=window.__twoPointOriginal);}
   return{lateReplyIgnored:true,configurationUnchanged:true};
 }
 
 export async function moduleCardsAndDrafts(page){
   const before=(await json(page,"/api/config")).config,channels=before.topology.channels.ai;
-  assert.ok(channels.length);const module=channels[0].id.split(":").slice(0,-1).join(":"),prefix='#channel-settings [data-module="'+module+'"]';
+  assert.ok(channels.length);const module=channels[0].id.split(":").slice(0,-1).join(":"),prefix='#module-settings [data-module="'+module+'"]';
   await page.click('[data-page="calibration"]');await page.click('#module-tabs [data-module="'+module+'"]');
   assert.equal(await page.evaluate(m=>[...document.querySelectorAll('.channel-profile')].filter(n=>!n.hidden&&n.dataset.module===m).length,module),channels.filter(c=>c.id.startsWith(module+":")).length);
   const first=prefix+' >> nth=0',second=prefix+' >> nth=1';
   // 四卡常驻、每卡独立功能页；切模块与主导航都不写入配置。
-  const card0='#channel-settings [data-channel="'+channels[0].id+'"]',card1='#channel-settings [data-channel="'+channels[1].id+'"]';
+  const card0='#module-settings [data-channel="'+channels[0].id+'"]',card1='#module-settings [data-channel="'+channels[1].id+'"]';
   await page.click(card0+' [data-function="engineering"]');
   await page.fill(card0+' [data-field="物理量单位"]',"回归单位");
   await page.fill(card1+' [data-field="通道名称"]',"回归草稿");

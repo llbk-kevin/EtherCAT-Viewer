@@ -43,6 +43,10 @@ def test_bad_period(value):
 
 def test_live_period_change_keeps_phase_and_rejects_unsupported_frequency():
     worker = Worker(Queue(), Queue(), Queue(), mp.Array("q", 2), mp.Event())
+    from test_bridge import catalog
+    worker.channels = catalog()
+    worker.values = [0.0] * len(worker.channels["ao"])
+    worker.confirmed = list(worker.values)
     now = time.perf_counter_ns()
     worker.lease[:] = [1, now]
     worker.owner = 1

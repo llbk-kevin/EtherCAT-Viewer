@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from viewer.calibration import calibrated, drive_voltage, engineering_value, engineering_voltage, two_point, validate_profile
-from viewer.settings import Settings, defaults, validate
+from viewer.settings import Settings, BusSettings, stored_bus, defaults as document_defaults, validate as validate_document, bus_defaults as defaults, validate_bus as validate
 from viewer.diagnostics import History, Journal
 from viewer.bridge.config import preset, validate_config
 from viewer.bridge.sampling import Sampler
@@ -28,32 +28,38 @@ def test_calibration_pipeline_and_physical_zero():
 
 
 def test_unreachable_calibrated_zero_is_rejected():
-    data = defaults()
-    data["channels"]["s3:EL4134:AO1"] = dict(calibration=dict(enabled=True,gain=1,offset=11))
+    from test_configuration import configuration
+    data = configuration()
+    data["channels"][data["topology"]["channels"]["ao"][0]["id"]] = dict(calibration=dict(enabled=True,gain=1,offset=11))
     with pytest.raises(ValueError,match="超出"):
         validate(data)
 
 
 def test_settings_atomic_revision_backup_and_native_bridge(tmp_path,monkeypatch):
     monkeypatch.setattr("viewer.settings.settings_path",lambda:tmp_path/"settings.json")
-    card = preset(catalog(),"signature","legacy")
     store = Settings()
-    data = deepcopy(store.data)
+    from test_configuration import configuration
+    data = configuration()
+    card = preset(data["topology"]["channels"],data["topology"]["fingerprint"],"legacy",data["id"])
     data["bridge"] = card
     data["faults"]["consecutive"] = 17
-    saved = store.save(data,0)
+    document = deepcopy(store.data)
+    document["buses"] = [stored_bus(data)]
+    store.save(document,0)
+    view = BusSettings(store,"default")
+    saved = view.data
     assert saved["revision"] == 1
     reloaded = Settings()
-    assert reloaded.data["faults"]["consecutive"] == 17
-    assert reloaded.data["bridge"]["cards"] == card["cards"]
+    assert BusSettings(reloaded,"default").data["faults"]["consecutive"] == 17
+    assert BusSettings(reloaded,"default").data["bridge"]["cards"] == card["cards"]
     saved["startup"]["open_browser"] = False
-    store.save(saved,1)
+    view.save(saved,1)
     assert json.loads((tmp_path/"settings.backup.json").read_text(encoding="utf-8"))["revision"] == 1
     with pytest.raises(ValueError,match="其他页面"):
-        store.save(data,0)
+        view.save(data,0)
     (tmp_path/"settings.json").write_text("损坏",encoding="utf-8")
     loaded = Settings()
-    assert loaded.error and not loaded.data["startup"]["auto_connect"]
+    assert loaded.error and not loaded.data["buses"][0]["startup"]["auto_connect"]
 
 
 def test_bridge_configuration_only_loads_from_settings(tmp_path, monkeypatch):
@@ -61,7 +67,7 @@ def test_bridge_configuration_only_loads_from_settings(tmp_path, monkeypatch):
     legacy = tmp_path/"bridge.json"
     legacy.write_text(json.dumps(preset(catalog(), "signature", "legacy")), encoding="utf-8")
     loaded = Settings()
-    assert not loaded.error and loaded.data["bridge"]["cards"] == []
+    assert not loaded.error and loaded.data["buses"][0]["bridge"]["cards"] == []
     assert not loaded.path.exists()
 
 
@@ -69,11 +75,11 @@ def test_version_2_configuration_is_rejected(tmp_path, monkeypatch):
     monkeypatch.setattr("viewer.settings.settings_path", lambda: tmp_path/"settings.json")
     data = defaults()
     data["version"] = 2
-    with pytest.raises(ValueError, match="配置版本必须为 3"):
+    with pytest.raises(ValueError, match="配置版本必须为 4"):
         validate(data)
     (tmp_path/"settings.json").write_text(json.dumps(data), encoding="utf-8")
     loaded = Settings()
-    assert loaded.error and not loaded.data["startup"]["auto_connect"]
+    assert loaded.error and not loaded.data["buses"][0]["startup"]["auto_connect"]
 
 
 @pytest.mark.parametrize("section,key,value", [
@@ -92,18 +98,19 @@ def test_version_3_rejects_obsolete_fields(section, key, value):
 def test_invalid_sync_filter_combinations(sync,filter):
     data = defaults()
     data["hardware"]["sync"] = sync
-    data["modules"]["s2:EL3104"] = dict(filter=filter)
+    data["modules"]["fixture-ai"] = dict(filter=filter)
     with pytest.raises(ValueError):
         validate(data)
 
 
 def test_watchdog_tolerance_linkage():
-    data = defaults()
-    data["modules"]["s3:EL4134"] = dict(watchdog_ms=100)
+    from test_configuration import configuration
+    data = configuration()
+    data["modules"]["fixture-ao"] = dict(watchdog_ms=100)
     with pytest.raises(ValueError,match="看门狗不足以覆盖容错窗口"):
         validate(data)
-    data["modules"]["s3:EL4134"]["watchdog_ms"] = 600
-    assert validate(data)["modules"]["s3:EL4134"]["watchdog_ms"] == 600
+    data["modules"]["fixture-ao"]["watchdog_ms"] = 600
+    assert validate(data)["modules"]["fixture-ao"]["watchdog_ms"] == 600
 
 
 def test_mixed_profiles_shared_readonly_and_single_writer():
@@ -358,11 +365,13 @@ def test_diagnostic_decimation_keeps_reconnection_gap():
                                          ("channels",{"ao0":dict(measurements=[None])})])
 def test_malformed_json_structure_recovers_without_crashing(tmp_path,monkeypatch,section,invalid):
     monkeypatch.setattr("viewer.settings.settings_path",lambda:tmp_path/"settings.json")
-    config=defaults();config[section]=invalid
+    from test_configuration import configuration
+    config=configuration();config[section]=invalid
     with pytest.raises(ValueError):validate(config)
-    (tmp_path/"settings.json").write_text(json.dumps(config),encoding="utf-8")
+    document=document_defaults();document["buses"]=[stored_bus(config)]
+    (tmp_path/"settings.json").write_text(json.dumps(document),encoding="utf-8")
     loaded=Settings()
-    assert loaded.error and not loaded.data["startup"]["auto_connect"]
+    assert loaded.error and not loaded.data["buses"][0]["startup"]["auto_connect"]
 
 
 def test_history_export_uses_stable_batches_during_collection():

@@ -1,4 +1,18 @@
 "use strict";
+function diagnosticDeviceName(device){return device?.label||[device?.position?"从站 "+device.position:"",device?.name].filter(Boolean).join(" · ")||"未知模块";}
+function parameterEventLines(event){
+  const parameter=event.parameter;if(!parameter)return[];
+  const path=String(parameter.path||""),parts=path.split("/"),moduleId=parts[1];
+  const device=(event.devices||[]).find(d=>(d.module_id||d.id)===moduleId);
+  let key=parts[0]==="modules"?parts[2]:parts[0]==="hardware"?parts[1]:parts[0]==="faults"?"policy":parts.at(-1);
+  const labels={filter:"输入滤波",watchdog_ms:"硬件看门狗",sync:"同步模式",sensor_types:"探头类型",wire_modes:"接线制",counter_modes:"计数工作模式",policy:"失联策略",period_ms:"通信周期",receive_timeout_us:"收包超时"};
+  const sensors=["Pt100","Ni100","Pt1000","Pt500","Pt200","Ni1000","Ni1000 TK5000","Ni120"];
+  const tables={sensor_types:sensors,wire_modes:["两线","三线"],counter_modes:{encoder:"增量编码器",counter:"加减计数"},sync:{current:"保留设备模式",freerun:"自由运行",sm:"帧同步",dc:"DC 分布式时钟"}};
+  const format=value=>{if(value==null)return"未知";if(Array.isArray(value))return value.map(format).join(" / ");if(typeof value==="object")return({zero:"归零",hold:"保持",value:"指定电压",continue:"继续任务"}[value.action]||JSON.stringify(value))+(value.action==="value"?" "+value.voltage+" V":"");return tables[key]?.[value]??String(value);};
+  const channel=parts[0]==="modules"&&/^\d+$/.test(parts[3]||"")?"通道 "+(Number(parts[3])+1):"";
+  const origin=device?diagnosticDeviceName(device):path;
+  return [[origin,channel,labels[key]||"参数 "+key,"期望："+format(event.expected)].filter(Boolean).join(" · "),parameter.error?"读取失败："+parameter.error+"；最后成功值："+format(parameter.last_success_value)+(parameter.last_success_ns?"（单调时钟 "+(parameter.last_success_ns/1e9).toFixed(3)+" 秒）":"（尚无成功记录）"):"实际回读："+format(parameter.value)];
+}
 class DiagnosticCharts {
   constructor(visible){this.visible=visible;this.rows=new Map();this.generation=null;this.requestEpoch=0;this.clearing=false;this.emptyMessage="";this.width=30;this.end=null;this.plots=[];this.busy=false;this.events=[];
     for(const[id,label,color]of[["interval-chart","间隔",traceColors[0]],["jitter-chart","偏差",traceColors[1]],["roundtrip-chart","耗时",traceColors[2]],["wkc-chart","WKC",traceColors[3]]]){
@@ -12,11 +26,11 @@ class DiagnosticCharts {
   follow(){this.end=null;this.width=30;this.update();}
   zoom(factor,anchor=.5){const end=this.end??Date.now()/1000,point=end-this.width+this.width*anchor;this.width=Math.max(.05,Math.min(1800,this.width*factor));this.end=point+this.width*(1-anchor);this.update();}
   async update(){if(!this.visible()||this.busy)return;this.busy=true;const epoch=this.requestEpoch;try{const end=this.end??Date.now()/1000,start=end-this.width;
-      const response=await fetch('/api/diagnostics/history?start='+start*1000+'&end='+end*1000+'&limit=4000');if(!response.ok)throw Error("诊断历史读取失败");const data=await response.json();
+      const response=await fetch(busUrl('/api/diagnostics/history?start='+start*1000+'&end='+end*1000+'&limit=4000'));if(!response.ok)throw Error("诊断历史读取失败");const data=await response.json();
       const x=data.rows.map(r=>r[0]/1000),ys=[data.rows.map(r=>r[1]),data.rows.map(r=>r[1]==null?null:r[1]-r[3]),data.rows.map(r=>r[2]),data.rows.map(r=>r[4])];
       this.plots.forEach((u,i)=>u.batch(()=>{u.setData([x,ys[i]],false);u.setScale("x",{min:start,max:end});u.setScale("y",{min:null,max:null});}));
       document.getElementById("diag-window").textContent=this.width.toFixed(this.width<1?2:0)+" 秒 · "+(this.end===null?"实时":"历史");
-      const events=await fetch("/api/events").then(r=>r.json());if(epoch!==this.requestEpoch)return;if(this.generation!==events.generation){this.requestEpoch++;this.resetEvents();this.generation=events.generation;}this.events=events.events;this.renderEvents();document.getElementById("journal-error").textContent=events.error||"";
+      const events=await fetch(busUrl("/api/events")).then(r=>r.json());if(epoch!==this.requestEpoch)return;if(this.generation!==events.generation){this.requestEpoch++;this.resetEvents();this.generation=events.generation;}this.events=events.events;this.renderEvents();document.getElementById("journal-error").textContent=events.error||"";
     }catch(error){document.getElementById("journal-error").textContent=error.message;}finally{this.busy=false;}}
   resetEvents(){for(const row of this.rows.values())row.clip?.destroy();this.rows.clear();this.events=[];document.getElementById("event-list").replaceChildren();}
   async clear(){
@@ -47,15 +61,15 @@ class DiagnosticCharts {
     if(row.loading||!force&&row.loadedRevision===row.event.revision)return;
     const epoch=this.requestEpoch,generation=this.generation,revision=row.event.revision;row.loading=true;
     if(!row.loadedRevision)row.body.textContent="正在加载事件详情…";
-    try{const response=await fetch("/api/events/"+encodeURIComponent(row.event.event_id)+"?generation="+encodeURIComponent(generation),{signal:AbortSignal.timeout(10000)});const result=await response.json();if(!response.ok)throw Error(result.detail||"读取失败");if(epoch!==this.requestEpoch||result.generation!==this.generation)return;
+    try{const response=await fetch(busUrl("/api/events/"+encodeURIComponent(row.event.event_id)+"?generation="+encodeURIComponent(generation)),{signal:AbortSignal.timeout(10000)});const result=await response.json();if(!response.ok)throw Error(result.detail||"读取失败");if(epoch!==this.requestEpoch||result.generation!==this.generation)return;
       const event=result.event;row.loadedRevision=revision;
       if(!row.content){row.body.replaceChildren();row.content=document.createElement("div");row.body.append(row.content);}row.content.replaceChildren();
       const line=(text)=>{if(!text)return;const p=document.createElement("p");p.className="muted";p.textContent=text;row.content.append(p);};
       line(event.time+" · "+(event.wkc!=null?"WKC "+event.wkc+" / "+event.expected_wkc:""));
       line(event.nic?.items?.map(i=>i.name+" "+(i.status==="Up"?"链路正常":"链路断开")+" "+i.speed).join("；"));
-      line(event.devices?.map(d=>d.name+" "+({"0x08":"运行 OP","0x04":"安全运行 SAFEOP","0x02":"预运行 PREOP","0x01":"初始化 INIT"}[d.state]||d.state)).join(" → "));
-      if(event.parameter){const p=event.parameter,parts=p.path.split("/"),key=parts.at(-1),label={filter:"输入滤波",watchdog_ms:"硬件看门狗",sync:"同步模式"}[key]||"失联策略";const format=v=>v==null?"未知":typeof v==="object"?({zero:"归零",hold:"保持",value:"指定电压",continue:"继续任务"}[v.action]||v.action)+(v.action==="value"?" "+v.voltage+" V":""):String(v);line(parts.filter(s=>s.startsWith("s")&&s.includes(":" )).join(" · ")+" · "+label+" · 期望："+format(event.expected));line(p.error?"读取失败："+p.error+"；最后成功值："+format(p.last_success_value)+(p.last_success_ns?"（单调时钟 "+(p.last_success_ns/1e9).toFixed(3)+" 秒）":"（尚无成功记录）"):"实际回读："+format(p.value));}
-      for(const slave of event.diagnostic?.slaves||[])line(slave.name+" · CRC／接收错误 "+(slave.errors?slave.errors.slice(0,8).join(" / "):"未知")+" · Lost Link "+(slave.lost_link?.join(" / ")??"未知"));
+      line(event.devices?.map(d=>diagnosticDeviceName(d)+" "+({"0x08":"运行 OP","0x04":"安全运行 SAFEOP","0x02":"预运行 PREOP","0x01":"初始化 INIT"}[d.state]||d.state)).join(" → "));
+      for(const text of parameterEventLines(event))line(text);
+      for(const slave of event.diagnostic?.slaves||[])line(diagnosticDeviceName((event.devices||[]).find(d=>d.position===slave.position)||slave)+" · CRC／接收错误 "+(slave.errors?slave.errors.slice(0,8).join(" / "):"未知")+" · Lost Link "+(slave.lost_link?.join(" / ")??"未知"));
       line(event.reason);line(event.related?"原记录关联说明："+event.related:"");
       if(event.before||event.after||event.fragment_state!=="none"){
         if(!row.clip){row.clip=new FaultFragment(row.body);}

@@ -9,13 +9,17 @@ def finite(value, label):
     return float(value)
 
 
+def channel_name(data):
+    return str(data.get("name", ""))[:100]
+
+
 def validate_profile(data):
     if not isinstance(data, dict):
         raise ValueError("通道配置必须是对象")
     if set(data)-{"name","calibration","engineering","measurements"}:
         raise ValueError("通道配置含不支持的字段")
     result = {}
-    result["name"] = str(data.get("name", ""))[:100]
+    result["name"] = channel_name(data)
     calibration = data.get("calibration", {})
     if not isinstance(calibration, dict):
         raise ValueError("电气校准参数必须是对象")
