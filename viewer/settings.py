@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 from threading import RLock
 from uuid import uuid4
-from .calibration import validate_profile, drive_voltage
+from .calibration import channel_name, drive_voltage, validate_profile
 from .generator import validated_period
 from .bridge.config import empty_config, validate_config
 
@@ -136,10 +136,15 @@ def validate_bus(data):
             all_channels.add(channel["id"])
     voltage_ids = {row["id"] for kind in ("ai", "ao") for row in catalog[kind]}
     ao_ids = {row["id"] for row in catalog["ao"]}
-    profile_data = object_value(data.get("channels", {}), "电压通道配置")
-    if set(profile_data) - voltage_ids:
-        raise ValueError("校准配置引用了未核对的电压通道")
+    profile_data = object_value(data.get("channels", {}), "通道配置")
+    if set(profile_data) - all_channels:
+        raise ValueError("配置引用了未核对的通道")
     out["channels"] = {key: validate_profile(profile_data.get(key, {})) for key in sorted(voltage_ids)}
+    for key in sorted(all_channels - voltage_ids):
+        profile = object_value(profile_data.get(key, {}), "计数或温度通道配置")
+        if set(profile) - {"name"}:
+            raise ValueError("计数和温度通道只允许设置名称")
+        out["channels"][key] = dict(name=channel_name(profile))
     for key in ao_ids:
         drive_voltage(0, out["channels"][key])
 

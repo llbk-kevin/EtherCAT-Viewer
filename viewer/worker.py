@@ -299,6 +299,9 @@ class Worker:
         candidate["topology"] = deepcopy(self.topology)
         candidate["topology"]["confirmed"] = True
         candidate["hardware"]["interface"] = self.interface
+        channel_ids = {row["id"] for rows in self.channels.values() for row in rows}
+        candidate["channels"] = {ident: profile for ident, profile in candidate["channels"].items()
+                                 if ident in channel_ids}
         self.settings = validate(candidate)
         self.topology = deepcopy(self.settings["topology"])
         self.reason = "拓扑已确认，可以建立零输出连接"

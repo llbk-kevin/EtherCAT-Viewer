@@ -157,11 +157,16 @@ class BusManager:
                 runtime.status.update(result or {})
                 return dict(discovered=runtime.status.get("topology"))
             if action == "confirm_topology":
-                result = await runtime.bridge_request("confirm_topology",dict(fingerprint=args["fingerprint"]))
-                candidate = result.pop("bus_config")
-                await asyncio.to_thread(runtime.settings.save,candidate,runtime.settings.data["revision"])
-                runtime.status.update(result)
-                return dict(config=runtime.settings.data)
+                async with runtime.config_lock:
+                    result = await runtime.bridge_request("confirm_topology",dict(fingerprint=args["fingerprint"]))
+                    candidate = result.pop("bus_config")
+                    current = runtime.settings.data
+                    for ident, profile in candidate["channels"].items():
+                        if ident in current["channels"]:
+                            profile["name"] = current["channels"][ident]["name"]
+                    saved = await asyncio.to_thread(runtime.settings.save,candidate,current["revision"])
+                    runtime.status.update(result)
+                    return dict(config=saved)
         raise ValueError("未知总线操作")
 
     async def import_configuration(self, document, revision):

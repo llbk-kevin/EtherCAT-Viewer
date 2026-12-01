@@ -1,6 +1,7 @@
 """逐项应用、关联参数、配置和真实回读模型的行为回归。"""
 import asyncio
 from copy import deepcopy
+import json
 from types import SimpleNamespace
 from threading import Event
 import pytest
@@ -8,6 +9,8 @@ import pytest
 from viewer.configuration import make_plan, SettingError, merge_cards
 from viewer.settings import bus_defaults as defaults, validate_bus as validate, Settings, BusSettings, stored_bus
 from viewer.bridge.config import preset
+from viewer.buses import BusManager
+from viewer.diagnostics import Journal
 from viewer.hardware import channel_catalog, EXPECTED
 from viewer.server import Service
 from test_hardware_settings import bus
@@ -22,9 +25,58 @@ def configuration():
     return validate(data)
 
 
+def typed_configuration():
+    data = configuration()
+    data["topology"]["channels"]["typed"] = [
+        dict(id="default/encoder", kind="counter"),
+        dict(id="default/temperature", kind="temperature"),
+    ]
+    return data
+
+
 def change(data,path,value):
     from viewer.configuration import get_value
     return dict(path=path,base=get_value(data,path),value=value)
+
+
+def test_existing_v4_configuration_gets_empty_typed_names(tmp_path, monkeypatch):
+    path = tmp_path/"settings.json"
+    monkeypatch.setattr("viewer.settings.settings_path", lambda: path)
+    document = dict(version=4, revision=8, buses=[stored_bus(typed_configuration())])
+    path.write_text(json.dumps(document), encoding="utf-8")
+    store = Settings()
+    profiles = BusSettings(store, "default").data["channels"]
+    assert store.error == ""
+    assert store.data["revision"] == 8
+    assert profiles["default/encoder"] == profiles["default/temperature"] == {"name": ""}
+
+
+@pytest.mark.parametrize("field,value", [("calibration", {}), ("engineering", {}), ("measurements", [])])
+def test_typed_channels_reject_voltage_fields_in_configuration_and_preview(field, value):
+    data = typed_configuration()
+    ident = "default/encoder"
+    data["channels"][ident] = {field: value}
+    with pytest.raises(ValueError, match="只允许设置名称"):
+        validate(data)
+    checked = validate(typed_configuration())
+    with pytest.raises(SettingError, match="不允许修改"):
+        make_plan(checked, [change(checked, ["channels", ident, field], value)])
+
+
+def test_typed_name_preview_checks_stable_id_and_compares_the_field():
+    data = validate(typed_configuration())
+    path = ["channels", "default/encoder", "name"]
+    request = change(data, path, "编码器" * 40)
+    unrelated = deepcopy(data)
+    unrelated["channels"]["default/temperature"]["name"] = "温度"
+    plan = make_plan(unrelated, [request], {"connection": "OP"})
+    assert plan["mode"] == "live" and plan["changes"][0]["value"] == ("编码器" * 40)[:100]
+    assert plan["config"]["channels"]["default/temperature"]["name"] == "温度"
+    unrelated["channels"]["default/encoder"]["name"] = "另一页面"
+    with pytest.raises(SettingError, match="其他页面"):
+        make_plan(unrelated, [request])
+    with pytest.raises(SettingError, match="不允许修改"):
+        make_plan(data, [change(data, ["channels", "other/encoder", "name"], "其他总线")])
 
 
 def test_single_field_merge_allows_unrelated_revision_but_rejects_same_field():
@@ -154,12 +206,12 @@ def test_parameter_poll_reads_without_writes_and_marks_actual_filter():
     assert results and all("time_ns" in r and "duration_ms" in r for r in results)
 
 
-def service(tmp_path,monkeypatch):
+def service(tmp_path,monkeypatch,config=None):
     monkeypatch.setattr("viewer.settings.settings_path",lambda:tmp_path/"settings.json")
     obj = Service.__new__(Service)
     store = Settings()
     document = deepcopy(store.data)
-    document["buses"] = [stored_bus(configuration())]
+    document["buses"] = [stored_bus(config if config is not None else configuration())]
     store.save(document,0)
     obj.settings = BusSettings(store,"default")
     obj.bus_id = "default"
@@ -187,6 +239,62 @@ def service(tmp_path,monkeypatch):
         return dict(obj.status,connection="OP")
     obj.bridge_request = request
     return obj
+
+
+def test_typed_names_save_during_live_publication_without_worker_commands(tmp_path, monkeypatch):
+    data = typed_configuration()
+    data["bridge"] = preset(data["topology"]["channels"], data["topology"]["fingerprint"], "legacy")
+    obj = service(tmp_path, monkeypatch, data)
+    card_config = obj.bridge.config["cards"][0]
+    obj.bridge.cards[card_config["id"]] = SimpleNamespace(config=card_config)
+    obj.bridge.status = lambda: dict(cards=[card_config])
+    obj.status.update(targets=[0.5, 0, 0, 0], connection_epoch="existing-epoch")
+    obj.hub = obj.controller = obj.recording = obj.last_recording = obj.record_error = obj.nic = None
+    obj.viewer_drops, obj.timing_summary = {}, {}
+    paths = [["channels", ident, "name"] for ident in ("default/encoder", "default/temperature")]
+    request = [change(obj.settings.data, path, name) for path, name in zip(paths, ("进给轴", "入口温度"))]
+    plan = obj.settings_plan(request)
+    obj.journal = Journal(tmp_path/"diagnostics")
+    try:
+        saved = asyncio.run(obj.apply_settings(request, plan["changes"]))
+        status = obj.status_for("reader")
+    finally:
+        obj.journal.close()
+    reloaded = BusSettings(Settings(), "default").data
+    assert saved["mode"] == "live" and reloaded == saved["config"]
+    assert status["channel_profiles"]["default/encoder"] == {"name": "进给轴"}
+    assert status["channel_profiles"]["default/temperature"] == {"name": "入口温度"}
+    assert status["connection_epoch"] == "existing-epoch" and status["targets"] == [0.5, 0, 0, 0]
+    assert obj.bridge.cards[card_config["id"]].config is card_config
+    assert obj.calls == [] and obj.publish_intent and obj.operation is None
+
+
+def test_topology_confirmation_preserves_name_saved_during_review(tmp_path, monkeypatch):
+    obj = service(tmp_path, monkeypatch, typed_configuration())
+    obj.status["connection"] = "REVIEW"
+    worker_config = deepcopy(obj.settings.data)
+    worker_config["topology"]["confirmed"] = True
+    manager = BusManager.__new__(BusManager)
+    manager.lock = asyncio.Lock()
+    manager.runtimes = {"default": obj}
+
+    async def request(action, args):
+        assert action == "confirm_topology"
+        assert args["fingerprint"] == worker_config["topology"]["fingerprint"]
+        return dict(bus_config=deepcopy(worker_config))
+    obj.bridge_request = request
+
+    async def review():
+        changes = [change(obj.settings.data, ["channels", "default/encoder", "name"], "送料轴")]
+        await obj.apply_settings(changes, obj.settings_plan(changes)["changes"])
+        return await manager.manage_command("confirm_topology", {
+            "bus_id": "default", "fingerprint": worker_config["topology"]["fingerprint"],
+        }, "manager")
+
+    saved = asyncio.run(review())["config"]
+    assert saved["topology"]["confirmed"]
+    assert saved["channels"]["default/encoder"] == {"name": "送料轴"}
+    assert BusSettings(Settings(), "default").data == saved
 
 
 def test_noop_does_not_send_worker_command(tmp_path,monkeypatch):

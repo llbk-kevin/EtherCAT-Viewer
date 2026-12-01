@@ -23,6 +23,8 @@ PySOEM 1.1.13 使用 MIT 许可证。其 Windows wheel 静态编入 SOEM 代码�
 - EK1100：[官方产品页](https://www.beckhoff.com/en-us/products/i-o/ethercat-terminals/ek1xxx-bk1xx0-ethercat-coupler/ek1100.html) · [图片来源](https://multimedia.beckhoff.com/media/ek1100__web_preview.png)
 - EL3104：[官方产品页](https://www.beckhoff.com/en-us/products/i-o/ethercat-terminals/el-ed3xxx-analog-input/el3104.html) · [图片来源](https://multimedia.beckhoff.com/media/el3104__web_preview.png)
 - EL4134：[官方产品页](https://www.beckhoff.com/en-us/products/i-o/ethercat-terminals/el-ed4xxx-analog-output/el4134.html) · [图片来源](https://multimedia.beckhoff.com/media/el4134_es4134__web_preview.png)
+- EL5152：[官方产品页](https://www.beckhoff.com/en-us/products/i-o/ethercat-terminals/el-ed5xxx-position-measurement/el5152.html) · [图片来源](https://multimedia.beckhoff.com/media/el5152_es5152__web_preview.png)
+- EL3202：[官方产品页](https://www.beckhoff.com/en-us/products/i-o/ethercat-terminals/el-ed3xxx-analog-input/el3202.html) · [图片来源](https://multimedia.beckhoff.com/media/el3202_es3202__web_preview.png)
 
 文件位于 viewer/static/images/modules/，未使用在线运行依赖。
 

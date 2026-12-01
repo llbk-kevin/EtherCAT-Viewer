@@ -1,4 +1,9 @@
 "use strict";
+function bridgeChannelSummary(card,catalog){
+  const selected=new Set(card.typed||[]),counts={counter:0,temperature:0};
+  for(const source of catalog.typed||[])if(selected.has(source.id)&&source.kind in counts)counts[source.kind]++;
+  return (card.profile==="legacy"?"原版":"扩展 v1")+" · "+card.ai.length+" AI / "+card.ao.length+" AO"+(card.profile==="extended"?" · 已映射 "+counts.counter+" 计数 / "+counts.temperature+" 温度":"");
+}
 class BridgePanel {
   constructor(post,settings,notify){
     this.post=post;this.settings=settings;this.notify=notify;this.state={};this.channels={ai:[],ao:[]};this.addresses=["127.0.0.1"];this.draft=null;this.base=null;this.selected=null;try{this.selected=sessionStorage.getItem("viewer-bridge-card");}catch{}this.pages=new Map();this.quantityDrafts=new Map();this.dirty=false;
@@ -19,7 +24,9 @@ class BridgePanel {
     fetch("/api/bridge/network").then(r=>r.json()).then(d=>{this.addresses=d.addresses||this.addresses;if(this.draft&&!this.dirty)this.draw();}).catch(()=>{});
   }
   nextPort(profile){const used=new Set([...(this.settings.document?.buses||[]).flatMap(bus=>bus.bridge?.cards||[]),...this.draft.cards].map(c=>c.port));let port=profile==="legacy"?6000:7000;while(used.has(port)&&port<65535)port++;return port;}
-  changed(){this.saveFeedback="";this.dirty=this.quantityDrafts.size>0||!settingSame(this.draft,this.base);this.renderControls();}
+  changed(){this.saveFeedback="";this.dirty=this.quantityDrafts.size>0||!settingSame(this.draft,this.base);this.renderControls();this.updateSummaries();}
+  updateSummaries(){for(const card of this.draft?.cards||[]){const node=document.getElementById("tab-"+card.id)?.querySelector(".virtual-card-protocol");if(node)node.textContent=bridgeChannelSummary(card,this.channels);}}
+  sourceLabel(source){const profiles=this.settings.config?.channels||{},name=profiles[source.id]?.name;return(name?name+" · ":"")+channelOrigin(source,currentBusName());}
   checkQuantities(cardId){const entry=[...this.quantityDrafts.values()].find(d=>!cardId||d.card===cardId);if(!entry)return true;this.selected=entry.card;this.draw();const input=document.querySelector('#bridge-card-panel [data-field="'+entry.kind.toUpperCase()+' 数量"]');input?.focus();input?.reportValidity();return false;}
   revealSelected(){requestAnimationFrame(()=>revealInStrip(document.getElementById("bridge-tabs"),document.getElementById("tab-"+this.selected)));}
   add(profile,mapped){
@@ -54,14 +61,14 @@ class BridgePanel {
     for(const card of remote.cards)if(!base.cards.some(c=>c.id===card.id)&&draft.cards.some(c=>c.id===card.id))base.cards.push(structuredClone(card));
     base.fingerprint=remote.fingerprint;this.conflict=conflict;this.changed();return redraw;
   }
-  field(parent,label,control,help){const box=document.createElement("label");box.className="bridge-field";const title=document.createElement("span");title.textContent=label;if(help)title.append(" ",infoButton(help));control.dataset.field=label;control.setAttribute("aria-label",label);box.append(title,control);parent.append(box);return control;}
+  field(parent,label,control,help){const box=document.createElement("label");box.className="bridge-field";const title=document.createElement("span");title.textContent=label;if(help){const tip=infoButton(help);tip.setAttribute("aria-label","查看"+label+"说明");title.append(" ",tip);}control.dataset.field=label;control.setAttribute("aria-label",label);box.append(title,control);parent.append(box);return control;}
   select(options,value,change){const node=document.createElement("select");for(const[k,v]of options)node.add(new Option(v,k));if(value!=null&&value!==""&&!options.some(([k])=>k===value))node.add(new Option("已失效："+value,value));node.value=value??"";node.onchange=()=>{change(node.value);this.changed();};return node;}
   input(value,type,change,min,max){const n=document.createElement("input");n.type=type;n.value=value;if(min!=null)n.min=min;if(max!=null)n.max=max;if(type==="number"){n.required=true;n.step="1";}n.oninput=()=>{change(type==="number"?n.valueAsNumber:n.value);this.changed();};return n;}
   draw(){
     if(!this.draft)return;const cards=this.draft.cards;for(const card of cards)card.bus_id=selectedBusId;if(!cards.some(c=>c.id===this.selected))this.selected=cards[0]?.id||null;try{if(this.selected)sessionStorage.setItem("viewer-bridge-card",this.selected);else sessionStorage.removeItem("viewer-bridge-card");}catch{}
     const tabs=document.getElementById("bridge-tabs");tabs.replaceChildren();
     for(const card of cards){const tab=document.createElement("button");tab.type="button";tab.role="tab";tab.className="virtual-card-tab";tab.dataset.card=card.id;tab.id="tab-"+card.id;tab.setAttribute("aria-selected",String(card.id===this.selected));tab.setAttribute("aria-controls","bridge-card-panel");tab.tabIndex=card.id===this.selected?0:-1;
-      const image=document.createElement("img");image.src="/static/images/modules/e1682.png";image.alt="中瑞 E1682 产品图";const name=document.createElement("strong");name.className="virtual-card-name";name.textContent=card.name;const profile=document.createElement("span");profile.className="virtual-card-protocol";profile.textContent=(card.profile==="legacy"?"原版":"扩展 v1")+" · "+card.ai.length+" AI / "+card.ao.length+" AO";tab.append(image,name,profile);
+      const image=document.createElement("img");image.src="/static/images/modules/e1682.png";image.alt="中瑞 E1682 产品图";const name=document.createElement("strong");name.className="virtual-card-name";name.textContent=card.name;const profile=document.createElement("span");profile.className="virtual-card-protocol";profile.textContent=bridgeChannelSummary(card,this.channels);tab.append(image,name,profile);
       tab.onclick=()=>{this.selected=card.id;this.draw();document.getElementById("tab-"+card.id)?.focus();};tabs.append(tab);
     }
     const add=document.createElement("button");add.id="bridge-add";add.type="button";add.className="add-card";add.textContent="＋";add.setAttribute("aria-label","添加原版虚拟卡");add.title="添加原版虚拟卡，可在卡内修改协议";add.onclick=()=>this.add("legacy",false);tabs.append(add);wireTabKeys(tabs);this.revealSelected();
@@ -94,11 +101,12 @@ class BridgePanel {
       this.field(group,kind.toUpperCase()+" 数量",input,"数量还受 1 MiB 单帧与发送资源边界限制。");input.parentElement.append(error);validate();
     }
     fields.append(group);
+    const scope=document.createElement("p");scope.className="muted";scope.textContent="所属总线："+currentBusName()+(card.profile==="legacy"?" · 原版协议仅映射电压输入与输出；温度、计数请使用扩展卡。":" · 温度与计数映射为只读，不提供输出权限。");fields.append(scope);
     const maps=document.createElement("div");maps.className="bridge-mappings";
     for(const kind of["ai","ao"]){const col=document.createElement("div"),h=document.createElement("h4");h.textContent=kind.toUpperCase()+" 通道映射";col.append(h);
       const key=card.id+kind,pages=Math.max(1,Math.ceil(card[kind].length/32)),page=Math.min(this.pages.get(key)||0,pages-1);
       if(pages>1)col.append(this.select(Array.from({length:pages},(_,i)=>[String(i),"第 "+(i+1)+" / "+pages+" 页"]),String(page),v=>{this.pages.set(key,+v);this.draw();}));
-      card[kind].slice(page*32,page*32+32).forEach((value,j)=>{const i=page*32+j,row=document.createElement("div");row.className="map-row";this.field(row,kind.toUpperCase()+(kind==="ai"?i:i+1),this.select([["",kind==="ai"?"未接入 · 固定零":"未映射"],...this.channels[kind].map(c=>[c.id,c.label])],value,v=>card[kind][i]=v||null));
+      card[kind].slice(page*32,page*32+32).forEach((value,j)=>{const i=page*32+j,row=document.createElement("div");row.className="map-row";this.field(row,kind.toUpperCase()+(kind==="ai"?i:i+1),this.select([["",kind==="ai"?"未接入 · 固定零":"未映射"],...this.channels[kind].map(c=>[c.id,this.sourceLabel(c)])],value,v=>card[kind][i]=v||null));
         if(kind==="ao")this.field(row,"权限",this.select([["read","只读"],["write","唯一写入者"]],card.ao_writable[i]?"write":"read",v=>card.ao_writable[i]=v==="write")).setAttribute("aria-label","AO"+(i+1)+" 权限");col.append(row);
       });maps.append(col);
     }fields.append(maps);
@@ -109,13 +117,13 @@ class BridgePanel {
     if(card.profile==="extended"){
       const typed=document.createElement("div");typed.className="typed-mappings";
       typed.setAttribute("role","group");typed.setAttribute("aria-label","类型化只读通道");
-      const title=document.createElement("h4");title.textContent="类型化只读通道";fields.append(title);
+      const title=document.createElement("h4");title.textContent="温度与计数 · 只读映射";fields.append(title);
       card.typed ||= [];
       for(const source of this.channels.typed||[]){
         const label=document.createElement("label"),input=document.createElement("input");
         input.type="checkbox";input.checked=card.typed.includes(source.id);input.dataset.typedChannel=source.id;
         input.onchange=()=>{card.typed=input.checked?[...card.typed,source.id]:card.typed.filter(id=>id!==source.id);this.changed();};
-        label.append(input,source.label+" / "+source.unit);typed.append(label);
+        label.append(input,this.sourceLabel(source)+" / "+unitDisplay(source.unit));typed.append(label);
       }
       if(!typed.childElementCount)typed.textContent="当前总线尚无已确认的温度或计数通道。";
       fields.append(typed);
@@ -154,6 +162,7 @@ class BridgePanel {
   }
   render(state,pending,config){
     this.state=state;this.pending=pending;this.channels=state.fingerprint?state.channels:(config?.topology?.channels||this.channels);
+    const presentationKey=JSON.stringify([state.bus_id,config?.channels,currentBusName()]);if(this.presentationKey!==presentationKey){this.presentationKey=presentationKey;this.redrawPending=true;}
     const remote=state.bridge?.config||config?.bridge;if(remote){const redraw=this.merge(remote);this.remote=structuredClone(remote);if(redraw&&document.getElementById("bridge-config").contains(document.activeElement))this.redrawPending=true;else if(redraw||!document.querySelector("#bridge-config > *"))this.draw();}
     if(this.redrawPending&&!document.getElementById("bridge-config").contains(document.activeElement)){this.redrawPending=false;this.draw();}
     const saved=!!this.settings.config?.bridge.cards.find(c=>c.id===this.selected),bootKey="bridge/cards/"+this.selected+"/start_on_boot";

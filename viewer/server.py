@@ -194,8 +194,9 @@ class Service:
             # 普通字段仅由调用行显示进度，避免启动开关触发全局连接提示。
             if plan["mode"] == "reconnect":
                 self.operation = operation
-            persistence_only = all(c["path"][0] == "startup" or c["path"][:2] == ["bridge","cards"]
-                                   for c in plan["changes"])
+            persistence_only = all(path[0] == "startup" or path[:2] == ["bridge", "cards"]
+                                   or len(path) == 3 and path[0] == "channels" and path[2] == "name"
+                                   for path in operation["paths"])
             try:
                 if plan["mode"]=="reconnect":
                     self.critical_zero()
@@ -227,7 +228,8 @@ class Service:
                 if login_changed:
                     await asyncio.to_thread(set_login,config["startup"]["login"])
                 saved = await asyncio.to_thread(self.settings.save,config,before["revision"])
-                self.set_bridge_configuration(saved["bridge"])
+                if saved["bridge"] != before["bridge"]:
+                    self.set_bridge_configuration(saved["bridge"])
                 operation.update(state="done",message="参数已应用并回读" if plan["mode"]=="reconnect" else "参数已保存")
                 self.journal.log("control","逐项应用参数",paths=operation["paths"],mode=plan["mode"],config_revision=saved["revision"])
                 return dict(config=saved,noop=False,mode=plan["mode"])
@@ -322,11 +324,12 @@ class Service:
         self.last_recording,self.recording = self.recording or self.last_recording,None
 
     def status_for(self,token):
-        return dict(self.status,bus_id=self.settings.data.get("id"),bus_name=self.settings.data.get("name"),buses=self.hub.summaries() if self.hub else [],app_version=__version__,controller=self.controller==token,controller_busy=bool(self.controller),
+        config = self.settings.data
+        return dict(self.status,bus_id=config.get("id"),bus_name=config.get("name"),buses=self.hub.summaries() if self.hub else [],app_version=__version__,controller=self.controller==token,controller_busy=bool(self.controller),
                     recording=self.recording is not None,export=self.last_recording is not None,record_error=self.record_error,
                     timing=self.timing_summary,viewer_drops=self.viewer_drops.get(token,0),bridge=self.bridge.status(),
-                    config_revision=self.settings.data["revision"],config_error=self.settings.error,
-                    channel_profiles=self.settings.data["channels"],operation=self.operation,nic=self.nic,
+                    config_revision=config["revision"],config_error=self.settings.error,
+                    channel_profiles=config["channels"],operation=self.operation,nic=self.nic,
                     events=[{k:e[k] for k in ("id","time_ms","time","category","severity","message")} for e in list(self.journal.events)[-30:]],journal_error=self.journal.error,manual_lock=self.manual_lock)
 
     async def begin_connect(self,interface,recover=False):

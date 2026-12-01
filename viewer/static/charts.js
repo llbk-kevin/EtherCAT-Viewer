@@ -3,6 +3,17 @@
 const traceColors = ["#135ca6", "#a94800", "#713fa5", "#00746b"];
 const HISTORY_SECONDS = 120;
 
+function channelPlotRange(kind,min,max){
+  if(kind!=="counter"&&kind!=="temperature")return[Math.min(-1.1,min??0),Math.max(1.1,max??0)];
+  if(min==null||max==null)return[0,1];
+  const padding=Math.max(kind==="counter"?1:.5,(max-min)*.1);
+  return kind==="counter"?[Math.floor(min-padding),Math.ceil(max+padding)]:[min-padding,max+padding];
+}
+function channelAxisValues(kind,values,available=true){
+  if(!available)return values.map(()=>"");
+  return values.map(v=>kind==="counter"?(Number.isInteger(v)?String(v):""):kind==="temperature"?v.toFixed(1):String(v));
+}
+
 function firstAt(rows, time) {
   let first = 0, last = rows.length;
   while (first < last) {
@@ -54,6 +65,7 @@ class SharedCharts {
     this.label = label;
     this.plots = [];
     this.observers = [];
+    this.metadata = [];
     this.rows = [];
     this.start = 0;
     this.origin = null;
@@ -70,20 +82,30 @@ class SharedCharts {
     for (const plot of this.plots) plot.destroy();
     this.plots = [];
     this.observers = [];
+    for(const meta of this.metadata){meta.caption.remove();meta.empty.remove();}
+    this.metadata = [];
     this.rows = [];
     this.start = 0;
     this.origin = null;
     this.follow();
   }
 
-  attach(box, index, output = false) {
+  attach(box, index, output = false, source = {}) {
+    const kind=source.kind||"voltage",unit=source.unit==="count"?"计数":source.unit||"V";
+    const caption=document.createElement("span"),empty=document.createElement("span");
+    caption.className="plot-unit";caption.textContent="纵轴 / "+unit;box.before(caption);
+    empty.className="plot-empty";empty.textContent=kind==="temperature"?"此时间窗暂无有效温度数据":kind==="counter"?"此时间窗暂无有效计数数据":"此时间窗暂无有效数据";
+    box.style.position="relative";box.append(empty);
+    const meta={kind,caption,empty,available:false};this.metadata.push(meta);
     const plot = new uPlot({
       width: Math.max(1, box.clientWidth), height: 125,
       legend: {show: false},
       scales: {x: {time: false, range: () => [this.from, this.to]},
-               y: {range: (_u, min, max) => [Math.min(-1.1, min ?? 0), Math.max(1.1, max ?? 0)]}},
+               y: {range: (_u, min, max) => channelPlotRange(kind,min,max)}},
       axes: [{stroke: "#354b64", size: 24, space: 55, grid: {stroke: "#e1e9f0"}},
-             {stroke: "#354b64", size: 39, grid: {stroke: "#e1e9f0"}}],
+             {stroke: "#354b64", size: kind==="counter"?88:45,
+              ...(kind==="counter"?{incrs:[1,2,5,10,20,50,100,200,500,1000,2000,5000,10000,20000,50000,100000,200000,500000,1000000,2000000,5000000,10000000,20000000,50000000,100000000,200000000,500000000,1000000000,2000000000]}:{}),
+              values:(_u,values)=>channelAxisValues(kind,values,meta.available),grid: {stroke: "#e1e9f0"}}],
       cursor: {drag: {x: true, y: false, setScale: false, dist: 6}},
       series: [{}, {stroke: traceColors[index % 4], width: 1.5, spanGaps: false,
                     ...(output ? {paths: uPlot.paths.stepped({align: 1})} : {})}],
@@ -180,6 +202,7 @@ class SharedCharts {
                              (this.following ? "实时" : "历史");
     this.plots.forEach((plot, index) => {
       const data = plotData(this.rows, this.from, this.to, plot.width, index);
+      const meta=this.metadata[index];meta.available=data[1].some(Number.isFinite);meta.empty.hidden=meta.available;
       plot.batch(() => {
         plot.setData(data, false);
         plot.setScale("x", {min: this.from, max: this.to});

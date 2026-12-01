@@ -75,7 +75,7 @@ class TemperatureCodec(ProcessImage):
                 raw = -(word & 0x7fff) if word & 0x8000 else word
             value = raw/(100 if presentation == 2 else 10)
             valid = not any(flags[k] for k in ("underrange","overrange","error","sync_error","invalid"))
-            result.append(dict(raw=raw,value=value if valid else None,valid=valid,flags=flags,unit="°C",kind="temperature"))
+            result.append(dict(raw=raw,value=value if valid else None,valid=valid,flags=flags,unit="°C",kind="temperature",resolution=.01 if presentation == 2 else .1))
         return result
 
 
@@ -135,7 +135,8 @@ class EncoderCodec:
             index = 0x6000+i*16
             raw = self.inputs.get(data,index,0x11,signed=True)
             done = bool(self.inputs.get(data,index,3))
-            flags = dict(set_counter_done=done,input_a=bool(self.inputs.get(data,index,9)),input_b=bool(self.inputs.get(data,index,10)),
+            levels = [self.inputs.get(data,index,sub) for sub in (9,10)]
+            flags = dict(set_counter_done=done,input_a=None if levels[0] is None else bool(levels[0]),input_b=None if levels[1] is None else bool(levels[1]),
                          sync_error=bool(self.inputs.get(data,index,14,default=self.inputs.get(data,0x1C32,0x20,default=0))),
                          toggle=self.inputs.get(data,index,16),extrapolation_stall=bool(self.inputs.get(data,index,8,default=0)))
             valid = acknowledged and not flags["sync_error"]

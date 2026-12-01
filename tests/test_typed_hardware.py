@@ -87,3 +87,16 @@ def test_unknown_output_fields_are_rejected_before_any_counter_action():
     bad[1] = Entry(old.index,4,old.width,old.offset)
     with pytest.raises(ValueError,match="所需 PDO"):
         EncoderCodec(codec.inputs.entries,codec.inputs.size,bad,codec.outputs.size)
+
+
+def test_optional_encoder_inputs_are_unknown_not_false_and_temperature_resolution_is_explicit():
+    codec = encoder()
+    codec.inputs.fields.pop((0x6000,9))
+    sample = codec.decode(codec.inputs.encode({}))[0]
+    assert sample['flags']['input_a'] is None
+    assert sample['flags']['input_b'] is False
+    codec = temperature()
+    codec.presentations = [0,2]
+    rows = codec.decode(codec.encode({(0x6000,0x11):123,(0x6010,0x11):123}))
+    assert rows[0]['resolution'] == .1 and rows[0]['value'] == 12.3
+    assert rows[1]['resolution'] == .01 and rows[1]['value'] == 1.23

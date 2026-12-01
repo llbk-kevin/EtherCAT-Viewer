@@ -10,6 +10,7 @@ import time
 import pytest
 
 import viewer.worker as worker_module
+from viewer.settings import validate_bus
 from viewer.worker import Worker
 
 
@@ -144,6 +145,32 @@ def test_scan_confirm_connect_keeps_discovery_out_of_output_cycle(worker):
     worker.cycle(time.perf_counter_ns())
     assert bus.exchanges == 1 and worker.expected == 7
     assert worker.values == [0] * 8 and worker.owners() == ["locked"] * 8
+
+
+def test_confirm_topology_initializes_new_names_and_retains_existing_stable_ids(worker, monkeypatch):
+    monkeypatch.setattr(worker_module, "validate", validate_bus)
+    worker.scan("adapter-a")
+    config = worker.confirm_topology(worker.topology["fingerprint"])
+    counter = "bus-a/counter-1"
+    temperature = "bus-a/temperature-1"
+    assert config["channels"][counter] == config["channels"][temperature] == {"name": ""}
+    worker.settings["channels"][counter]["name"] = "主轴"
+    worker.settings["channels"][temperature]["name"] = "旧探头"
+
+    class ChangedHardware(NativeHardware):
+        signature = "updated-stations"
+
+        def __init__(self, interface, bus_id="", topology=None):
+            super().__init__(interface, bus_id, topology)
+            self.channels["typed"][1] = dict(id=f"{bus_id}/temperature-2", kind="temperature", unit="°C")
+
+    monkeypatch.setattr(worker_module, "Hardware", ChangedHardware)
+    worker.scan("adapter-a")
+    config = worker.confirm_topology(worker.topology["fingerprint"])
+    assert config["channels"][counter] == {"name": "主轴"}
+    assert config["channels"]["bus-a/temperature-2"] == {"name": ""}
+    assert temperature not in config["channels"]
+    assert worker.bus.exchanges == worker.bus.configured == 0
 
 
 def test_connect_rejects_adapter_changed_after_scan(worker):

@@ -45,19 +45,23 @@ def put_value(data, path, value):
 def allowed(data, path):
     if not isinstance(path, list) or not all(isinstance(p, str) and p for p in path):
         return False
-    ai = {c["id"] for c in data["topology"]["channels"]["ai"]}
-    ao = {c["id"] for c in data["topology"]["channels"]["ao"]}
+    catalog = data["topology"]["channels"]
+    ao = {c["id"] for c in catalog["ao"]}
+    voltage = ao | {c["id"] for c in catalog["ai"]}
     if len(path) == 2:
         return ((path[0] == "hardware" and path[1] in ("period_ms", "sync", "receive_timeout_us")) or
                 (path[0] == "startup" and path[1] in ("auto_connect", "open_browser", "minimized", "login")) or
                 (path[0] == "faults" and path[1] in ("consecutive", "duration_ms", "auto_reconnect", "web_wait_ms")))
     if len(path) == 3:
-        return ((path[0] == "modules" and path[1] in data["modules"] and path[2] in MODULE_DEFAULTS.get(module_models(data).get(path[1]), {}) and path[2] in data["modules"][path[1]]) or
-                (path[0] == "channels" and path[1] in ai | ao and path[2] in ("name", "calibration", "engineering", "measurements")))
+        if path[0] == "channels":
+            if path[2] == "name":
+                return path[1] in voltage or any(c["id"] == path[1] for c in catalog.get("typed", []))
+            return path[1] in voltage and path[2] in ("calibration", "engineering", "measurements")
+        return path[0] == "modules" and path[1] in data["modules"] and path[2] in MODULE_DEFAULTS.get(module_models(data).get(path[1]), {}) and path[2] in data["modules"][path[1]]
     if len(path) == 4 and path[0] == "modules":
         model = module_models(data).get(path[1])
         return (path[2] in MODULE_DEFAULTS.get(model, {}) and isinstance(data["modules"].get(path[1], {}).get(path[2]), list) and path[3] in ("0", "1"))
-    if len(path) == 4 and path[0]=="channels" and path[1] in ai|ao:
+    if len(path) == 4 and path[0]=="channels" and path[1] in voltage:
         return ((path[2]=="calibration" and path[3] in ("enabled","gain","offset")) or
                 (path[2]=="engineering" and path[3] in ("enabled","unit","voltage1","value1","voltage2","value2")))
     if len(path) == 4:

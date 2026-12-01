@@ -3,6 +3,7 @@ const el=id=>document.getElementById(id);
 const charts=new SharedCharts(el("time-window"));
 let selectedBusId="",busList=[],switchingBus=false;
 const busStates=new Map(),busSamples=new Map(),busViews=new Map();
+const sampleReceivedAt=new Map();
 try{selectedBusId=sessionStorage.getItem("viewer-bus")||"";}catch{}
 let socket,token,lastSample,state={},pending=0,lastFrame=0,activePage=null,channelLayout="",aoCount=0,commandEpoch=0;
 const pageScroll=new Map();
@@ -41,10 +42,23 @@ new ResizeObserver(revealNavigation).observe(document.querySelector(".main-nav")
 document.addEventListener("visibilitychange",()=>{if(!document.hidden){charts.schedule();diagnosticCharts.update();}});
 function hasManagement(){return token&&socket?.readyState===WebSocket.OPEN&&state.controller;}
 function canManage(){return hasManagement()&&!switchingBus;}
+function currentBusName(){return busList.find(bus=>bus.id===selectedBusId)?.name||state.bus_name||"当前总线";}
+function currentChannelProfiles(){
+  const config=settingsPanel.config;
+  return config&&config.revision>=(state.config_revision??0)?config.channels:state.channel_profiles||config?.channels||{};
+}
+function sampleAvailability(){
+  if(switchingBus||!state.connection||state.connection==="CONNECTING")return "waiting";
+  if(socket?.readyState!==WebSocket.OPEN)return "offline";
+  if(state.connection==="STALE")return "stale";
+  if(state.connection!=="OP")return "offline";
+  if(state.health==="TOLERATING")return "stale";
+  if(!lastSample||lastSample.session!==state.session)return "waiting";
+  return performance.now()-(sampleReceivedAt.get(selectedBusId)??0)>3000?"stale":"live";
+}
 function busUrl(url,busId=selectedBusId){if(!busId)return url;return url+(url.includes("?")?"&":"?")+"bus_id="+encodeURIComponent(busId);}
 function canOutput(index){return canManage()&&state.connection==="OP"&&state.ready&&state.output_owners?.[index]==="web"&&!pending;}
 function ownerLabel(owner){if(owner==="web")return"网页控制";if(!owner||owner==="locked")return"锁定";const card=state.bridge?.cards.find(c=>c.id===owner);return"TCP · "+(card?.name||owner)+(card?.controller?"":"（待客户端）");}
-function alarmLabel(flags,valid){if(!flags)return"等待数据";const labels=[];for(const[key,label]of[["underrange","欠量程"],["overrange","超量程"],["error","通道错误"],["sync_error","同步错误"],["invalid","数据无效"]])if(flags[key])labels.push(label);if(flags.status&0x6043&&!labels.length)labels.push("模块报告异常");return labels.join("、")||(valid?"正常":"暂无有效数据");}
 function channelCard(channel,output,source){const name=(output?"AO":"AI")+(source?.channel||channel),card=document.createElement("article");card.className="chart-card";card.style.setProperty("--trace",traceColors[(channel-1)%4]);card.dataset.module=source?.module_id||"";
   card.innerHTML='<div class="chart-head"><strong></strong><output class="reading">—</output></div><p class="channel-origin"></p><p class="channel-state"></p><div class="plot"></div><p class="engineering-reading"></p>';
   card.querySelector("strong").textContent=name;card.querySelector(".reading").setAttribute("aria-label",name+" 电压");card.querySelector(".channel-origin").textContent=source?.label||"等待真实模块";
@@ -59,28 +73,13 @@ function channelCard(channel,output,source){const name=(output?"AO":"AI")+(sourc
   }
   el(output?"outputs":"inputs").append(card);channelCards.push(card);charts.attach(card.querySelector(".plot"),channelCards.length-1,output);
 }
-function typedMeasurements(value){
-  if(!value||value.kind!=="counter")return "";
-  const parts=[];
-  if("period_ns" in value)parts.push("周期 "+format(value.period_ns,0," ns"));
-  if("frequency_hz" in value)parts.push("频率 "+format(value.frequency_hz,3," Hz"));
-  if(value.flags)parts.push("A "+(value.flags.input_a?"高":"低")+" · B "+(value.flags.input_b?"高":"低"));
-  return parts.join(" · ");
-}
-function typedStatus(value){
-  if(!value)return"等待数据";
-  const flags=value.flags||{};
-  const names={error:"通道错误",overrange:"超量程",underrange:"欠量程",invalid:"数据无效",sync_error:"同步错误",open_circuit:"探头断线",overflow:"计数溢出",underflow:"计数下溢"};
-  const labels=Object.entries(names).filter(([key])=>flags[key]).map(([,label])=>label);
-  return labels.join("、")||(value.valid?"正常":"暂无有效数据");
-}
 function renderBusSelector(){
   if(state.buses)busList=state.buses;
   const select=el("bus-select"),key=JSON.stringify(busList.map(b=>[b.id,b.name,b.connection]));
   if(select.dataset.key!==key){
     select.dataset.key=key;
     select.replaceChildren();
-    for(const bus of busList)select.add(new Option(bus.name+" · "+(bus.connection==="OP"?"已连接":bus.connection==="FAULT"?"故障":"未连接"),bus.id));
+    for(const bus of busList)select.add(new Option(bus.name+" · "+({OP:"已连接",CONNECTING:"连接中",FAULT:"故障",STALE:"数据过期"}[bus.connection]||"未连接"),bus.id));
     if(!busList.length)select.add(new Option("请添加 EtherCAT 总线",""));
   }
   select.value=selectedBusId;
@@ -171,13 +170,35 @@ el("bus-dialog").querySelector("form").onsubmit=async event=>{
   }catch(error){el("bus-dialog-error").textContent=error.message;}
   finally{el("bus-dialog-apply").disabled=false;}
 };
-function renderTopology(){
+function inputReports(channels,sample,availability){
+  const reports=new Map();
+  (channels.ai||[]).forEach((source,i)=>{
+    const entry=sample&&{value:sample.ai?.[i],valid:sample.valid?.[i],flags:sample.flags?.[i]};
+    reports.set(source.id,{source,status:channelStatus(entry,availability)});
+  });
+  for(const source of channels.typed||[])reports.set(source.id,{source,status:channelStatus(typedSample(sample,source),availability)});
+  return reports;
+}
+function topologyDiagnostic(device,reports,availability){
+  if(device.supported===false||device.kind==="unsupported")return "尚未支持";
+  if(availability==="offline")return "离线 · 等待连接";
+  if(availability==="stale")return "通信数据过期";
+  if(state.connection!=="OP")return "等待通信";
+  if(device.al_status&&Number(device.al_status)!==0)return "设备通信报警";
+  if(Number(device.state)!==8)return "等待从站 OP";
+  const channels=[...reports.values()].filter(row=>row.source.module_id===(device.module_id||device.id));
+  const alarm=channels.filter(row=>row.status.kind==="alarm");
+  if(alarm.length)return "通信正常 · "+alarm.length+" 路通道报警（"+alarm.map(row=>channelDisplayName(row.source,currentChannelProfiles())).join("、")+"）";
+  if(channels.some(row=>row.status.kind==="waiting"))return "通信正常 · 等待通道数据";
+  return channels.length?"通信正常 · 通道数据有效":"通信正常";
+}
+function renderTopology(reports,availability){
   const topology=state.discovery||state.topology||settingsPanel.config?.topology||{};
   const devices=state.devices?.length?state.devices:topology.devices||[];
   text("topology-identity-note",topology.identity_notice||"");
-  const connected=state.connection==="OP";
-  rows("devices",devices.map((d,i)=>[d.position||i+1,d.label||d.name,connected?({"0x08":"运行 OP","0x04":"安全运行 SAFEOP","0x02":"预运行 PREOP","0x01":"初始化 INIT"}[d.state]||d.state||"未知"):d.state||"等待连接",d.al_status&&d.al_status!=="0x0000"?"设备错误，详见诊断":d.supported===false?"尚未支持":"正常"]));
-  const key=JSON.stringify([selectedBusId,devices.map(d=>[d.module_id,d.station_id,d.station_index,d.name,d.supported])]);
+  const connected=state.connection==="OP"&&availability!=="offline"&&availability!=="stale";
+  rows("devices",devices.map((d,i)=>[d.position||i+1,d.label||d.name,connected?({"0x08":"运行 OP","0x04":"安全运行 SAFEOP","0x02":"预运行 PREOP","0x01":"初始化 INIT"}[d.state]||d.state||"未知"):"等待连接",topologyDiagnostic(d,reports,availability)]));
+  const key=JSON.stringify([selectedBusId,currentBusName(),devices.map(d=>[d.module_id,d.station_id,d.station_index,d.name,d.supported])]);
   if(el("topology").dataset.key!==key){
     el("topology").dataset.key=key;el("topology").replaceChildren();
     const groups=new Map();
@@ -186,7 +207,7 @@ function renderTopology(){
       if(!groups.has(stationId)){
         const section=document.createElement("section");section.className="station-group";
         const title=document.createElement("h4");title.className="station-heading";
-        title.textContent=(busList.find(b=>b.id===selectedBusId)?.name||"当前总线")+"／"+(device.station_index?"耦合器 "+device.station_index:"未确认站组");
+        title.textContent=currentBusName()+"／"+(device.station_index?"耦合器 "+device.station_index:"未确认站组");
         const modules=document.createElement("div");modules.className="station-modules";section.append(title,modules);el("topology").append(section);groups.set(stationId,modules);
       }
       const box=document.createElement("div"),button=document.createElement("button");
@@ -209,23 +230,24 @@ function renderTopology(){
   text("bus-summary",devices.length?devices.length+" 个从站 · "+new Set(devices.map(d=>d.station_id).filter(Boolean)).size+" 组耦合器":"等待扫描");
 }
 function typedSample(sample,source){
-  const values=sample?.typed;
-  return Array.isArray(values)?values.find(v=>(v.channel_id||v.id)===source.id):values?.[source.id];
-}
-function typedLabel(source){
-  return source.kind==="counter"?"计数":source.kind==="temperature"?"温度":source.kind==="frequency"?"频率":source.kind==="period"?"周期":source.kind;
+  if(!sample)return null;
+  const find=values=>Array.isArray(values)?values.find(v=>(v.channel_id||v.id)===source.id):values?.[source.id];
+  const value=find(sample.typed),reported=find(state.typed);
+  return value?.valid&&reported?.valid===false?reported:value;
 }
 function typedCard(source,index){
   const card=document.createElement("article");
   card.className="chart-card";
   card.dataset.module=source.module_id;
   card.innerHTML='<div class="chart-head"><strong></strong><output class="reading">—</output></div><p class="channel-origin"></p><p class="channel-state"></p><div class="plot"></div><p class="typed-extra muted"></p>';
-  card.querySelector("strong").textContent=typedLabel(source)+" "+source.channel;
-  card.querySelector(".channel-origin").textContent=source.label;
-  card.querySelector(".reading").setAttribute("aria-label",source.label+" "+(source.unit||""));
+  card.style.setProperty("--trace",traceColors[index%4]);
+  card.querySelector("strong").textContent=channelDisplayName(source,currentChannelProfiles());
+  card.querySelector(".channel-origin").textContent=channelOrigin(source,currentBusName());
+  card.querySelector(".reading").setAttribute("aria-label",source.label+" "+unitDisplay(source.unit));
+  if(source.kind==="counter")card.querySelector(".channel-state").after(encoderSignalInfo());
   el("typed-inputs").append(card);
   typedCards.push({card,source});
-  charts.attach(card.querySelector(".plot"),index,false);
+  charts.attach(card.querySelector(".plot"),index,false,source);
 }
 function ensureChannels(){
   const channels=state.channels||settingsPanel.config?.topology?.channels||{ai:[],ao:[],typed:[]};
@@ -265,34 +287,40 @@ function renderGenerator(form,index){const shape=form.querySelector(".shape"),vo
   const points=1000/period/frequency.valueAsNumber,info=form.querySelector(".wave-info");info.classList.toggle("warning",!dc&&points<20);info.textContent=dc?"物理目标 −10 至 +10 V":"约 "+(Number.isFinite(points)?points.toFixed(1):"—")+" 点 / 波形周期"+(points<20?" · 台阶明显":"");
   if(!form.dataset.dirty&&document.activeElement?.closest("form")!==form){const wave=state.wave_tasks?.[index];if(wave&&wave.shape!=="table"){shape.value=wave.shape;frequency.value=wave.frequency;voltage.value=wave.peak;}else if(!wave){shape.value="dc";if(unit.value==="voltage"&&Number.isFinite(state.targets?.[index]))voltage.value=state.targets[index].toFixed(5);}}
 }
-function renderDiagnostics(){const online=state.connection==="OP",stats=state.timing||{};text("target-metric",(state.period_ms||10)+" ms");text("interval-metric",online?format(stats.interval?.latest):"—");text("roundtrip-metric",online?format(stats.roundtrip?.latest):"—");text("rate-metric",online?format(stats.update_hz,1," Hz"):"—");text("wkc",online?(state.wkc??"—")+" / "+(state.expected_wkc??"—"):"—");text("error-metric",String(state.errors??0));text("missed-metric",String(state.missed??0));text("fault-detail",[state.reason,state.zero,state.health==="TOLERATING"?"容错中："+state.bad_count+" 次，"+format(state.bad_duration_ms):"",!online&&state.last_error?"上次异常："+state.last_error:""].filter(Boolean).join(" · "));
+function renderDiagnostics(reports,availability){const online=state.connection==="OP",stats=state.timing||{};text("target-metric",(state.period_ms||10)+" ms");text("interval-metric",online?format(stats.interval?.latest):"—");text("roundtrip-metric",online?format(stats.roundtrip?.latest):"—");text("rate-metric",online?format(stats.update_hz,1," Hz"):"—");text("wkc",online?(state.wkc??"—")+" / "+(state.expected_wkc??"—"):"—");text("error-metric",String(state.errors??0));text("missed-metric",String(state.missed??0));text("fault-detail",[state.reason,state.zero,state.health==="TOLERATING"?"容错中："+state.bad_count+" 次，"+format(state.bad_duration_ms):"",!online&&state.last_error?"上次异常："+state.last_error:""].filter(Boolean).join(" · "));
   el("fault-detail").classList.toggle("error",state.health==="FAULT"||state.health==="TOLERATING");
   rows("timing-details",[["实际周期间隔",stats.interval],["主站收发耗时",stats.roundtrip]].map(([name,s])=>[name,...["latest","median","p95","max"].map(k=>format(s?.[k])),s?.count??0]));
   text("viewer-drops","原始源遗漏 "+(state.source_drops??0)+" · 工作进程网页遥测遗漏 "+(state.dropped??0)+" · 本页推送遗漏 "+(state.viewer_drops??0));
-  const parent=el("input-alarms"),channels=state.channels?.ai||[];
-  const key=JSON.stringify([selectedBusId,channels,lastSample?.flags,lastSample?.valid,lastSample?.typed,state.hardware_details]);
+  const parent=el("input-alarms"),diagnostics=[];
+  for(const {source,status} of reports.values()){
+    const name=channelDisplayName(source,currentChannelProfiles());
+    diagnostics.push([name,channelOrigin(source,currentBusName()),status.label,status.kind]);
+  }
+  for(const module of state.hardware_details||[]){
+    if(module.kind!=="ao")continue;
+    const device=state.devices?.find(d=>d.module_id===module.id)||settingsPanel.config?.topology.devices.find(d=>d.module_id===module.id);
+    const source=device?.label||"从站 "+module.position+" / "+module.name;
+    const sync=availability==="live"?module.sync_error===true?{kind:"alarm",label:"同步报警"}:module.sync_error===false?{kind:"normal",label:"最近同步检查正常（低频读取）"}:{kind:"waiting",label:"等待同步状态"}:channelStatus(null,availability);
+    diagnostics.push(["输出模块同步",currentBusName()+" / "+source,sync.label+" · 端子电压需实测",sync.kind]);
+  }
+  const key=JSON.stringify(diagnostics);
   if(parent.dataset.key!==key){
     parent.dataset.key=key;parent.replaceChildren();
-    const add=(label,message,warning)=>{
+    for(const [name,origin,message,kind] of diagnostics){
       const node=document.createElement("div");
-      node.className="channel-alarm"+(warning?" warning":"");
-      node.textContent=label+" · "+message;parent.append(node);
-    };
-    channels.forEach((channel,index)=>add(channel.label,alarmLabel(lastSample?.flags[index],lastSample?.valid[index]),!lastSample?.valid[index]));
-    for(const channel of state.channels?.typed||[]){
-      const value=typedSample(lastSample,channel);
-      add(channel.label,typedStatus(value),!value?.valid);
-    }
-    for(const module of state.hardware_details||[]){
-      if(module.kind!=="ao")continue;
-      const device=state.devices?.find(d=>d.module_id===module.id)||settingsPanel.config?.topology.devices.find(d=>d.module_id===module.id);
-      const label=device?.label||"从站 "+module.position+" · "+module.name;
-      add(label,module.sync_error?"同步错误":module.sync_error===false?"最近同步检查正常（低频读取）":"同步状态未知",module.sync_error);
+      node.className="channel-alarm";node.dataset.status=kind;
+      const title=document.createElement("strong"),detail=document.createElement("div");
+      title.textContent=name+" · "+message;detail.className="channel-origin";detail.textContent=origin;
+      node.append(title,detail);parent.append(node);
     }
   }
 }
 function render(){ensureChannels();const connected=state.connection==="OP",managed=canManage(),transport=socket?.readyState===WebSocket.OPEN,operating=state.operation?.state==="running";
-  text("connection",!transport?"管理离线":connected?(state.health==="TOLERATING"?"容错中":"已连接 · OP"):state.connection==="CONNECTING"?"正在连接":state.connection==="FAULT"?"通信故障":"未连接");el("connection-item").classList.toggle("online",connected&&transport&&state.health!=="TOLERATING");el("connection-item").classList.toggle("offline",!transport||(!connected&&state.connection!=="CONNECTING"));el("connection-item").classList.toggle("connecting",transport&&(state.connection==="CONNECTING"||state.health==="TOLERATING"));
+  const availability=sampleAvailability(),tolerating=state.health==="TOLERATING";
+  text("connection",!transport?"管理离线":tolerating?"容错中":availability==="stale"?"通信数据过期":connected?"已连接 · OP":state.connection==="CONNECTING"?"正在连接":state.connection==="FAULT"?"通信故障":"未连接");
+  el("connection-item").classList.toggle("online",connected&&transport&&!tolerating&&availability!=="stale");
+  el("connection-item").classList.toggle("offline",!transport||(!connected&&state.connection!=="CONNECTING"&&availability!=="stale"));
+  el("connection-item").classList.toggle("connecting",transport&&(state.connection==="CONNECTING"||tolerating||availability==="stale"));
   renderBusSelector();document.querySelector('[href^="/api/diagnostics/export"]').href=busUrl("/api/diagnostics/export");text("station-count",connected?(state.devices?.length||0)+" 从站":"— 从站");text("tcp-count","TCP "+(state.bridge?.cards||[]).reduce((n,c)=>n+c.connections,0));
   text("management-state",!transport?"管理离线":managed?"本页管理":"本页只读");const manager=el("management-button");manager.disabled=!!managed||!transport||claimPending;manager.classList.toggle("is-manager",!!managed);manager.setAttribute("aria-label",managed?"本页管理，AO 写权限独立授权":transport?"本页只读，点击切换管理到本页":"管理离线");manager.title=managed?"本页拥有管理身份；AO 写权限仍按通道独立授权":"点击取得管理身份，原管理页会转为只读";
   el("refresh").disabled=!transport||!!pending;el("adapters").disabled=!managed||!!pending||operating;
@@ -310,16 +338,29 @@ function render(){ensureChannels();const connected=state.connection==="OP",manag
   el("global-zero").disabled=!hasManagement();el("scan").disabled=!managed||!!pending||operating||!selected||connected;
   el("export").href=busUrl("/api/recording");
   const owners=state.output_owners||[],free=owners.some(x=>x==="locked");el("arm").disabled=!managed||!state.ready||!free||!!pending;el("record").disabled=!managed||(!connected&&!state.recording)||!!pending;text("record",state.recording?"停止记录":"开始记录");el("export").hidden=!state.export;
-  renderTopology();
-  const sample=connected&&lastSample?.session===state.session?lastSample:null;
-  channelCards.forEach((card,index)=>{const output=index<aoCount,i=output?index:index-aoCount,value=output?sample?.ao[i]:sample?.ai[i],source=state.channels?.[output?"ao":"ai"]?.[i],profile=state.channel_profiles?.[source?.id];card.querySelector(".reading").textContent=format(value,3," V");
-    card.querySelector("strong").textContent=(output?"AO":"AI")+(source?.channel||i+1)+(profile?.name?" · "+profile.name:"");
-    card.querySelector(".channel-state").textContent=output?ownerLabel(owners[i]):alarmLabel(sample?.flags[i],sample?.valid[i]);
-    const engineering=output?sample?.ao_engineering?.[i]:sample?.engineering?.[i];card.querySelector(".engineering-reading").textContent=profile?.engineering?.enabled?format(engineering,3," "+profile.engineering.unit):"";
+  const sample=availability==="live"?lastSample:null;
+  const catalog=state.channels||settingsPanel.config?.topology.channels||{},profiles=currentChannelProfiles();
+  const reports=inputReports(catalog,sample,availability);
+  renderTopology(reports,availability);
+  channelCards.forEach((card,index)=>{const output=index<aoCount,i=output?index:index-aoCount,value=output?sample?.ao?.[i]:sample?.ai?.[i],source=catalog[output?"ao":"ai"][i],profile=profiles[source.id];
+    const readingStatus=output?channelStatus(sample&&{value,valid:sample.ao_valid??Number.isFinite(value)},availability):reports.get(source.id).status;
+    card.querySelector(".reading").textContent=readingStatus.kind==="normal"?format(value,3," V"):"—";
+    card.querySelector("strong").textContent=channelDisplayName(source,profiles);
+    card.querySelector(".channel-origin").textContent=channelOrigin(source,currentBusName());
+    paintChannelStatus(card.querySelector(".channel-state"),output?{kind:readingStatus.kind,label:readingStatus.label+" · "+ownerLabel(owners[i])}:readingStatus);
+    const engineering=output?sample?.ao_engineering?.[i]:sample?.engineering?.[i];card.querySelector(".engineering-reading").textContent=profile?.engineering?.enabled&&readingStatus.kind==="normal"?format(engineering,3," "+profile.engineering.unit):"";
     if(output){card.querySelector(".arm-channel").disabled=!managed||!state.ready||owners[i]!=="locked"||!!pending;card.querySelector(".lock-channel").disabled=!managed||owners[i]!=="web"||!!pending;renderGenerator(card.querySelector("form"),i);}
   });
-  for(const {card,source} of typedCards){const value=typedSample(sample,source);card.querySelector(".reading").textContent=value?.valid?format(value.value,source.kind==="counter"?0:3," "+(value.unit||source.unit||"")):"—";card.querySelector(".channel-state").textContent=typedStatus(value);card.querySelector(".typed-extra").textContent=typedMeasurements(value);}
-  const alarmCount=(lastSample?.valid?.filter(v=>!v).length||0)+(lastSample?.typed?.filter(v=>!v.valid).length||0);text("alarm-count",alarmCount?String(alarmCount):"");renderDiagnostics();bridgePanel.render(state,!!pending,settingsPanel.config);settingsPanel.render({...state,typed:lastSample?.typed||state.typed});const dirty=settingsPanel.store.dirty||bridgePanel.dirty;text("config-warning",dirty?"有未应用修改":"");el("config-warning").hidden=!dirty;
+  for(const {card,source} of typedCards){
+    const value=typedSample(sample,source);
+    card.querySelector("strong").textContent=channelDisplayName(source,profiles);
+    card.querySelector(".channel-origin").textContent=channelOrigin(source,currentBusName());
+    card.querySelector(".reading").textContent=typedReading(value,source,availability);
+    paintChannelStatus(card.querySelector(".channel-state"),reports.get(source.id).status);
+    card.querySelector(".typed-extra").textContent=typedMeasurements(value,availability);
+  }
+  const alarmCount=[...reports.values()].filter(row=>row.status.kind==="alarm").length;
+  text("alarm-count",alarmCount?String(alarmCount):"");renderDiagnostics(reports,availability);bridgePanel.render(state,!!pending,settingsPanel.config);settingsPanel.render({...state,currentSample:sample,sampleAvailability:availability});const dirty=settingsPanel.store.dirty||bridgePanel.dirty;text("config-warning",dirty?"有未应用修改":"");el("config-warning").hidden=!dirty;
 }
 async function refresh(){try{const response=await fetch("/api/adapters",{signal:AbortSignal.timeout(10000)}),data=await response.json();if(!response.ok)throw Error(data.detail);const select=el("adapters"),selected=selectedAdapter??(state.interface||select.value||settingsPanel.config?.hardware.interface);select.replaceChildren(new Option(data.items.length?"请选择专用有线网卡":"未发现物理有线网卡",""));for(const item of data.items){const option=new Option([item.name,item.status==="Up"?"链路已连接":"链路未连接",item.speed,!item.interface?"Npcap 不可用":""].filter(Boolean).join(" · "),item.interface||"");option.dataset.name=item.name;option.disabled=item.status!=="Up"||!item.interface;select.add(option);if(item.interface===selected)option.selected=true;}if(data.error)showMessage(data.error,true);}catch(error){showMessage(error.message,true);}render();}
 async function requestSetting(action,args={}){const requestBusId=selectedBusId;if(switchingBus&&action!=="zero")throw Error("正在切换总线，请等待当前总线加载完成");if(!(action==="zero"?hasManagement():canManage()))throw Error("本页为只读，请先切换管理到本页");const response=await fetch("/api/commands",{method:"POST",headers:{"content-type":"application/json","x-viewer-session":token},body:JSON.stringify({id:crypto.randomUUID(),action,args:{...args,bus_id:requestBusId,connection_epoch:state.connection_epoch??state.session}}),signal:AbortSignal.timeout(action==="apply_settings"?45000:18000)});const data=await response.json();if(!response.ok||!data.ok){const error=Error(typeof data.detail==="string"?data.detail:data.detail?.message||data.error||"命令失败");error.paths=data.detail?.paths||[];throw error;}if(data.result){const resultState={...busStates.get(requestBusId),...data.result};busStates.set(requestBusId,resultState);if(requestBusId===selectedBusId)state=resultState;}
@@ -343,19 +384,21 @@ function acceptPacket(packet){
   if(!selectedBusId&&id)selectedBusId=id;
   if(packet.status&&id){
     const previous=busStates.get(id);
-    if(previous&&previous.session!==packet.status.session)busSamples.delete(id);
+    if(previous&&previous.session!==packet.status.session){busSamples.delete(id);sampleReceivedAt.delete(id);}
     busStates.set(id,packet.status);
   }
   if(packet.samples?.length&&id){
     let samples=busSamples.get(id)||[];
     const last=samples.at(-1);
-    samples.push(...packet.samples.filter(s=>!last||s.session!==last.session||s.seq>last.seq));
+    const incoming=packet.samples.filter(s=>!last||s.session!==last.session||s.seq>last.seq);
+    if(incoming.length)sampleReceivedAt.set(id,performance.now());
+    samples.push(...incoming);
     const cutoff=samples.at(-1).time_ns-HISTORY_SECONDS*1e9;
     samples=samples.filter(s=>s.time_ns>=cutoff);
     busSamples.set(id,samples);
   }
   if(id===selectedBusId){
-    if(state.session!==packet.status?.session){lastSample=null;channelLayout="";}
+    if(packet.status&&state.session!==packet.status.session){lastSample=null;channelLayout="";}
     state=packet.status||state;
     if(packet.controller!=null)state.controller=packet.controller;
     lastSample=busSamples.get(id)?.at(-1)||null;
@@ -384,7 +427,10 @@ function connectWebSocket(){
   socket.onclose=()=>{token=null;render();setTimeout(connectWebSocket,1000);};
   socket.onerror=()=>{};
 }
-setInterval(()=>{if(socket?.readyState===WebSocket.OPEN){if(token&&performance.now()-lastFrame>3000)socket.close();else socket.send("heartbeat");}},500);
+setInterval(()=>{
+  if(socket?.readyState===WebSocket.OPEN){if(token&&performance.now()-lastFrame>3000)socket.close();else socket.send("heartbeat");}
+  if(settingsPanel.state.sampleAvailability!==sampleAvailability())render();
+},500);
 const tooltip=el("tooltip");function showTip(node){tooltip.textContent=node.dataset.help;tooltip.hidden=false;const r=node.getBoundingClientRect();tooltip.style.left=Math.max(8,Math.min(innerWidth-340,r.left))+"px";tooltip.style.top=Math.min(innerHeight-160,r.bottom+8)+"px";node.setAttribute("aria-describedby","tooltip");}
 document.addEventListener("mouseover",e=>{if(e.target.closest(".info"))showTip(e.target.closest(".info"));});document.addEventListener("mouseout",e=>{if(e.target.closest(".info"))tooltip.hidden=true;});document.addEventListener("focusin",e=>{if(e.target.closest(".info"))showTip(e.target.closest(".info"));});document.addEventListener("focusout",()=>tooltip.hidden=true);document.addEventListener("click",e=>{if(e.target.closest(".info")){e.preventDefault();showTip(e.target.closest(".info"));}else tooltip.hidden=true;});
 window.addEventListener("pagehide",()=>{if(socket?.readyState===WebSocket.OPEN)socket.send("pagehide");});
