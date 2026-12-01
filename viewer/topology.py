@@ -104,8 +104,49 @@ def match_identity(row, aliases, serials, old_aliases, old_serials, old_slots):
 
 
 def discover(slaves, bus_id="", previous=None, inspect=False):
+    return from_descriptors([descriptor(slave, i, inspect) for i, slave in enumerate(slaves, 1)], bus_id, previous)
+
+
+def from_descriptors(descriptors, bus_id="", previous=None):
+    """同一身份匹配入口；原生进程已读取的描述不再触碰主站或网卡。"""
+    if not isinstance(descriptors,list) or len(descriptors)>200:
+        raise ValueError("从站描述数量超出当前主站资源范围")
+    rows = deepcopy(descriptors)
+    for position,row in enumerate(rows,1):
+        if not isinstance(row,dict) or row.get("position") != position:
+            raise ValueError("从站描述必须按实际位置连续排列")
+        for key in ("vendor","product","revision"):
+            if type(row.get(key)) is not int or not 0 <= row[key] <= 0xffffffff:
+                raise ValueError("从站描述的产品身份无效")
+        for key,maximum in (("serial",0xffffffff),("alias",0xffff)):
+            if row.get(key) is not None and (type(row[key]) is not int or not 0 <= row[key] <= maximum):
+                raise ValueError("从站描述的序列号或别名无效")
+        links=row.get("port_links")
+        if links is not None and (not isinstance(links,list) or len(links)!=4 or any(type(v) is not bool for v in links)):
+            raise ValueError("从站端口链路描述无效")
+        model,kind,count = PRODUCTS.get(row["product"],(row.get("name","未知模块"),"unsupported",0)) if row["vendor"]==2 else (row.get("name","未知模块"),"unsupported",0)
+        row.update(name=model,kind=kind,channel_count=count,slave_position=position,
+                   serial_unique_candidate=bool(row.get("serial") and row["serial"]>0xffff))
+        row.setdefault("serial",None);row.setdefault("alias",None);row.setdefault("port_links",None)
+        if not isinstance(row.get("issues",[]),list) or any(not isinstance(v,str) for v in row.get("issues",[])):
+            raise ValueError("从站问题描述必须是文本列表")
+        row.setdefault("issues",[])
+        pdo=row.setdefault("pdo",{})
+        if not isinstance(pdo,dict) or any(key not in (str(0x1c12),str(0x1c13)) for key in pdo):
+            raise ValueError("PDO 分配描述无效")
+        for entries in pdo.values():
+            if not isinstance(entries,list) or not 1<=len(entries)<=1024:
+                raise ValueError("PDO 描述条目数无效")
+            offset=0
+            for entry in entries:
+                if not isinstance(entry,dict) or set(entry)!={"index","sub","width","offset"}:
+                    raise ValueError("PDO 描述字段无效")
+                if any(type(entry[key]) is not int for key in entry):
+                    raise ValueError("PDO 描述必须使用整数")
+                if not(0<=entry["index"]<=0xffff and 0<=entry["sub"]<=0xff and 1<=entry["width"]<=255 and entry["offset"]==offset):
+                    raise ValueError("PDO 位偏移或长度异常")
+                offset+=entry["width"]
     previous = previous or {}
-    rows = [descriptor(slave, i, inspect) for i, slave in enumerate(slaves, 1)]
     old_modules = previous.get("modules", [])
     issues, stations, modules = [], [], []
     if not rows or rows[0]["kind"] != "coupler":

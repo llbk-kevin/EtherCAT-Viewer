@@ -8,6 +8,10 @@ PySOEM 1.1.13 使用 MIT 许可证。其 Windows wheel 静态编入 SOEM 代码�
 - 源码包 `pysoem-1.1.13.tar.gz` 的 SHA-256 为 `4be98d8531e492f2ee5d21f6ef51e51493a10ee1322ed22e909c91a8bcfff950`。其中 `soem/` 为 SOEM 源码。
 - [SOEM 1.4 许可证及例外](licenses/SOEM-LICENSE.txt) · [GPL-2.0 完整许可](licenses/GPL-2.0.txt)
 
+原生内核仍从上述固定源码包构建 SOEM，源码中的子模块快照为 `f8cb60b05f74e2329e2153640948bb2cef882449`。下载校验、工具链及局部修复清单见 [原生依赖锁定文件](viewer/native/dependencies.json)。不使用 SOEM 2.0，也不以系统中另外安装的 SOEM 版本替换该快照。
+
+原生控制管道使用 nlohmann/json 3.11.3，遵循 MIT 许可证。[上游源码与发行](https://github.com/nlohmann/json/releases/tag/v3.11.3) · [完整许可](licenses/nlohmann-json-LICENSE.MIT)。构建脚本分别校验单头文件与许可文本的 SHA-256；它们用于低频控制消息，不在每个 PDO 周期构造 JSON 样本。
+
 ## 二、网页和打包依赖
 
 仪表盘内置 uPlot 1.6.32，版权和许可见 [uPlot 许可证](viewer/static/vendor/LICENSE)。刷新图标使用 Lucide 的 rotate-cw SVG，按 ISC 许可证提供，原图和完整许可保存在 [vendor/lucide](viewer/static/vendor/lucide/)，来源为 [Lucide 官方源码](https://github.com/lucide-icons/lucide/blob/main/icons/rotate-cw.svg)。EXE 解包时包含 Python 与随包收集到的依赖许可，许可文件位于运行资源的 `licenses/` 目录。

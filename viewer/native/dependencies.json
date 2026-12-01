@@ -1,0 +1,36 @@
+{
+  "toolchain": {
+    "cmake": "4.4.3",
+    "generator": "Visual Studio 17 2022",
+    "platform": "x64",
+    "windows_sdk": "10.0.26100.0",
+    "toolset": "v143",
+    "vc_tools": "14.44.35207",
+    "msvc": "19.44.35230.0",
+    "visual_studio": "17.14.37906.3",
+    "python": "3.12"
+  },
+  "soem": {
+    "distribution": "pysoem",
+    "version": "1.1.13",
+    "file": "pysoem-1.1.13.tar.gz",
+    "url": "https://files.pythonhosted.org/packages/76/32/69116eb84c8f11a64561080a1401187a904afcaee4d7bd4e9717b0a21d4e/pysoem-1.1.13.tar.gz",
+    "sha256": "4be98d8531e492f2ee5d21f6ef51e51493a10ee1322ed22e909c91a8bcfff950",
+    "pysoem_commit": "8c39bd37b3f1bfa17ba4275151f087b3ef81002c",
+    "soem_gitlink": "f8cb60b05f74e2329e2153640948bb2cef882449",
+    "license": "GPL-2.0 with SOEM linking exception",
+    "local_patches": []
+  },
+  "json": {
+    "version": "3.11.3",
+    "file": "nlohmann-3.11.3-json.hpp",
+    "url": "https://raw.githubusercontent.com/nlohmann/json/v3.11.3/single_include/nlohmann/json.hpp",
+    "release": "https://github.com/nlohmann/json/releases/tag/v3.11.3",
+    "sha256": "9bea4c8066ef4a1c206b2be5a36302f8926f7fdc6087af5d20b417d0cf103ea6"
+  },
+  "json_license": {
+    "file": "nlohmann-3.11.3-LICENSE.MIT",
+    "url": "https://raw.githubusercontent.com/nlohmann/json/v3.11.3/LICENSE.MIT",
+    "sha256": "86b998c792894ccb911a1cb7994f7a9652894e7a094c0b5e45be2f553f45cf14"
+  }
+}
