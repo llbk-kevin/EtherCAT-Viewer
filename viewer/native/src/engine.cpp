@@ -1,0 +1,1340 @@
+#include "engine.hpp"
+#include "control.hpp"
+#include "sample.hpp"
+
+#include <windows.h>
+#include <bcrypt.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <deque>
+#include <limits>
+#include <map>
+#include <stdexcept>
+#include <utility>
+
+#ifdef interface
+#undef interface
+#endif
+
+namespace viewer {
+namespace {
+
+constexpr uint64_t ms = 1'000'000, second = 1000 * ms;
+constexpr uint64_t lease_timeout = 2 * second;
+constexpr size_t ledger_capacity = 256, history_epochs = 4;
+
+void require(bool condition, const std::string& error) {
+    if (!condition) throw std::invalid_argument(error);
+}
+void require(bool condition, const char* error) {
+    if (!condition) throw std::invalid_argument(error);
+}
+
+int integer(const json& object, const char* key, int lo, int hi, int fallback) {
+    if (!object.contains(key)) return fallback;
+    const auto& field = object.at(key);
+    require(field.is_number_integer() && field >= lo && field <= hi, std::string("invalid ") + key);
+    return field.get<int>();
+}
+
+std::string new_epoch() {
+    std::array<unsigned char,16> bytes;
+    if (BCryptGenRandom(nullptr, bytes.data(), ULONG(bytes.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+        throw std::runtime_error("无法创建连接代次");
+    static constexpr char digits[] = "0123456789abcdef";
+    std::string epoch;
+    for (const auto b : bytes) { epoch += digits[b >> 4]; epoch += digits[b & 15]; }
+    return epoch;
+}
+
+using Digest = std::array<unsigned char,32>;
+Digest fingerprint(const json& frame) {
+    const auto bytes = frame.dump();
+    Digest result;
+    if (BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0,
+                   reinterpret_cast<PUCHAR>(const_cast<char*>(bytes.data())), ULONG(bytes.size()),
+                   result.data(), ULONG(result.size())) < 0) throw std::runtime_error("命令摘要失败");
+    return result;
+}
+
+json identity(const Scope& s) {
+    return {{"run_id",s.run_id},{"bus_id",s.bus_id},{"connection_epoch",s.connection_epoch}};
+}
+
+bool same_hardware(const json& topology, const json& actual) {
+    if (!topology.value("confirmed",false) || !topology.at("issues").empty() ||
+        !actual.is_array() || actual.empty() || !topology.contains("modules") ||
+        topology.at("modules").size() != actual.size()) return false;
+    for (size_t i = 0; i < actual.size(); ++i) {
+        const auto& found = actual.at(i);
+        const auto& saved = topology.at("modules").at(i);
+        if (!found.at("issues").empty() || found.at("kind") == "unsupported") return false;
+        for (const char* key : {"position","vendor","product","revision","serial","alias","pdo","kind",
+                                "port_links","channel_count"})
+            if (!saved.contains(key) || saved.at(key) != found.at(key)) return false;
+    }
+    return true;
+}
+
+struct Observation {
+    std::array<uint8_t,1000> window{};
+    std::array<unsigned,3> count{};
+    size_t head = 0, used = 0;
+    uint64_t first = 0, consecutive = 0, latest = 0;
+    bool stable = false;
+
+    void observe(uint8_t validity, uint64_t now) noexcept {
+        if (used == window.size()) --count[window[head]];
+        else ++used;
+        window[head] = validity;
+        ++count[validity];
+        head = (head + 1) % window.size();
+        latest = now;
+        if (validity == 1) {
+            if (!consecutive++) first = now;
+        } else first = consecutive = 0;
+        stable = consecutive >= 100 && now - first >= 100 * ms;
+    }
+    json stats() const {
+        return {{"valid",count[1]},{"invalid",count[0]},{"unknown",count[2]},{"ready",stable},
+                {"observed",used},{"window_size",window.size()},{"consecutive",consecutive},
+                {"duration_ns",consecutive ? latest-first : 0}};
+    }
+};
+
+struct Key { std::string epoch; uint64_t id; };
+struct Record {
+    uint64_t id;
+    Digest digest;
+    std::string state = "started";
+    std::string result; // bounded serialized immutable reply for QUERY/duplicate.
+    std::string retired_scope;
+};
+struct Ledger {
+    std::string epoch;
+    uint64_t high_water = 0;
+    std::deque<Record> records;
+    size_t stored_bytes = 0;
+    Record* find(uint64_t id) {
+        for (auto& entry : records) if (entry.id == id) return &entry;
+        return nullptr;
+    }
+    bool evict() {
+        auto it = std::find_if(records.begin(),records.end(),[](const Record& r){return r.state == "final";});
+        if (it == records.end()) return false;
+        stored_bytes -= it->result.size();
+        records.erase(it);
+        return true;
+    }
+};
+
+struct Pending {
+    Key key;
+    uint64_t generation, deadline;
+    std::string action, counter;
+    std::string card;
+    std::vector<size_t> outputs;
+};
+
+struct Read {
+    int position, address, sub, size;
+    std::string category, field, path;
+    size_t group = 0, part = 0;
+};
+struct ReadGroup {
+    size_t count = 0, next_part = 0;
+    uint64_t due = 0, updated = 0, round = 1, retry_after = 0;
+    bool maintenance = false;
+    json values = json::array(), last_values = nullptr;
+};
+struct Scaling { bool enabled; double v1, y1, slope; };
+struct Watchdog {
+    int position;
+    uint64_t timeout_ns, timer_read_ns, sm_read_ns;
+    bool sm_enabled = true;
+};
+
+const char* receipt_name(SampleReceipt r) {
+    switch (r) {
+    case SampleReceipt::acknowledged: return "acknowledged";
+    case SampleReceipt::pending: return "pending";
+    case SampleReceipt::not_requested: return "not_requested";
+    default: return "unknown";
+    }
+}
+} // namespace
+
+struct Engine::Impl {
+    Scope scope;
+    EnginePort& port;
+    const size_t payload_limit;
+    DeviceFactory make_device;
+    std::function<uint64_t()> clock;
+    Control control;
+    std::unique_ptr<BusDevice> bus;
+    std::deque<Ledger> ledgers;
+    Ledger retired{"retired-protection"};
+    std::optional<Pending> pending;
+    std::deque<Pending> protections;
+    json config = nullptr, discovery = json::array(), hardware = json::object();
+    json protection, shutdown_data, management_status = json::object();
+    std::vector<Read> reads;
+    std::vector<ReadGroup> groups;
+    size_t read_cursor = 0;
+    std::vector<SampleAi> ai;
+    std::vector<SampleAo> ao;
+    std::vector<SampleTyped> typed;
+    std::vector<Scaling> scaling;
+    std::vector<Watchdog> watchdogs;
+    std::vector<uint8_t> reachable;
+    uint64_t min_watchdog = 0, watchdog_refreshed = 0;
+    bool watchdog_known = true;
+    std::vector<uint8_t> bytes;
+    SampleHeader last;
+    std::vector<double> last_request, last_ack_targets, effective_ack_targets, safety_targets;
+    Observation observation;
+    std::string connection = "DISCONNECTED", health = "NORMAL", intent = "manual_disconnect";
+    std::string reason, last_error, interface_name, zero_status = "等待连接";
+    bool stopped = false, handshook = false, desired = false, need_zero = false;
+    bool autoreconnect = true, dirty_samples = false, dc_enabled = false;
+    uint64_t birth, period = 10 * ms, next = 0, next_notify = 0, next_status = 0;
+    uint64_t seq = 0, scheduled = 0, missed = 0, bad_since = 0, good_since = 0, last_good = 0;
+    uint64_t last_send = 0, ack_seq = 0, effective_ack_seq = 0, safety_seq = 0, emergency = 0, retry_at = 0;
+    uint64_t output_generation_floor = 0;
+    uint64_t safety_send = 0, safety_receive = 0;
+    int32_t safety_wkc = 0;
+    bool safety_wkc_known = false;
+    uint64_t event_seq = 0, lost_events = 0, lost_results = 0, lost_status = 0, drops = 0;
+    uint64_t scope_opened = 0;
+    uint64_t active_deadline = 0, active_generation = 0;
+    bool waiting_hello = false;
+    uint64_t errors = 0, connection_errors = 0, session = 0, bad = 0, next_management = 0;
+    uint64_t management_cost = 0, command_cost = 0, status_cost = 0, max_bad_time = 500 * ms;
+    unsigned max_bad = 10, retry_index = 0;
+    int expected = 0;
+    int64_t dc_integral = 0, dc_error = 0;
+    SampleReceipt safety = SampleReceipt::not_requested;
+
+    Impl(Scope s, EnginePort& p, size_t slot, DeviceFactory factory, std::function<uint64_t()> timer)
+        : scope(std::move(s)), port(p), payload_limit(slot > slot_header_bytes ? slot-slot_header_bytes : 0),
+          make_device(std::move(factory)), clock(std::move(timer)), birth(clock()) {
+        ledgers.push_back({scope.connection_epoch});
+    }
+    bool online() const { return bus && connection == "OP"; }
+    bool ready(uint64_t now) const { return online() && health == "NORMAL" && good_since && now-good_since >= second; }
+    bool lease_ok(uint64_t now) const {
+        auto stamp = port.lease_ns();
+        return stamp && (stamp >= now || now-stamp < lease_timeout);
+    }
+    const char* stop_reason(uint64_t now) const {
+        if (!port.parent_alive()) return "parent_exit";
+        if (port.stop_requested()) return "requested";
+        if (port.disconnected()) return "ipc_disconnected";
+        if (!handshook && now-birth >= 10*second) return "handshake_timeout";
+        if (waiting_hello && !port.ready() && now-scope_opened >= 10*second) return "epoch_handshake_timeout";
+        if (handshook && !lease_ok(now)) return "service_lease_lost";
+        return nullptr;
+    }
+    bool interrupted() const {
+        return stop_reason(clock()) || port.emergency_generation() != emergency;
+    }
+    bool command_expired() const {
+        return active_deadline && (clock()>=active_deadline || port.write_generation()!=active_generation);
+    }
+    bool emit(const char* name, json details, uint64_t occurred, uint64_t anchor = 0) {
+        auto p = identity(scope);
+        p.update(json{{"event_version",1},{"event_seq",++event_seq},{"occurred_ns",occurred},
+                      {"cycle_seq",anchor ? json(anchor) : json(nullptr)},{"name",name},{"details",std::move(details)}});
+        if (!port.send({FrameKind::event,std::move(p)})) {
+            if (std::string_view(name) == "status") ++lost_status;
+            else ++lost_events;
+            return false;
+        }
+        return true;
+    }
+    json cycle_identity(uint64_t n) const {
+        if (!n) return nullptr;
+        auto v = identity(scope); v["cycle_seq"] = n; return v;
+    }
+    json confirmation(bool ordinary = false) const {
+        const bool latest_is_safety = !ordinary && safety_seq && seq == safety_seq;
+        uint64_t ack = ordinary ? ack_seq : effective_ack_seq;
+        return {{"requested",seq ? json(latest_is_safety ? safety_targets : last_request) : json(nullptr)},
+                {"attempt_cycle",cycle_identity(seq)},
+                {"last_ack",ack ? json(ordinary ? last_ack_targets : effective_ack_targets) : json(nullptr)},
+                {"last_ack_cycle",cycle_identity(ack)},{"state",receipt_name(latest_is_safety ? safety : last.output)},
+                {"safety_requested",!ordinary && safety_seq ? json(safety_targets) : json(nullptr)},
+                {"safety_cycle",cycle_identity(ordinary ? 0 : safety_seq)},
+                {"safety_state",receipt_name(ordinary ? SampleReceipt::not_requested : safety)}};
+    }
+    json status() const;
+    Ledger* ledger(const std::string& epoch) {
+        for (auto& l : ledgers) if (l.epoch == epoch) return &l;
+        return nullptr;
+    }
+    Record* lookup(const Key& key) {
+        if(auto* l=ledger(key.epoch)) return l->find(key.id);
+        auto* row=retired.find(key.id);
+        return row && row->retired_scope==key.epoch ? row : nullptr;
+    }
+    void reply(const Key& key, const std::string& state, json result) {
+        auto p = identity(scope);
+        p["connection_epoch"] = key.epoch; p["command_id"] = key.id; p["state"] = state; p["result"] = std::move(result);
+        if (!port.send({FrameKind::result,std::move(p)})) ++lost_results;
+    }
+    static json response(const char* outcome, const std::string& error, json data = nullptr) {
+        return {{"ok",error.empty()},{"outcome",outcome},{"error",error.empty() ? json(nullptr) : json(error)},
+                {"result",std::move(data)}};
+    }
+    void finish(const Key& key, json result) {
+        auto* l = ledger(key.epoch);
+        if (!l) l = &retired;
+        if (!l || !l->find(key.id)) throw std::logic_error("active command ledger missing");
+        auto encoded = result.dump();
+        if (encoded.size() > 3*1024*1024) {
+            result = response("unknown","命令结果超出可查询范围");
+            encoded = result.dump();
+        }
+        while (l->stored_bytes + encoded.size() > 8*1024*1024 && l->evict()) {}
+        auto* record = l->find(key.id);
+        record->state = "final"; record->result = std::move(encoded); l->stored_bytes += record->result.size();
+        reply(key,"final",std::move(result));
+    }
+    void end_pending(const char* outcome, const std::string& error, json data = nullptr) {
+        if (!pending) return;
+        auto item = std::move(*pending);
+        pending.reset();
+        if (!item.counter.empty() && !error.empty() && bus) bus->cancel_counters(error);
+        finish(item.key,response(outcome,error,std::move(data)));
+    }
+    void end_protections(bool ok, const std::string& error);
+    std::vector<size_t> affected_outputs(const std::string& action, const json& args) const;
+    void rotate() {
+        require(!pending && protections.empty(),"scope changed with a pending PDO");
+        if (dirty_samples) { port.notify_samples(); dirty_samples = false; }
+        auto s = scope; s.connection_epoch = new_epoch(); port.change_scope(s); scope = std::move(s);
+        waiting_hello = !port.ready(); scope_opened = clock();
+        ledgers.push_back({scope.connection_epoch});
+        if (ledgers.size() > history_epochs+1) {
+            retired.high_water = std::max(retired.high_water,ledgers.front().high_water);
+            ledgers.pop_front();
+        }
+        seq = scheduled = missed = ack_seq = effective_ack_seq = safety_seq = last_send = last_good = good_since = bad_since = bad = 0;
+        output_generation_floor = 0;
+        safety_send=safety_receive=0; safety_wkc_known=false; safety_wkc=0;
+        observation = {}; last = {}; safety = SampleReceipt::not_requested; protection = nullptr;
+        dc_error = dc_integral = 0;
+        expected = 0; dc_enabled = false; management_cost = command_cost = 0;
+        watchdogs.clear(); min_watchdog=watchdog_refreshed=0; watchdog_known=true;
+        management_status = json::object(); reads.clear(); groups.clear(); read_cursor = 0;
+        next_status = 0;
+    }
+    void apply_config(const json& candidate, bool live);
+    void build_reads();
+    void connect(const std::string& interface);
+    void enter_op();
+    void scan(const std::string& interface);
+    void schedule_retry();
+    void safe_close(bool safe);
+    void zero(const std::string& why);
+    void shutdown(const std::string& why);
+    void fault(const std::string& message, const char* cause, uint64_t occurred, uint64_t anchor);
+    json safety_exchange(const char* kind, bool track = true);
+    void handle(const Frame& f, uint64_t now);
+    void execute(const Key&, const json& command, uint64_t now);
+    void cycle(uint64_t now);
+    void encode_channels(const CycleData* data, bool ok);
+    void read_one(Read& job, uint64_t deadline, bool maintenance);
+    void manage(uint64_t now);
+    json maintenance(const json& args, uint64_t deadline);
+    uint64_t step();
+};
+
+json Engine::Impl::status() const {
+    auto out = control.snapshot();
+    out.update(identity(scope));
+    const auto now = clock();
+    const json top = config.is_object() ? config.at("topology") : json::object();
+    out.update(json{{"mode","LIVE"},{"connection",connection},{"health",health},{"reason",reason},
+        {"last_error",last_error},{"zero",zero_status},{"ready",ready(now)},{"cycle_seq",seq},{"session",session},
+        {"scheduled_seq",scheduled},{"missed_slots",missed},{"missed",missed},{"period_ms",period/ms},
+        {"bus_name",config.is_object() ? config.value("name",std::string()) : ""},{"interface",interface_name},
+        {"topology",top},{"channels",top.value("channels",json::object())},{"fingerprint",top.value("fingerprint","")},
+        {"discovery",discovery},{"devices",hardware.value("devices",json::array())},
+        {"mapping",hardware.value("mapping",json::object())},{"hardware_details",hardware.value("hardware_details",json::array())},
+        {"watchdog_ms",hardware.value("watchdog",json(nullptr))},{"dc_enabled",dc_enabled},
+        {"watchdog_readback",hardware.value("watchdog_readback",json(nullptr))},
+        {"parameter_readback",{{"values",hardware.value("parameter_values",json::object())},{"connected",online()}}},
+        {"expected_wkc",expected ? json(expected) : json(nullptr)},
+        {"wkc",last.flags & sample_wkc_present ? json(last.wkc) : json(nullptr)},{"errors",errors},
+        {"event_seq",event_seq},{"lost_events",lost_events},{"lost_results",lost_results},{"dropped",lost_status},
+        {"source_drops",drops},{"emergency_seq",emergency},{"output_generation_floor",output_generation_floor},
+        {"recovery_intent",intent},{"desired_connected",desired},
+        {"reconnect_at_ns",retry_at},{"connection_errors",connection_errors},{"recovery",observation.stats()},
+        {"bad_count",bad},{"bad_duration_ms",bad ? double(now-bad_since)/ms : 0},
+        {"management_status",management_status},{"status_cost_ns",status_cost},
+        {"dc_error_ns",dc_enabled && seq ? json(dc_error) : json(nullptr)},
+        {"output_confirmation",confirmation()},{"ordinary_output_confirmation",confirmation(true)},
+        {"last_protection",protection},{"safety_receipt",protection}});
+    if (!online()) {
+        out["last_exchange_confirmation"] = out["output_confirmation"];
+        auto& current = out["output_confirmation"]; current["state"] = "unknown";
+        if (safety_seq && safety_seq == seq) {
+            // The last exchange is historical after INIT. Preserve that full
+            // receipt above, independently of the currently unknown terminals.
+            current.update(json{{"safety_cycle",nullptr},{"safety_state","not_requested"},{"safety_requested",nullptr}});
+        }
+    }
+    return out;
+}
+
+void Engine::Impl::apply_config(const json& candidate, bool live) {
+    require(candidate.at("id") == scope.bus_id,"配置的总线身份不匹配");
+    const auto& settings = candidate.at("hardware");
+    const auto& faults = candidate.at("faults");
+    const auto& top = candidate.at("topology");
+    require(top.is_object() && settings.is_object() && faults.is_object(),"总线配置格式错误");
+    if (top.contains("bus_id") && !top.at("bus_id").get_ref<const std::string&>().empty())
+        require(top.at("bus_id") == scope.bus_id,"拓扑的总线身份不匹配");
+    const auto period_ns = uint64_t(integer(settings,"period_ms",1,50,10))*ms;
+    const auto timeout = integer(settings,"receive_timeout_us",100,20'000,2000);
+    const auto consecutive = integer(faults,"consecutive",1,10'000,10);
+    const auto duration = integer(faults,"duration_ms",1,10'000,500);
+    const auto reconnect = faults.value("auto_reconnect",true);
+    for (const auto& module : top.at("modules")) if (module.at("kind")=="ao") {
+        const auto options=candidate.at("modules").value(module.at("id").get<std::string>(),json::object());
+        require(integer(options,"watchdog_ms",10,20000,600)>=duration+std::max(50,int(2*period_ns/ms)),
+                "模块看门狗不足以覆盖容错窗口");
+    }
+    const auto& catalog = top.at("channels");
+    for (auto group : {"ai","ao","typed"}) require(catalog.at(group).is_array(),"通道目录不完整");
+    const auto count = sample_size(catalog.at("ai").size(),catalog.at("ao").size(),catalog.at("typed").size());
+    require(count && count <= payload_limit,"采样通道数量超出当前共享内存槽容量");
+    std::vector<Scaling> maps;
+    for (const auto& row : catalog.at("ai")) {
+        auto profile = candidate.at("channels").value(row.at("id").get<std::string>(),json::object());
+        auto e = profile.value("engineering",json::object());
+        double v1 = e.value("voltage1",0.0), v2 = e.value("voltage2",10.0);
+        double y1 = e.value("value1",0.0), y2 = e.value("value2",100.0);
+        require(v2 != v1 && std::isfinite((y2-y1)/(v2-v1)),"工程量映射无效");
+        maps.push_back({e.value("enabled",false),v1,y1,(y2-y1)/(v2-v1)});
+    }
+    json saved = candidate;
+    if (live && online()) {
+        auto old_hw = config.at("hardware"), new_hw = settings;
+        for (auto key : {"period_ms","receive_timeout_us"}) { old_hw.erase(key); new_hw.erase(key); }
+        require(old_hw == new_hw && top == config.at("topology") && candidate.at("modules") == config.at("modules"),
+                "硬件、模块或拓扑变化需要断开并重新核对");
+        for (const auto& row : catalog.at("ao")) {
+            auto id = row.at("id").get<std::string>();
+            auto profile = [](const json& cfg,const std::string& ch) {
+                return cfg.at("channels").value(ch,json::object()).value("calibration",json(nullptr));
+            };
+            require(profile(candidate,id) == profile(config,id),"输出校准变化需要断开并重连");
+        }
+        require(candidate.at("faults").at("policies").at("bus") == config.at("faults").at("policies").at("bus"),
+                "总线故障策略变化需要清零并重连");
+        require(ao.empty() || (watchdog_known && min_watchdog>=uint64_t(duration)*ms+std::max<uint64_t>(50*ms,2*period_ns)),
+                "实测最短输出看门狗不足以覆盖新容错窗口");
+        Control prepared = control;
+        prepared.runtime_config(candidate,period_ns);
+        bus->set_timing(period_ns,timeout);
+        control = std::move(prepared);
+    } else {
+        control.configure(candidate);
+        ai.resize(catalog.at("ai").size()); ao.resize(catalog.at("ao").size());
+        typed.resize(catalog.at("typed").size()); bytes.resize(count);
+        last_request.resize(ao.size()); last_ack_targets.resize(ao.size());
+        effective_ack_targets.resize(ao.size()); safety_targets.resize(ao.size());
+        for (size_t i = 0; i < typed.size(); ++i)
+            typed[i].kind = catalog.at("typed").at(i).at("kind") == "counter" ?
+                SampleTypedKind::counter : SampleTypedKind::temperature;
+    }
+    if (period_ns != period) { dc_integral = 0; next = clock()+period_ns; }
+    scaling = std::move(maps); config = std::move(saved); period = period_ns;
+    autoreconnect = reconnect; max_bad = unsigned(consecutive); max_bad_time = uint64_t(duration)*ms;
+}
+
+void Engine::Impl::build_reads() {
+    reads.clear(); groups.clear(); read_cursor = 0;
+    std::map<std::pair<std::string,std::string>,size_t> by_path;
+    const auto now = clock();
+    auto add = [&](int p, const char* cat, std::string field, int address, int sub, int size, std::string path) {
+        auto [it,inserted] = by_path.emplace(std::make_pair(cat,path),groups.size());
+        if (inserted) { groups.emplace_back(); groups.back().due = now; }
+        auto& g = groups[it->second];
+        reads.push_back({p,address,sub,size,cat,std::move(field),std::move(path),it->second,g.count++});
+    };
+    for (const auto& row : config.at("topology").at("modules")) {
+        int p = row.at("position");
+        auto id = row.at("id").get<std::string>(), kind = row.at("kind").get<std::string>();
+        auto prefix = std::to_string(p)+"/";
+        add(p,"state","al",0x0130,-1,6,prefix+"al");
+        struct Block { const char* name; int reg, size; };
+        for (auto block : {Block{"esc",0x0000,8},Block{"link",0x0110,2},Block{"errors",0x0300,14},
+                           Block{"lost_link",0x0310,4},Block{"watchdog",0x0440,4}})
+            add(p,"diagnostic",block.name,block.reg,-1,block.size,prefix+block.name);
+        if (kind == "ai" || kind == "ao") {
+            int sync = kind == "ai" ? 0x1c33 : 0x1c32;
+            add(p,"parameter","sync",sync,1,2,id+"/sync");
+            for (auto b : {Block{"sync_error",0x20,1},Block{"missed_events",0x0b,2},
+                           Block{"cycle_exceeded",0x0c,2},Block{"short_shift",0x0d,2}})
+                add(p,"diagnostic",b.name,sync,b.reg,b.size,prefix+b.name);
+            if (kind == "ai") {
+                add(p,"parameter","ai_filter",0x8000,6,1,"modules/"+id+"/filter");
+                add(p,"parameter","ai_filter",0x8000,0x15,2,"modules/"+id+"/filter");
+            } else {
+                add(p,"diagnostic","sm2_control",0x0814,-1,3,prefix+"sm2_control");
+                for (int address : {0x0400,0x0420})
+                    add(p,"parameter","watchdog_ms",address,-1,2,"modules/"+id+"/watchdog_ms");
+                for (int i=0;i<4;++i) {
+                    auto path = "faults/policies/bus/"+id+":AO"+std::to_string(i+1);
+                    add(p,"parameter","policy",0x8000+i*16,5,1,path);
+                    add(p,"parameter","policy",0x8000+i*16,0x13,2,path);
+                }
+            }
+        } else if (kind == "counter" || kind == "temperature") {
+            for (int i=0;i<2;++i) {
+                int address = 0x8000 + i*16;
+                if (kind == "counter") add(p,"parameter","counter_modes",address,3,1,"modules/"+id+"/counter_modes");
+                else {
+                    add(p,"parameter","sensor_types",address,0x19,2,"modules/"+id+"/sensor_types");
+                    add(p,"parameter","wire_modes",address,0x1a,2,"modules/"+id+"/wire_modes");
+                }
+            }
+            if (kind == "temperature") add(p,"parameter","filter",0x8000,0x15,2,"modules/"+id+"/filter");
+        }
+    }
+    reachable.assign(config.at("topology").at("modules").size(),1);
+    next_management = now;
+}
+
+void Engine::Impl::zero(const std::string& why) {
+    control.zero(); need_zero = true; reason = why;
+    if (bus) bus->cancel_counters(why);
+    end_pending("unknown",why);
+    end_protections(false,why);
+}
+
+void Engine::Impl::safe_close(bool safe) {
+    if (!bus) return;
+    const bool operated = online();
+    bool ok = false;
+    std::string error;
+    try { ok = bus->close(safe); }
+    catch (const std::exception& ex) { error = ex.what(); }
+    bus.reset();
+    if (safe && operated) {
+        protection = {{"kind","close_zero"},{"requested",std::vector<double>(ao.size(),0.0)},
+                      {"state",ok ? "acknowledged" : "unknown"},{"occurred_ns",clock()},{"error",error}};
+        zero_status = ok ? "零目标已收到 WKC 确认" : "输出状态无法确认";
+        // Close uses unnumbered transfers. Its receipt belongs to lifecycle
+        // evidence and cannot change the last numbered attempt or safety cycle.
+    }
+    good_since = 0;
+}
+
+void Engine::Impl::scan(const std::string& interface) {
+    require(!online(),"请先断开当前总线再扫描");
+    require(!config.is_null(),"请先配置总线");
+    desired = false; retry_at = 0; intent = "manual_scan";
+    zero("重新扫描，撤销旧控制"); safe_close(true); rotate();
+    interface_name = interface;
+    hardware = json::object(); discovery = json::array();
+    try {
+        bus = make_device(interface,[this]{return interrupted() || command_expired();});
+        discovery = bus->scan();
+        require(!command_expired(),"扫描命令已过期或控制代次已撤销");
+        connection = "REVIEW"; health = "NORMAL"; reason = "请核对发现的站组、模块和通道";
+        zero_status = "扫描阶段，尚未进入输出运行";
+    } catch (const std::exception& e) {
+        safe_close(true); connection = health = "FAULT"; last_error = reason = e.what(); throw;
+    }
+}
+
+void Engine::Impl::schedule_retry() {
+    static constexpr std::array<unsigned,5> backoff{1,2,5,10,30};
+    retry_at = 0;
+    if (desired && autoreconnect && !interrupted()) {
+        retry_at = clock()+backoff[retry_index]*second;
+        if (retry_index+1 < backoff.size()) ++retry_index;
+    }
+}
+
+void Engine::Impl::connect(const std::string& interface) {
+    require(!online() && !config.is_null(),"请先配置并断开当前总线");
+    require(!bus || interface_name == interface,"所选网卡与本次扫描不一致");
+    auto selected = config.at("hardware").value("interface",std::string());
+    require(selected.empty() || selected == interface,"所选网卡与配置不一致");
+    zero("连接代次更新"); rotate(); interface_name = interface;
+    desired = true; intent = "connected"; retry_at = 0; connection = "CONNECTING"; health = "RECOVERING";
+    hardware = json::object(); zero_status = "输出状态无法确认";
+    try {
+        if (!bus) {
+            discovery = json::array(); bus = make_device(interface,[this]{return interrupted() || command_expired();});
+            discovery = bus->scan();
+            require(!command_expired(),"连接命令已过期或控制代次已撤销");
+        }
+        if (!same_hardware(config.at("topology"),discovery)) {
+            connection = "REVIEW"; health = "NORMAL"; desired = false; reason = "拓扑需要人工核对，输出保持锁定";
+            return;
+        }
+        if (port.ready()) enter_op();
+    } catch (const std::exception& e) {
+        safe_close(true); ++connection_errors; connection = health = "FAULT"; reason = last_error = e.what();
+        if(command_expired()) { intent="command_cancelled"; desired=false; retry_at=0; }
+        else { intent = "link_fault"; schedule_retry(); }
+        throw;
+    }
+}
+
+void Engine::Impl::enter_op() {
+    control.configure(config);
+    bus->configure(config,control.zero_drive(),control.bus_failure_drive());
+    require(!interrupted() && !command_expired(),"设备配置完成前命令已过期或收到保护请求");
+    hardware = bus->describe(); expected = hardware.at("expected_wkc");
+    require(expected > 0,"设备返回无效期望 WKC");
+    const auto wd=hardware.value("watchdog_readback",json::object());
+    const auto now=clock();
+    if (!ao.empty()) {
+        require(wd.value("state","")=="enabled" && wd.contains("min_timeout_ns") &&
+                wd.at("min_timeout_ns").is_number_unsigned(),"不能确认所有输出的硬件看门狗");
+        min_watchdog=wd.at("min_timeout_ns");
+        const auto& modules=config.at("topology").at("modules");
+        const auto count=std::count_if(modules.begin(),modules.end(),[](const json& row){return row.at("kind")=="ao";});
+        require(min_watchdog>=max_bad_time+std::max<uint64_t>(50*ms,2*period) && wd.at("modules").size()==count,
+                "输出看门狗目录不完整或回读值不足以覆盖容错窗口");
+        for(const auto& row:wd.at("modules")) {
+            require(row.at("state")=="enabled","输出看门狗未启用");
+            watchdogs.push_back({row.at("position"),row.at("timeout_ns"),now,now});
+        }
+        watchdog_refreshed=now;
+    }
+    dc_enabled = hardware.value("dc_enabled",false);
+    build_reads();
+    next = clock(); ++session; health = session == 1 ? "NORMAL" : "RECOVERING"; connection = "OP";
+    reason = "等待连续有效的零输出周期"; retry_index = 0; need_zero = true;
+}
+
+std::vector<size_t> Engine::Impl::affected_outputs(const std::string& action, const json& args) const {
+    std::vector<size_t> indices;
+    if (action.compare(0,7,"bridge_")==0) {
+        const auto cards=control.snapshot().at("bridge_cards");
+        for (const auto& entry : cards.items()) {
+            if (action=="bridge_stop" || (args.contains("card") && args.at("card")==entry.key()))
+                for(const auto& i:entry.value().at("outputs")) indices.push_back(i.get<size_t>());
+        }
+    } else {
+        auto& catalog=config.at("topology").at("channels").at("ao");
+        for(size_t i=0;i<catalog.size();++i) {
+            const auto& id=catalog[i].at("id");
+            if ((args.contains("channel_id") && args.at("channel_id")==id) ||
+                (args.contains("channel") && args.at("channel")==i+1)) indices.push_back(i);
+            else for (auto key:{"channel_ids","channels"}) {
+                auto fields=args.find(key);
+                if(fields!=args.end() && fields->is_array() &&
+                   std::find(fields->begin(),fields->end(),key==std::string_view("channels")?json(i+1):id)!=fields->end()) {
+                    indices.push_back(i); break;
+                }
+            }
+            if (args.value("internal",false) && (action=="arm" || action=="lock_channel") &&
+                !args.contains("channels") && !args.contains("channel_ids")) indices.push_back(i);
+        }
+    }
+    return indices;
+}
+
+void Engine::Impl::end_protections(bool ok, const std::string& error) {
+    while (!protections.empty()) {
+        auto key=std::move(protections.front()); protections.pop_front();
+        if (ok) finish(key.key,response("completed","",status()));
+        else if (key.action=="bridge_release")
+            finish(key.key,response("unknown","",{{"policy_registered",true},{"policy_confirmed",false},
+                                                  {"output_confirmation",confirmation(true)}}));
+        else finish(key.key,response("unknown",error));
+    }
+}
+
+void Engine::Impl::handle(const Frame& f, uint64_t now) {
+    const auto& p = f.payload;
+    Key key{p.at("connection_epoch"), p.at("command_id")};
+    auto reject = [&](const std::string& error) { reply(key,"final",response("rejected",error)); };
+    if (p.at("run_id") != scope.run_id || p.at("bus_id") != scope.bus_id) return reject("scope_mismatch");
+    Ledger* l = ledger(key.epoch);
+    if (f.kind == FrameKind::query) {
+        auto* row = lookup(key);
+        if (!row) return reject(!l || key.id <= l->high_water ? "expired_id" : "unknown_id");
+        return reply(key,row->state,row->result.empty() ? json(nullptr) : json::parse(row->result));
+    }
+    const std::string action = p.at("action");
+    bool protective = action == "zero" || action == "disconnect";
+    if (!l) {
+        if (!protective) return reject("stale_epoch");
+        l = &retired;
+    }
+    auto digest = fingerprint(p);
+    if (auto* row = l->find(key.id)) {
+        if (row->digest != digest) return reject("id_conflict");
+        return reply(key,row->state,row->result.empty() ? json(nullptr) : json::parse(row->result));
+    }
+    if (key.id <= l->high_water) return reject("expired_id");
+    l->high_water = key.id;
+    if (l->records.size() >= ledger_capacity && !l->evict()) return reject("ledger_full");
+    l->records.push_back({key.id,digest});
+    if(l==&retired) l->records.back().retired_scope=key.epoch;
+    try {
+        now = clock(); // Include frame validation and fingerprint time in the admission deadline.
+        require(now < p.at("deadline_ns").get<uint64_t>(),"deadline_expired");
+        require(protective || key.epoch == scope.connection_epoch,"stale_epoch");
+        require(protective || port.ready(),"epoch_handshake_pending");
+        require(protective || p.at("write_generation").get<uint64_t>() == port.write_generation(),"stale_generation");
+        require(protective || (lease_ok(now) && !interrupted()),"service_lease_lost");
+        const auto& args = p.at("args");
+        if (!protective) {
+            require(!args.contains("bus_id") || args.at("bus_id") == scope.bus_id,"scope_mismatch");
+            if (action != "command_result")
+                require(!args.contains("connection_epoch") || args.at("connection_epoch") == scope.connection_epoch,
+                        "stale_epoch");
+        }
+        if (!protective) { active_generation=p.at("write_generation"); active_deadline=p.at("deadline_ns"); }
+        execute(key,p,now);
+    } catch (const std::exception& e) {
+        finish(key,response("rejected",e.what()));
+    }
+    active_deadline=0;
+}
+
+void Engine::Impl::execute(const Key& key, const json& p, uint64_t now) {
+    const auto& action = p.at("action").get_ref<const std::string&>();
+    const auto& args = p.at("args");
+    uint64_t gen = p.at("write_generation"), deadline = p.at("deadline_ns");
+    if (action == "command_result") {
+        auto* l = ledger(args.at("connection_epoch").get<std::string>());
+        const uint64_t id = args.at("command_id");
+        auto* row = lookup({args.at("connection_epoch"),id});
+        json value = {{"state",row ? row->state : (!l || id <= l->high_water ? "expired_id" : "unknown_id")},
+                      {"response",row && !row->result.empty() ? json::parse(row->result) : json(nullptr)}};
+        return finish(key,response("completed","",std::move(value)));
+    }
+    if (action == "zero") {
+        output_generation_floor = std::max(output_generation_floor,port.write_generation());
+        if (connection=="CONNECTING") {
+            desired=false; retry_at=0; safe_close(true); connection="DISCONNECTED"; health="NORMAL";
+        }
+        zero("人工清零已请求");
+        require(online(),"当前离线，输出状态无法确认");
+        pending = Pending{key,gen,deadline,action,{}};
+        next = std::min(next,now);
+        return;
+    }
+    if (action == "disconnect") {
+        desired = false; retry_at = 0; intent = "manual_disconnect";
+        zero("已请求断开"); safe_close(true); connection = "DISCONNECTED"; health = "NORMAL";
+    } else if (action == "link_fault" || action == "runtime_fault") {
+        fault(args.value("reason",std::string("报告运行故障")),action.c_str(),now,0);
+    } else if (action == "web_presence") {
+        control.command(action,args,gen,now,period);
+    } else {
+        const bool releases=action=="bridge_stop" || action=="bridge_remove" || action=="bridge_disable" ||
+                            action=="bridge_release" || action=="lock_channel" || action=="stop_wave";
+        require(releases || (!pending && protections.empty()),"已有控制命令正在等待回执");
+        if (action == "configure" || action == "runtime_config") {
+            require(!bus || (action == "runtime_config" && online()),"硬件配置需要断开后应用");
+            apply_config(args.at("config"),action == "runtime_config");
+        } else if (action == "set_period") {
+            require(!config.is_null() && (!bus || online()),"请先完成总线配置");
+            auto cfg = config; cfg["hardware"]["period_ms"] = args.at("period_ms"); apply_config(cfg,online());
+        } else if (action == "scan") {
+            scan(args.at("interface"));
+        } else if (action == "connect") {
+            connect(args.at("interface"));
+            if (connection=="CONNECTING") { pending=Pending{key,gen,deadline,action,{}}; return; }
+        } else if (action == "confirm_topology") {
+            require(bus && connection == "REVIEW","请先扫描并核对物理拓扑");
+            const auto& cfg = args.at("config");
+            require(cfg.at("hardware").at("interface") == interface_name,"确认的网卡不匹配");
+            require(same_hardware(cfg.at("topology"),discovery),"确认的身份与本次扫描结果不匹配");
+            if (args.contains("fingerprint"))
+                require(args.at("fingerprint") == cfg.at("topology").at("fingerprint"),"确认的拓扑指纹不匹配");
+            apply_config(cfg,false); reason = "拓扑已确认，可以建立零输出连接";
+            auto value = status(); value["bus_config"] = config;
+            return finish(key,response("completed","",std::move(value)));
+        } else if (action == "maintenance_read") {
+            auto value = maintenance(args,deadline);
+            return finish(key,response("completed","",std::move(value)));
+        } else if (action == "counter_preset" || action == "counter_clear" || action == "encoder_preset") {
+            require(gen>output_generation_floor,"清零后需重新取得控制代次");
+            require(ready(now),"等待通信稳定后再预置计数");
+            auto id = args.at("channel_id").get<std::string>();
+            int64_t value = 0;
+            if (action != "counter_clear") {
+                require(args.at("value").is_number_integer() && args.at("value") >= INT32_MIN &&
+                        args.at("value") <= INT32_MAX,"预置计数超出有符号整数范围");
+                value = args.at("value");
+            }
+            bus->request_counter(id,value);
+            pending = Pending{key,gen,std::min(deadline,now+lease_timeout),action,id};
+            return;
+        } else {
+            require(releases || ready(now),"等待通信连续正常 1 秒");
+            require(releases || gen>output_generation_floor,"清零后需重新取得控制代次");
+            require(releases || watchdog_known,"等待输出看门狗回读确认");
+            auto outputs=affected_outputs(action,args);
+            auto card=args.value("card",std::string{});
+            control.command(action,args,gen,now,period);
+            if (online()) {
+                Pending op{key,gen,deadline,action,{},std::move(card),std::move(outputs)};
+                if (releases) {
+                    // A protection request may preempt overlapping prior work.
+                    // Counter handshakes and other virtual cards keep progressing.
+                    auto overlaps=[&](const Pending& earlier) {
+                        return (!op.card.empty() && earlier.card==op.card) ||
+                            (action=="bridge_stop" && earlier.action.compare(0,7,"bridge_")==0) ||
+                            std::any_of(op.outputs.begin(),op.outputs.end(),[&](size_t i){
+                                return std::find(earlier.outputs.begin(),earlier.outputs.end(),i)!=earlier.outputs.end();
+                            });
+                    };
+                    if(pending && pending->counter.empty() && overlaps(*pending))
+                        end_pending("rejected","控制目标在发送前已被优先保护取代");
+                    for(auto it=protections.begin();it!=protections.end();) {
+                        if(!overlaps(*it)) { ++it; continue; }
+                        finish(it->key,response("rejected","保护目标在发送前已被后续保护取代",
+                             {{"superseded_by",key.id},{"policy_confirmed",false},{"occurred_ns",now}}));
+                        it=protections.erase(it);
+                    }
+                    protections.push_back(std::move(op));
+                } else pending=std::move(op);
+                return;
+            }
+        }
+    }
+    finish(key,response("completed","",status()));
+}
+
+json Engine::Impl::safety_exchange(const char* kind, bool track) {
+    int wkc = 0; bool present = false, ok = false;
+    uint64_t send = 0, receive = 0;
+    std::string error;
+    if (online()) {
+        try {
+            const auto& c = bus->exchange(control.drives());
+            wkc = c.wkc; present = true; send = c.send_ns; receive = c.receive_ns;
+            ok = expected > 0 && wkc == expected;
+        } catch (const std::exception& e) {
+            error=e.what();
+            const auto evidence=bus->failed_exchange();
+            send=evidence.send_ns; receive=evidence.receive_ns;
+            if(evidence.wkc) { present=true; wkc=*evidence.wkc; ok=expected>0 && wkc==expected; }
+        }
+    }
+    if (ok) {
+        control.ack();
+        watchdog_refreshed=send ? send : clock();
+    } else control.uncertain();
+    auto state = ok ? SampleReceipt::acknowledged : SampleReceipt::unknown;
+    if (track && seq) {
+        safety = state; safety_seq = seq;
+        safety_send=send; safety_receive=receive; safety_wkc_known=present; safety_wkc=wkc;
+        std::copy(control.targets().begin(),control.targets().end(),safety_targets.begin());
+        if (ok) {
+            effective_ack_seq = seq;
+            std::copy(safety_targets.begin(),safety_targets.end(),effective_ack_targets.begin());
+        }
+    }
+    protection = {{"kind",kind},{"requested",control.targets()},{"state",receipt_name(state)},
+                  {"wkc",present ? json(wkc) : json(nullptr)},{"expected_wkc",expected},{"error",error},
+                  {"send_ns",send ? json(send) : json(nullptr)},{"return_ns",receive ? json(receive) : json(nullptr)},
+                  {"occurred_ns",clock()}};
+    return protection;
+}
+
+void Engine::Impl::fault(const std::string& message, const char* cause, uint64_t occurred, uint64_t anchor) {
+    auto ordinary = confirmation(true);
+    auto owners = control.snapshot().at("output_owners");
+    // Protect before queueing any notification or issuing a diagnostic read.
+    if (bus) bus->cancel_counters(message);
+    bool force_zero=interrupted() || std::string_view(cause)=="watchdog_interval_exceeded" ||
+        std::string_view(cause)=="watchdog_changed" || std::string_view(cause)=="maintenance_zero_failure";
+    if (force_zero) control.zero();
+    else control.apply_policy(FaultSource::bus);
+    auto protected_output = safety_exchange(force_zero ? "fault_zero" : "fault_policy",anchor!=0);
+    json following;
+    if (online() && !interrupted() && !reads.empty()) {
+        const auto start = clock();
+        try {
+            following = bus->management_read(reads.front().position,0x0130,-1,6,start,start+std::min(period,2*ms));
+        } catch (const std::exception& e) { following = {{"status","error"},{"error",e.what()}}; }
+    }
+    const bool priority_zero = interrupted();
+    if (priority_zero) control.zero();
+    safe_close(priority_zero);
+    end_pending("unknown","故障时控制目标缺少回执");
+    end_protections(false,"保护策略已取代在途的控制请求");
+    reason = last_error = message; intent = cause; connection = health = "FAULT";
+    zero_status = "已请求故障保护；断开后当前输出状态无法确认";
+    emit("diagnostic",{{"category","runtime"},{"severity","error"},{"message",message},{"owners",owners},
+         {"wkc",anchor && (last.flags & sample_wkc_present) ? json(last.wkc) : json(nullptr)},{"expected_wkc",expected},
+         {"timing",anchor ? json{{"planned_ns",last.planned_ns},{"send_ns",last.send_ns},{"return_ns",last.receive_ns},
+                    {"finished_ns",last.finished_ns}} : json(nullptr)},{"output_confirmation",ordinary},
+         {"safety_receipt",protected_output},{"recovery_intent",intent}},occurred,anchor);
+    if (!following.is_null())
+        emit("diagnostic",{{"category","runtime"},{"severity","info"},{"message","保护动作后的从站状态读取"},
+                          {"device_diagnostic",std::move(following)}},clock(),anchor);
+    if (intent == "link_fault" || intent == "watchdog_interval_exceeded") schedule_retry();
+    else { desired = false; retry_at = 0; }
+}
+
+void Engine::Impl::encode_channels(const CycleData* data, bool ok) {
+    if (data) control.decode_ai(data->ai);
+    for (size_t i=0;i<ai.size();++i) {
+        auto& out = ai[i]; out = {};
+        if (!ok) continue;
+        const auto& in = data->ai[i];
+        out.raw = in.raw; out.flags = in.flags; out.present = in.present;
+        if (in.status) { out.state |= ai_status_present; out.status = *in.status; }
+        double v = control.ai_volts()[i];
+        if (!in.valid || !std::isfinite(v)) continue;
+        out.state |= ai_valid | ai_voltage_present; out.voltage = v;
+        const auto& e = scaling[i];
+        if (e.enabled) {
+            out.engineering = e.y1+(v-e.v1)*e.slope;
+            if (std::isfinite(out.engineering)) out.state |= ai_engineering_present;
+        }
+    }
+    for (size_t i=0;i<ao.size();++i) {
+        auto& out = ao[i];
+        out.requested = last_request[i]; out.drive = control.drives()[i];
+        out.confirmed = control.confirmed()[i]; out.state = ack_seq ? ao_ack_valid : 0;
+    }
+    for (size_t i=0;i<typed.size();++i) {
+        auto& out = typed[i]; auto kind = out.kind; out = {}; out.kind = kind;
+        if (!ok) continue;
+        const auto& in = data->typed[i];
+        out.width = in.width; out.raw = in.raw; out.raw_bits = in.raw_bits;
+        out.flags = in.flags; out.present = in.present; out.resolution = in.resolution;
+        if (in.valid) out.state |= typed_valid;
+        if (kind == SampleTypedKind::counter) out.counter_value = in.raw;
+        else if (in.value) out.temperature = *in.value;
+        if (in.period_ns) { out.state |= typed_period_present; out.period_ns = *in.period_ns; }
+        if (in.frequency_hz) { out.state |= typed_frequency_present; out.frequency_hz = *in.frequency_hz; }
+    }
+}
+
+void Engine::Impl::cycle(uint64_t now) {
+    last = {}; last.cycle_seq = ++seq; last.scheduled_seq = ++scheduled; last.missed_slots = missed;
+    last.period_ns = period; last.planned_ns = next;
+    last.management_ns = std::exchange(management_cost,0); last.command_ns = std::exchange(command_cost,0);
+    const bool watchdog_gap = min_watchdog && watchdog_refreshed && now-watchdog_refreshed>=min_watchdog;
+    if (watchdog_gap) {
+        output_generation_floor=std::max(output_generation_floor,port.write_generation());
+        zero("未按时刷新输出看门狗，撤销全部控制并请求校准零值");
+        good_since=0;
+    }
+    control.tick(now);
+    const bool web_protection=control.web_policy_applied();
+    const bool replaces_pending=web_protection && pending &&
+        std::any_of(pending->outputs.begin(),pending->outputs.end(),[&](size_t i){return control.web_policy_replaced(i);});
+    std::copy(control.targets().begin(),control.targets().end(),last_request.begin());
+    const CycleData* data = nullptr;
+    std::string exception;
+    try {
+        data = &bus->exchange(control.drives());
+        last.wkc = data->wkc; last.flags |= sample_wkc_present;
+        last.send_ns = data->send_ns; last.receive_ns = data->receive_ns;
+        if (data->dc_enabled && data->wkc==expected) { last.flags |= sample_dc_present; last.dc_time_ns = data->dc_time_ns; }
+        require(data->expected_wkc == expected && data->ai.size() == ai.size() && data->typed.size() == typed.size(),
+                "运行中 PDO 映射或期望 WKC 发生变化");
+    } catch (const std::exception& e) {
+        exception = e.what(); if (exception.empty()) exception = "设备交换异常";
+        if(!data) {
+            const auto evidence=bus->failed_exchange();
+            last.send_ns=evidence.send_ns; last.receive_ns=evidence.receive_ns;
+            if(evidence.wkc) { last.flags|=sample_wkc_present; last.wkc=*evidence.wkc; }
+        }
+        data = nullptr;
+    }
+    auto after = clock();
+    const auto occurred = last.receive_ns ? last.receive_ns : after;
+    if (last.send_ns) {
+        last.interval_ns = last_send ? last.send_ns-last_send : 0;
+        last_send = last.send_ns;
+    }
+    last.expected_wkc = expected;
+    const bool output_ack = (last.flags & sample_wkc_present) && expected>0 && last.wkc == expected;
+    const bool ok = data && output_ack;
+    last.output = output_ack ? SampleReceipt::acknowledged : SampleReceipt::unknown;
+    last.error = ok ? SampleError::none : !exception.empty() ? SampleError::exchange_error :
+                 last.wkc < 0 ? SampleError::no_frame : SampleError::wkc_mismatch;
+    if (output_ack) {
+        control.ack(); effective_ack_seq = seq;
+        std::copy(last_request.begin(),last_request.end(),effective_ack_targets.begin());
+    } else control.uncertain();
+    ack_seq = effective_ack_seq;
+    std::copy(effective_ack_targets.begin(),effective_ack_targets.end(),last_ack_targets.begin());
+    last.last_ack_seq = ack_seq;
+    encode_channels(data,ok);
+    const auto decoded = clock();
+    last.parsing_ns = decoded-std::min(decoded,last.receive_ns ? last.receive_ns : after);
+    last.finished_ns = clock();
+    if (need_zero || web_protection) {
+        safety = last.output; safety_seq = seq;
+        safety_send=last.send_ns; safety_receive=last.receive_ns; safety_wkc=last.wkc;
+        safety_wkc_known=(last.flags & sample_wkc_present)!=0;
+        std::copy(last_request.begin(),last_request.end(),safety_targets.begin());
+        protection = {{"kind",web_protection ? "web_policy" : "zero_request"},{"state",receipt_name(safety)},{"requested",last_request},
+                      {"wkc",last.flags & sample_wkc_present ? json(last.wkc) : json(nullptr)},
+                      {"send_ns",last.send_ns},{"return_ns",last.receive_ns},{"occurred_ns",occurred}};
+        if(need_zero) need_zero = !output_ack;
+    }
+    if(replaces_pending) end_pending("rejected","网页失联保护已在发送前取代原控制目标",
+                                     {{"cycle",cycle_identity(seq)},{"safety_receipt",protection}});
+    if(web_protection) emit("diagnostic",{{"category","runtime"},{"severity","warning"},{"message","已执行网页失联策略"},
+                                          {"safety_receipt",protection}},occurred,seq);
+    if (watchdog_gap) {
+        ++errors; observation.observe(2,now);
+        last.error=SampleError::link_lost;
+        fault("PDO 间隔超过已回读的最短输出看门狗","watchdog_interval_exceeded",occurred,seq);
+    } else if (!ok) {
+        ++errors; if (!bad++) bad_since = now; good_since = 0;
+        observation.observe((last.error == SampleError::wkc_mismatch) ? 0 : 2,now);
+        health = "TOLERATING"; zero_status = "本轮输出目标缺少回执，输出状态无法确认";
+        reason = exception.empty() ? "WKC 异常 "+std::to_string(last.wkc)+"/"+std::to_string(expected) : exception;
+        if (!exception.empty() || bad >= max_bad || now-bad_since >= max_bad_time) {
+            fault(reason,"link_fault",occurred,seq);
+        } else {
+            control.pause(last_good ? last_good : now);
+            if (pending && pending->action == "bridge_release") {
+                end_pending("unknown","",{{"policy_registered",true},{"policy_confirmed",false},
+                                          {"output_confirmation",confirmation(true)}});
+            } else end_pending("unknown","本轮输出目标缺少回执，设备可能已收到请求");
+            if (bad == 1) emit("diagnostic",{{"category","runtime"},{"severity","warning"},{"message",reason},
+                {"wkc",last.wkc},{"expected_wkc",expected},{"output_confirmation",confirmation(true)},
+                {"timing",{{"send_ns",last.send_ns},{"return_ns",last.receive_ns},{"planned_ns",last.planned_ns},
+                           {"finished_ns",last.finished_ns}}}},occurred,seq);
+        }
+    } else {
+        bad = bad_since = 0; last_good = now; if (!good_since) good_since = now;
+        watchdog_refreshed = last.send_ns ? last.send_ns : now;
+        observation.observe(1,now);
+        if (health != "NORMAL") {
+            health = "RECOVERING";
+            if (observation.stable) {
+                health = "NORMAL"; reason.clear(); control.recover(now);
+                emit("diagnostic",{{"category","runtime"},{"severity","info"},{"message","连续有效周期通过恢复观察"}},
+                     occurred,seq);
+            }
+        }
+        const auto& targets = control.targets();
+        zero_status = std::any_of(targets.begin(),targets.end(),[](double v){return v!=0.0;}) ?
+                      "有非零目标" : "零目标已收到 WKC 确认";
+        if (pending) {
+            if (pending->counter.empty()) end_pending("completed","",status());
+            else {
+                auto counters = bus->counter_status();
+                auto it = counters.find(pending->counter);
+                if (it != counters.end() && it->at("state") == "complete") {
+                    auto value = status(); value["counter"] = *it; end_pending("completed","",std::move(value));
+                } else if (it != counters.end() && it->at("state") == "failed") {
+                    end_pending("unknown",it->value("error",std::string("设备未确认预置")));
+                }
+            }
+        }
+    }
+    if(!protections.empty()) end_protections(ok,"本轮保护目标缺少回执，设备可能已收到请求");
+    last.health = health == "NORMAL" ? SampleHealth::healthy : health == "TOLERATING" ? SampleHealth::degraded :
+                  health == "RECOVERING" ? SampleHealth::recovering : SampleHealth::fault;
+    last.connection = online() ? SampleConnection::operational : SampleConnection::disconnected;
+    last.safety = safety; last.safety_cycle_seq = safety_seq;
+    last.safety_send_ns=safety_send; last.safety_receive_ns=safety_receive; last.safety_wkc=safety_wkc;
+    if(safety_wkc_known) last.flags|=sample_safety_wkc_present;
+    if(safety_seq==seq) last.flags|=sample_safety_attempted;
+    for(size_t i=0;i<ao.size();++i) {
+        ao[i].last_ack_target=last_ack_targets[i];
+        if(safety_seq) { ao[i].safety_target=safety_targets[i]; ao[i].state|=ao_safety_present; }
+    }
+    int64_t correction = 0;
+    if (ok && dc_enabled && (last.flags & sample_dc_present)) {
+        auto step = static_cast<int64_t>(period), target = -std::min<int64_t>(step/4,ms);
+        auto phase = (last.dc_time_ns % step - target + step/2) % step;
+        if (phase < 0) phase += step;
+        dc_error = phase-step/2;
+        dc_integral = std::clamp(dc_integral+dc_error,-step*100,step*100);
+        correction = std::clamp(-dc_error/100-dc_integral/20000,-step/10,step/10);
+    }
+    next += static_cast<uint64_t>(static_cast<int64_t>(period)+correction);
+    last.published_ns = clock();
+    const auto n = encode_sample(bytes.data(),bytes.size(),last,ai.data(),ai.size(),ao.data(),ao.size(),
+                                 typed.data(),typed.size());
+    if (!n) throw std::logic_error("configured sample layout failed to encode");
+    if (!port.offer(seq,bytes.data(),n)) ++drops;
+    dirty_samples = true;
+}
+
+void Engine::Impl::read_one(Read& job, uint64_t deadline, bool maintenance_mode) {
+    const auto now = clock();
+    auto& g = groups[job.group];
+    json r;
+    try {
+        if (job.category=="diagnostic" && !reachable.at(job.position-1))
+            r={{"status","unavailable"},{"value",nullptr},{"position",job.position},{"address",job.address},
+               {"sub",job.sub<0?json(nullptr):json(job.sub)},{"size",job.size},{"queued_ns",g.due},
+               {"deadline_ns",deadline},{"time_ns",now},{"wait_ns",now-g.due},{"device_ns",0}};
+        else r = bus->management_read(job.position,job.address,job.sub,job.size,g.due,deadline,maintenance_mode);
+    }
+    catch (const std::exception& e) {
+        r = {{"status","error"},{"error",e.what()},{"value",nullptr},{"position",job.position},{"address",job.address},
+             {"sub",job.sub < 0 ? json(nullptr) : json(job.sub)},{"size",job.size},{"time_ns",clock()},
+             {"device_ns",nullptr},{"queued_ns",g.due},{"deadline_ns",deadline},{"wait_ns",now-g.due}};
+    }
+    auto state = r.at("status").get<std::string>();
+    const auto timestamp = clock();
+    if(job.category=="state" && state=="ok") {
+        const auto& raw=r.at("value");
+        int al=raw.is_array() && raw.size()==6 ? (raw.at(0).get<int>() & 15) : 0;
+        if(al!=1 && al!=2 && al!=3 && al!=4 && al!=8) {
+            state="error"; r["error"]="从站没有返回可识别的 AL 状态";
+        }
+    }
+    if(job.category=="state" && (state=="ok" || state=="error")) reachable.at(job.position-1)=state=="ok";
+    r["raw_value"] = r.at("value");
+    r["read_round"] = g.round;
+    if (state == "ok") {
+        g.values.push_back(r.at("value"));
+        if (++g.next_part == g.count) {
+            g.updated = timestamp; g.last_values = std::move(g.values);
+            g.next_part = 0; g.maintenance = false;
+        } else state = "partial";
+    } else if (state == "needs_maintenance" || state == "error" || state=="unavailable") {
+        // Repeat a composite from its first component after changing access mode.
+        g.next_part = 0; g.maintenance = state == "needs_maintenance";
+    }
+    if (state == "ok" || state == "error" || state == "needs_maintenance" || state=="unavailable") {
+        g.values = json::array(); ++g.round;
+    }
+    r["values"] = state == "ok" ? g.last_values : json(nullptr);
+    r["status"] = state;
+    r.update(json{{"path",job.path},{"category",job.category},{"field",job.field},
+                  {"part_count",g.count},{"part_index",job.part},{"signed",job.field == "policy" && job.sub == 0x13},
+                  {"freshness",state == "ok" ? "fresh" : g.updated ? "stale" : "unknown"},
+                  {"last_success_ns",g.updated ? json(g.updated) : json(nullptr)},{"last_success_values",g.last_values},
+                  {"maintenance_pending",g.maintenance}});
+    if (state == "ok" || state == "error" || state=="unavailable") g.due = timestamp+(job.category == "state" ? 100*ms : 5*second);
+    else if (state == "partial" || state == "needs_maintenance") g.due = timestamp;
+    g.retry_after = state == "deferred" ? timestamp+100*ms : 0;
+    management_status[job.category] = r;
+    emit("management",r,timestamp,seq);
+    if(r.contains("watchdog_readback")) {
+        const auto& snapshot=r.at("watchdog_readback");
+        hardware["watchdog_readback"]=snapshot;
+        const auto wd_state=snapshot.at("state").get<std::string>();
+        watchdog_known=wd_state=="enabled" || wd_state=="no_outputs";
+        if(wd_state=="enabled") min_watchdog=snapshot.at("min_timeout_ns");
+        if(wd_state=="disabled" || (wd_state=="enabled" && min_watchdog<max_bad_time+std::max<uint64_t>(50*ms,2*period))) {
+            fault("运行中输出看门狗未启用或不足以覆盖容错窗口","watchdog_changed",timestamp,seq);
+            return;
+        }
+    }
+    if(state=="ok" && r.contains("watchdog_readback") && (job.field=="sm2_control" || job.field=="watchdog_ms")) {
+        auto it=std::find_if(watchdogs.begin(),watchdogs.end(),[&](const Watchdog& wd){return wd.position==job.position;});
+        if(it!=watchdogs.end()) {
+            for(const auto& module:r.at("watchdog_readback").at("modules")) if(module.at("position")==job.position) {
+                it->sm_enabled=module.at("state")=="enabled";
+                if(it->sm_enabled) it->timeout_ns=module.at("timeout_ns");
+            }
+            if(job.field=="sm2_control") it->sm_read_ns=timestamp;
+            else it->timer_read_ns=timestamp;
+        }
+    }
+    if (job.category == "state" && state == "ok") {
+        const auto& data = r.at("value");
+        if (data.size() == 6) {
+            unsigned al = data.at(0).get<unsigned>() | data.at(1).get<unsigned>() << 8;
+            unsigned code = data.at(4).get<unsigned>() | data.at(5).get<unsigned>() << 8;
+            if ((al & 31) != 8 || code) fault("从站退出 OP 或报告 AL 错误","link_fault",timestamp,seq);
+        }
+    }
+}
+
+void Engine::Impl::manage(uint64_t now) {
+    if (!online() || now < next_management || reads.empty() || interrupted()) return;
+    uint64_t earliest = now+100*ms;
+    for (size_t i=0;i<reads.size();++i) {
+        Read& job = reads[read_cursor]; read_cursor = (read_cursor+1)%reads.size();
+        auto& g = groups[job.group];
+        if (g.maintenance || job.part != g.next_part) continue;
+        auto available = std::max(g.due,g.retry_after);
+        if (now < available) { earliest = std::min(earliest,available); continue; }
+        read_one(job,next,false);
+        management_cost += clock()-now;
+        next_management = now+std::min(period,5*ms);
+        return;
+    }
+    next_management = earliest;
+}
+
+json Engine::Impl::maintenance(const json& args, uint64_t deadline) {
+    const auto start = clock();
+    auto target = args.value("target",std::string("parameter"));
+    require(target == "diagnostic" || target == "parameter","维护读取类型无效");
+    require(ready(start),"等待设备通信稳定后再进入零输出维护窗口");
+    deadline = std::min(deadline,start+50*ms);
+    require(deadline >= start+25*ms,"命令剩余时间不足以进入零输出维护窗口");
+    auto it = std::find_if(reads.begin(),reads.end(),[&](const Read& r){
+        auto& g = groups[r.group];
+        return r.category == target && g.maintenance && r.part == g.next_part &&
+               (!args.contains("path") || args.at("path") == r.path);
+    });
+    require(it != reads.end(),"没有与请求匹配的待维护读取");
+    // The fixed SOEM mailbox send+receive reserve is 22 ms. Also cover a
+    // second PDO timeout on each side and one complete scheduled period.
+    auto exchange_budget=uint64_t(config.at("hardware").value("receive_timeout_us",2000))*1000;
+    auto needed=22*ms+2*exchange_budget+period;
+    require(watchdog_known,"输出看门狗回读未知，无法核准维护窗口");
+    for(const auto& wd:watchdogs)
+        require(wd.sm_enabled && wd.timeout_ns>needed && start-wd.timer_read_ns<10*second && start-wd.sm_read_ns<10*second,
+                "输出看门狗回读过期或最短超时不能覆盖本次维护读取");
+    zero("维护读取期间输出保持锁定");
+    const auto before = safety_exchange("maintenance_zero_before",false);
+    if (before.at("state") != "acknowledged" || before.at("error")!="") {
+        fault("进入维护前未确认零目标","maintenance_zero_failure",clock(),seq);
+        throw std::runtime_error("未收到零目标回执，维护读取已取消");
+    }
+    require(!interrupted(),"收到优先保护请求，维护读取已取消");
+    read_one(*it,deadline,true);
+    const auto after = safety_exchange("maintenance_zero_after");
+    if (safety != SampleReceipt::acknowledged || after.at("error")!="") {
+        fault("退出维护时未确认零目标","maintenance_zero_failure",clock(),seq);
+        throw std::runtime_error("维护完成后输出状态无法确认");
+    }
+    auto readback = management_status.at(target);
+    emit("diagnostic",{{"category","connection"},{"severity","info"},{"message","零输出维护窗口已结束"},
+                       {"maintenance",readback},{"before",before},{"after",after}},clock(),seq);
+    return {{"target",target},{"readback",std::move(readback)},{"protection",after}};
+}
+
+void Engine::Impl::shutdown(const std::string& why) {
+    if (stopped) return;
+    stopped = true; desired = false; retry_at = 0; intent = why;
+    const bool was_online = online();
+    control.zero();
+    if (bus) {
+        // Hardware::close always cancels its handshake bits before the final
+        // physical-zero exchange. A failed status/cancellation report must
+        // never skip the final INIT and NIC release.
+        try { bus->cancel_counters(why); } catch (const std::exception& e) { last_error = e.what(); }
+        safe_close(true);
+    }
+    connection = "DISCONNECTED"; health = "NORMAL"; reason = why;
+    end_pending("unknown",why);
+    end_protections(false,why);
+    if (dirty_samples) { port.notify_samples(); dirty_samples = false; }
+    shutdown_data = identity(scope);
+    shutdown_data.update(json{{"event","native_cleanup"},{"reason",why},{"session",session},{"cycle_seq",seq},
+        {"occurred_ns",clock()},{"was_online",was_online},{"protection",protection},{"zero",zero_status},
+        {"zero_requested",was_online},{"zero_acknowledged",was_online ? json(protection.at("state") == "acknowledged") : json(nullptr)},
+        {"source_drops",drops},{"lost_results",lost_results},{"lost_events",lost_events}});
+    const bool queued=emit("shutdown",shutdown_data,clock());
+    shutdown_data["control_event_queued"]=queued;
+}
+
+uint64_t Engine::Impl::step() {
+    if (stopped) return 0;
+    auto now = clock();
+    if (port.ready()) handshook = true;
+    if (auto why = stop_reason(now)) { shutdown(why); return 0; }
+    auto generation = port.emergency_generation();
+    if (generation != emergency) {
+        emergency = generation;
+        output_generation_floor = std::max(output_generation_floor,port.write_generation());
+        zero("优先清零已请求"); port.acknowledge_emergency(generation);
+        if (connection=="CONNECTING") {
+            desired=false; retry_at=0; safe_close(true); connection="DISCONNECTED"; health="NORMAL";
+        }
+        if (online()) next = now;
+    }
+    if (!handshook) return now+ms;
+    if (pending && now >= pending->deadline) {
+        if (!pending->counter.empty()) end_pending("unknown","计数预置已超出截止时间，已撤销请求位");
+        else {
+            output_generation_floor = std::max(output_generation_floor,port.write_generation());
+            zero("待完成控制命令已超出截止时间，已请求清零锁定");
+        }
+        if(connection=="CONNECTING") {
+            desired=false; retry_at=0; safe_close(true); connection="DISCONNECTED"; health="NORMAL";
+        }
+    }
+    if (waiting_hello && port.ready()) waiting_hello=false;
+    if (connection=="CONNECTING" && !waiting_hello && port.ready()) {
+        try {
+            require(!pending || pending->generation==port.write_generation(),"stale_generation");
+            if(pending) { active_generation=pending->generation; active_deadline=pending->deadline; }
+            enter_op(); end_pending("completed","",status());
+        } catch(const std::exception& e) {
+            safe_close(true); ++connection_errors; connection=health="FAULT";
+            reason=last_error=e.what(); end_pending("rejected",reason);
+            if(command_expired()) { intent="command_cancelled"; desired=false; retry_at=0; }
+            else { intent="link_fault"; schedule_retry(); }
+        }
+        active_deadline=0;
+        now=clock();
+        if (interrupted()) return now;
+    }
+    if (online() && (control.stale_owner(port.write_generation()) ||
+        (pending && pending->action != "zero" && pending->generation != port.write_generation()))) {
+        fault("控制租约代次失效","control_lease_lost",now,0);
+    }
+    bool ran = online() && now >= next;
+    if (ran) {
+        // Missing slots are counted, never replayed. Preserve a normally late
+        // wake-up as the same slot until at least one complete period elapsed.
+        uint64_t skipped = (now-next)/period;
+        if (skipped) {
+            next += skipped*period; missed += skipped; scheduled += skipped;
+            observation.observe(2,now);
+            good_since = 0;
+        }
+        cycle(now);
+    }
+    now = clock();
+    if (interrupted()) return now;
+    if (auto frame = port.receive()) {
+        handle(*frame,now); command_cost += clock()-now;
+    }
+    now=clock();
+    if (!bus && retry_at && now >= retry_at && desired && port.ready() && lease_ok(now) && !interrupted()) {
+        try { connect(interface_name); } catch (const std::exception&) { /* connect retained evidence and backoff */ }
+    }
+    now = clock();
+    if (interrupted()) return now;
+    if (ran && online() && last.error == SampleError::none && now < next) manage(now);
+    now = clock();
+    if (dirty_samples && (now >= next_notify || !online())) {
+        port.notify_samples(); dirty_samples = false; next_notify = now+5*ms;
+    }
+    if (now >= next_status && port.ready()) {
+        emit("status",status(),now); status_cost = clock()-now; next_status = now+50*ms;
+    }
+    // After any overrun, advance past elapsed deadlines before sleeping.
+    now = clock();
+    if (ran && online() && next <= now) {
+        auto skipped = (now-next)/period+1;
+        next += skipped*period; scheduled += skipped; missed += skipped; observation.observe(2,now);
+        good_since = 0;
+    }
+    return online() ? std::min(next,now+ms) : now+ms;
+}
+
+Engine::Engine(Scope scope, EnginePort& port, size_t slot_bytes, DeviceFactory factory,
+               std::function<uint64_t()> clock)
+    : impl_(std::make_unique<Impl>(std::move(scope),port,slot_bytes,std::move(factory),std::move(clock))) {}
+Engine::~Engine() {
+    if (!impl_->stopped) try { impl_->shutdown("engine_exit"); } catch (...) {}
+}
+uint64_t Engine::step() { return impl_->step(); }
+void Engine::shutdown(const std::string& reason) { impl_->shutdown(reason); }
+json Engine::status() const { return impl_->status(); }
+json Engine::shutdown_record() const { return impl_->shutdown_data; }
+
+} // namespace viewer

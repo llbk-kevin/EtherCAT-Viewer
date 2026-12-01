@@ -1,0 +1,455 @@
+#include "engine.hpp"
+#include "sample.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <deque>
+#include <fcntl.h>
+#include <io.h>
+#include <iostream>
+#include <stdexcept>
+
+using namespace viewer;
+namespace {
+constexpr uint64_t ms = 1'000'000;
+void expect(bool condition, const char* assertion) {
+    if (!condition) throw std::runtime_error(assertion);
+}
+const json arr = json::array(), obj = json::object();
+
+json descriptor() {
+    return {{"position",1},{"vendor",2},{"product",4134},{"revision",1},{"serial",nullptr},{"alias",0},
+            {"pdo",obj},{"kind","ao"},{"channel_count",1},{"port_links",{true,false,false,false}},{"issues",arr}};
+}
+json configuration() {
+    auto module = descriptor(); module["id"] = "module";
+    return {{"id","bus"},{"name","模型总线"},{"channels",obj},{"modules",obj},
+            {"hardware",{{"period_ms",1},{"interface","adapter"},{"receive_timeout_us",400},{"sync","sm"}}},
+            {"faults",{{"consecutive",3},{"duration_ms",500},{"auto_reconnect",true},{"policies",
+                {{"web",obj},{"tcp",obj},{"bus",{{"AO",{{"action","value"},{"voltage",-0.5}}}}}}}}},
+            {"topology",{{"issues",arr},{"confirmed",true},{"fingerprint","model"},
+                {"modules",json::array({module})},{"channels",{{"ai",arr},{"ao",json::array({json{{"id","AO"}}})},
+                {"typed",arr}}}}}};
+}
+
+struct FakePort final : EnginePort {
+    Scope scope{"run","bus","run"};
+    uint64_t now = ms, heartbeat = ms, generation = 1, urgent = 0, urgent_ack = 0;
+    bool alive = true, stop = false, result_full = false, hello = true, delay_rotated_hello=false;
+    unsigned notifications = 0;
+    std::deque<Frame> commands;
+    std::vector<Frame> results, significant;
+    SampleHeader latest{};
+    SampleAo last_ao{};
+    std::vector<uint8_t> last_wire;
+    bool ready() const override { return hello; }
+    bool disconnected() const override { return false; }
+    bool parent_alive() const override { return alive; }
+    bool stop_requested() const override { return stop; }
+    uint64_t emergency_generation() const override { return urgent; }
+    void acknowledge_emergency(uint64_t n) override { urgent_ack = n; }
+    uint64_t lease_ns() const override { return heartbeat; }
+    uint64_t write_generation() const override { return generation; }
+    std::optional<Frame> receive() override {
+        if (commands.empty()) return {};
+        auto f = std::move(commands.front()); commands.pop_front(); return f;
+    }
+    bool send(Frame f) override {
+        if (f.kind == FrameKind::result) {
+            if (result_full) return false;
+            results.push_back(std::move(f));
+        } else if (f.payload.at("name") != "status") significant.push_back(std::move(f));
+        return true;
+    }
+    void change_scope(Scope s) override { scope = std::move(s); if(delay_rotated_hello) hello=false; }
+    bool offer(uint64_t seq,const void* p,size_t n) override {
+        expect(n >= sizeof latest,"short sample");
+        const auto* data=static_cast<const uint8_t*>(p); last_wire.assign(data,data+n);
+        std::memcpy(&latest,p,sizeof latest);
+        expect(latest.cycle_seq == seq && latest.total_bytes == n,"ring identity mismatch");
+        if (latest.ao_count)
+            std::memcpy(&last_ao,static_cast<const uint8_t*>(p)+sizeof latest+latest.ai_count*sizeof(SampleAi),sizeof last_ao);
+        return true;
+    }
+    void notify_samples() override { ++notifications; }
+};
+
+
+struct DeviceTrace {
+    json raw = json::array({descriptor()});
+    std::deque<int> replies;
+    std::vector<double> drives;
+    std::vector<bool> closes;
+    int opens = 0, configurations=0, counter_requests = 0, counter_cycles = 0, parameter_reads = 0;
+    bool counter_pending = false, esc_nonop = false, needs_window = true, close_ack = true, scan_fails=false;
+    uint64_t last_send = 0;
+};
+
+struct FakeBus final : BusDevice {
+    DeviceTrace& trace; FakePort& port;
+    CycleData cycle;
+    ExchangeEvidence failed;
+    FakeBus(DeviceTrace& t,FakePort& p) : trace(t),port(p) { ++trace.opens; cycle.expected_wkc = 3; }
+    json scan() override {
+        if(trace.scan_fails) throw std::runtime_error("model scan failure");
+        return trace.raw;
+    }
+    void configure(const json&,const std::vector<double>& zero,const std::vector<double>& fail) override {
+        ++trace.configurations;
+        expect(zero.size()==1 && fail.size()==1 && zero[0]==0 && fail[0]==-0.5,"calibrated configuration");
+    }
+    const CycleData& exchange(const std::vector<double>& drive) override {
+        failed={};
+        trace.drives.push_back(drive.at(0)); int wkc = 3;
+        if (!trace.replies.empty()) { wkc = trace.replies.front(); trace.replies.pop_front(); }
+        if (wkc == -999) throw std::runtime_error("model exchange error");
+        cycle.send_ns = std::max(port.now,trace.last_send+20); trace.last_send=cycle.send_ns;
+        if(wkc==-998 || wkc==-997) {
+            failed.send_ns=cycle.send_ns;
+            if(wkc==-997) { failed.receive_ns=cycle.send_ns+10; failed.wkc=3; }
+            throw std::runtime_error("model failed after send");
+        }
+        cycle.receive_ns = cycle.send_ns+10; cycle.wkc = wkc;
+        if (trace.counter_pending && wkc == 3) ++trace.counter_cycles;
+        return cycle;
+    }
+    ExchangeEvidence failed_exchange() const noexcept override { return failed; }
+    void set_timing(uint64_t,int) override {}
+    void request_counter(const std::string&,int64_t) override {
+        ++trace.counter_requests; trace.counter_pending = true; trace.counter_cycles = 0;
+    }
+    void cancel_counters(const std::string&) override { trace.counter_pending = false; }
+    json counter_status() const override {
+        return {{"CNT",{{"state",trace.counter_cycles >= 3 ? "complete" : "pending"},{"actual",123}}}};
+    }
+    json describe() const override {
+        return {{"expected_wkc",3},{"dc_enabled",false},{"watchdog_readback",{{"state","enabled"},
+            {"min_timeout_ns",uint64_t(600*ms)},{"modules",json::array({json{{"state","enabled"},{"position",1},
+            {"timeout_ns",600*ms}}})}}}};
+    }
+    json management_read(int position,int addr,int sub,int size,uint64_t queued,uint64_t deadline,bool maintenance) override {
+        ++trace.parameter_reads;
+        bool deferred = sub>=0 && trace.needs_window && !maintenance;
+        json value = sub<0 ? json(std::vector<int>(size,0)) : json(0);
+        if (addr == 0x130) value[0] = trace.esc_nonop ? 4 : 8;
+        if (addr == 0x814) value[0]=0x44;
+        if (addr == 0x400) value={0xc2,0x09}; // (2498+2)*40ns = 100 us
+        if (addr == 0x420) value={0x70,0x17}; // 6000 ticks = 600 ms
+        return {{"status",deferred ? "needs_maintenance" : "ok"},{"value",deferred ? json(nullptr) : value},
+                {"time_ns",port.now},{"size",size},{"sub",sub<0 ? json(nullptr) : json(sub)},{"position",position},
+                {"address",addr},{"queued_ns",queued},{"deadline_ns",deadline},{"device_ns",0},{"wait_ns",0}};
+    }
+    bool close(bool safe) override { trace.closes.push_back(safe); trace.counter_pending = false; return trace.close_ack; }
+};
+
+struct Fixture {
+    FakePort port;
+    DeviceTrace hw;
+    uint64_t serial = 0;
+    Engine engine;
+    Fixture():engine(port.scope,port,32768,[this](const std::string&,Cancelled) {
+        return std::make_unique<FakeBus>(hw,port);
+    },[this]{return port.now;}) {}
+    Frame make(std::string action,json args=obj) {
+        return {FrameKind::command,{{"run_id","run"},{"bus_id","bus"},{"connection_epoch",port.scope.connection_epoch},
+            {"command_id",++serial},{"write_generation",port.generation},{"deadline_ns",port.now+3'000*ms},
+            {"action",std::move(action)},{"args",std::move(args)}}};
+    }
+    void send(Frame f) { port.commands.push_back(std::move(f)); engine.step(); }
+    void tick(unsigned n=1) {
+        for (unsigned i=0;i<n;++i) { port.now+=ms; port.heartbeat=port.now; engine.step(); }
+    }
+    const json& result(uint64_t id) const {
+        for (auto i=port.results.rbegin();i!=port.results.rend();++i)
+            if (i->payload.at("command_id") == id) return i->payload.at("result");
+        throw std::runtime_error("command result missing");
+    }
+    void open() {
+        send(make("configure",{{"config",configuration()}}));
+        expect(result(serial).at("ok") == true,"configure failed");
+        auto connect = make("connect",{{"interface","adapter"}}); auto old = port.scope.connection_epoch;
+        send(connect);
+        expect(result(serial).at("ok")==true && result(serial).at("result").at("connection")=="OP","connect");
+        expect(port.results.back().payload.at("connection_epoch")==old && port.scope.connection_epoch!=old,"connect epoch");
+        tick(1010);
+        expect(engine.status().at("ready") == true,"ready guard");
+    }
+    void arm() {
+        send(make("arm",{{"channel_ids",{"AO"}}})); tick();
+        expect(result(serial).at("ok")==true,"arm ack");
+    }
+};
+
+void wire_fixture() {
+    Fixture f;
+    f.send(f.make("configure",{{"config",configuration()}}));
+    f.send(f.make("connect",{{"interface","adapter"}}));
+    _setmode(_fileno(stdout),_O_BINARY);
+    auto record=[&] {
+        uint32_t len=static_cast<uint32_t>(f.port.last_wire.size());
+        std::cout.write(reinterpret_cast<const char*>(&len),sizeof len);
+        std::cout.write(reinterpret_cast<const char*>(f.port.last_wire.data()),len);
+    };
+    f.tick(); record(); f.tick();
+    expect(f.port.latest.safety_cycle_seq==1 && f.port.latest.safety_wkc==3 &&
+           (f.port.latest.flags&sample_safety_wkc_present) && !(f.port.latest.flags&sample_safety_attempted),
+           "historical safety receipt lost its identity");
+    record();
+    f.tick(1010); f.arm(); f.send(f.make("set_output",{{"channel_id","AO"},{"voltage",1}})); f.tick();
+    f.hw.replies={-1,1,1,3}; f.tick(); record(); f.tick(2); record();
+}
+
+void test_fault_and_recovery() {
+    Fixture f; f.open(); f.arm();
+    f.send(f.make("set_output",{{"channel_id","AO"},{"voltage",1}})); f.tick();
+    expect(f.result(f.serial).at("ok")==true && f.hw.drives.back()==1,"set output ack");
+    auto set = f.make("set_output",{{"channel_id","AO"},{"voltage",2}});
+    f.send(set); f.hw.replies.push_back(-1); f.tick();
+    expect(f.result(f.serial).at("outcome")=="unknown","lost reply incorrectly acknowledged");
+    expect(f.port.latest.error==SampleError::no_frame && f.port.latest.wkc==-1 &&
+           f.port.latest.output==SampleReceipt::unknown && f.port.last_ao.requested==2 &&
+           std::abs(f.port.last_ao.confirmed-1)<0.001,"missing source evidence after no-frame");
+    f.tick(100);
+    expect(f.engine.status().at("health")=="RECOVERING","100 cycles span only 99 ms");
+    f.tick();
+    expect(f.engine.status().at("health")=="NORMAL","failed to finish recovery observation");
+    f.hw.replies={1,1,1,3}; f.tick(3);
+    expect(f.engine.status().at("connection")=="FAULT" && f.hw.drives.back()==-0.5 &&
+           !f.hw.closes.back(),"threshold did not apply policy before closing");
+    expect(f.port.latest.wkc==1 && f.port.latest.output==SampleReceipt::unknown &&
+           f.port.latest.safety==SampleReceipt::acknowledged,"safety hid failed ordinary WKC");
+    expect(f.port.latest.safety_wkc==3 && f.port.latest.safety_send_ns>f.port.latest.receive_ns &&
+           f.port.latest.safety_receive_ns>f.port.latest.safety_send_ns && f.port.last_ao.last_ack_target!= -0.5 &&
+           f.port.last_ao.safety_target==-0.5 && (f.port.latest.flags&sample_safety_attempted),"ordinary/safety wire times");
+    const auto status = f.engine.status();
+    expect(std::abs(status.at("ordinary_output_confirmation").at("last_ack").at(0).get<double>()-1)<0.001 &&
+           status.at("last_exchange_confirmation").at("last_ack").at(0)==-0.5 &&
+           status.at("last_exchange_confirmation").at("safety_requested").at(0)==-0.5 &&
+           status.at("output_confirmation").at("state")=="unknown","ordinary/safety/live receipt mismatch");
+    auto before=f.port.scope.connection_epoch; f.tick(1002);
+    expect(f.port.scope.connection_epoch!=before && f.hw.drives.back()==0 &&
+           f.engine.status().at("output_owners").at(0)=="locked","reconnect replayed an old target");
+    f.send(set);
+    expect(f.result(set.payload.at("command_id")).at("outcome")=="unknown","lost original finalized result");
+}
+
+void test_ledger_and_priority() {
+    Fixture f; f.open(); f.arm();
+    auto set=f.make("set_output",{{"channel_id","AO"},{"voltage",2}});
+    f.send(set); f.send(set);
+    expect(f.port.results.back().payload.at("state")=="started","duplicate in-flight command");
+    auto conflict=set; conflict.payload["args"]["voltage"]=3; f.send(conflict);
+    expect(f.result(f.serial).at("error")=="id_conflict","changed duplicate accepted");
+    f.port.result_full=true; f.tick(); f.port.result_full=false;
+    auto query=set.payload; for(auto field:{"args","action","deadline_ns","write_generation"}) query.erase(field);
+    f.send({FrameKind::query,query});
+    expect(f.result(f.serial).at("ok")==true && f.engine.status().at("lost_results")==1,"QUERY after full result queue");
+    auto stale=f.make("set_output",{{"channel_id","AO"},{"voltage",3}});
+    f.port.generation++; f.port.urgent++;
+    f.send(stale);
+    expect(f.result(f.serial).at("error")=="stale_generation" && f.port.urgent_ack==1 &&
+           f.hw.drives.back()==0,"priority zero before old write");
+    auto expired=f.make("zero"); expired.payload["deadline_ns"]=f.port.now; f.send(expired);
+    expect(f.result(f.serial).at("error")=="deadline_expired","protective deadline");
+    auto q=f.make("zero"); q.payload["connection_epoch"]="run"; q.payload["write_generation"]=1; f.send(q); f.tick();
+    expect(f.result(f.serial).at("ok")==true,"protective old epoch rejected");
+    auto missing=f.make("web_presence",{{"present",true}}); f.send(missing);
+    for(unsigned i=0;i<260;++i) f.send(f.make("web_presence",{{"present",true}}));
+    f.send(missing);
+    expect(f.result(missing.payload.at("command_id")).at("error")=="expired_id","evicted ID replay");
+}
+
+void test_lease_counter_and_exit() {
+    Fixture f; f.open();
+    f.send(f.make("counter_preset",{{"channel_id","CNT"},{"value",123}})); auto id=f.serial;
+    f.tick(2); expect(f.hw.counter_pending && f.hw.counter_cycles==2,"premature preset receipt");
+    f.tick(); expect(f.result(id).at("result").at("counter").at("actual")==123,"counter held through release ack");
+    f.send(f.make("counter_clear",{{"channel_id","CNT"}})); id=f.serial;
+    f.port.now+=2100*ms;
+    expect(f.engine.step()==0 && f.hw.closes.back() && !f.hw.counter_pending,"lease loss while outputs all locked");
+    expect(f.result(id).at("outcome")=="unknown" && f.engine.shutdown_record().at("reason")=="service_lease_lost",
+           "cleanup evidence");
+    f.port.heartbeat=f.port.now; f.tick(3); expect(f.hw.opens==1,"orphan reconnected");
+    Fixture parent; parent.open(); parent.hw.close_ack=false; parent.port.alive=false;
+    expect(parent.engine.step()==0 && parent.engine.shutdown_record().at("protection").at("state")=="unknown" &&
+           parent.engine.shutdown_record().at("reason")=="parent_exit","parent exit faked a zero receipt");
+}
+
+void test_review_and_maintenance() {
+    Fixture f; auto cfg=configuration(); cfg["topology"]["confirmed"]=false;
+    f.send(f.make("configure",{{"config",cfg}}));
+    f.send(f.make("scan",{{"interface","adapter"}}));
+    expect(f.engine.status().at("connection")=="REVIEW","scan omitted review");
+    auto changed=configuration(); changed["topology"]["modules"][0]["serial"]=1234;
+    f.send(f.make("confirm_topology",{{"config",changed}})); expect(f.result(f.serial).at("ok")==false,"wrong serial accepted");
+    f.send(f.make("confirm_topology",{{"config",configuration()}})); expect(f.result(f.serial).at("ok")==true,"confirm");
+    f.send(f.make("connect",{{"interface","adapter"}})); f.tick(1010);
+    f.send(f.make("maintenance_read",{{"target","parameter"}}));
+    expect(f.result(f.serial).at("ok")==true && f.hw.drives.back()==0,"explicit zero maintenance window");
+    auto part=f.make("maintenance_read",{{"target","parameter"},{"path","faults/policies/bus/module:AO1"}});
+    f.send(part);
+    auto r=f.result(f.serial).at("result").at("readback");
+    expect(r.at("status")=="partial" && r.at("part_index")==0 && r.at("part_count")==2 &&
+           r.at("values").is_null() && r.at("last_success_ns").is_null(),"incomplete composite published as fresh");
+    f.send(f.make("maintenance_read",part.payload.at("args"))); r=f.result(f.serial).at("result").at("readback");
+    expect(r.at("status")=="ok" && r.at("part_index")==1 && r.at("values").size()==2 && r.at("signed")==true,
+           "composite maintenance fields lost their ordering");
+    f.arm(); changed=configuration(); changed["modules"]={{"module",{{"watchdog_ms",270}}}};
+    f.send(f.make("runtime_config",{{"config",changed}})); expect(f.result(f.serial).at("ok")==false,"live module change");
+    f.send(f.make("set_output",{{"channel_id","AO"},{"voltage",1}})); f.tick();
+    expect(f.hw.drives.back()==1,"rejected config corrupted existing owner");
+    f.hw.replies={-999,3}; f.tick();
+    expect(!(f.port.latest.flags & sample_wkc_present) && f.port.latest.error==SampleError::exchange_error &&
+           f.engine.status().at("connection")=="FAULT","exchange exception used prior WKC");
+}
+
+void test_scheduler_and_link_intent() {
+    Fixture f; f.open();
+    auto cfg=configuration(); cfg["hardware"]["period_ms"]=2;
+    f.send(f.make("runtime_config",{{"config",cfg}})); f.tick(4);
+    auto seq=f.port.latest.cycle_seq, slots=f.port.latest.scheduled_seq;
+    f.port.now+=11*ms; f.port.heartbeat=f.port.now; f.engine.step();
+    expect(f.port.latest.period_ns==2*ms && f.port.latest.cycle_seq==seq+1 &&
+           f.port.latest.scheduled_seq>=slots+5 && f.port.latest.missed_slots>0,"late slots replayed as PDO cycles");
+    auto bad_scope=f.make("disconnect"); bad_scope.payload["bus_id"]="other"; f.send(bad_scope);
+    expect(f.result(f.serial).at("error")=="scope_mismatch" && f.hw.closes.empty(),"foreign protection crossed buses");
+    f.hw.esc_nonop=true; f.tick(200);
+    expect(f.engine.status().at("connection")=="FAULT" && f.engine.status().at("desired_connected")==true,
+           "actual AL state did not fault the link");
+    f.send(f.make("disconnect")); expect(f.result(f.serial).at("ok")==true,"manual disconnect from fault");
+    auto attempt=f.hw.opens; f.tick(1600);
+    expect(f.hw.opens==attempt && f.engine.status().at("reconnect_at_ns")==0,"manual disconnect failed to cancel retry");
+    Fixture startup; startup.port.hello=false; startup.port.now+=10'001*ms;
+    expect(startup.engine.step()==0 && startup.engine.shutdown_record().at("reason")=="handshake_timeout",
+           "handshake grace failed");
+}
+
+void test_epoch_barrier_and_watchdog_gap() {
+    Fixture f;
+    f.port.delay_rotated_hello=true;
+    f.send(f.make("configure",{{"config",configuration()}}));
+    auto connect=f.make("connect",{{"interface","adapter"}}); f.send(connect); f.tick(200);
+    expect(f.hw.configurations==0 && f.hw.drives.empty() && f.engine.status().at("connection")=="CONNECTING",
+           "PDO or configuration before new ring handshake");
+    f.port.hello=true; f.tick(1010);
+    expect(f.result(connect.payload.at("command_id")).at("ok")==true && f.hw.configurations==1,"handshake did not resume OP");
+    f.arm(); f.send(f.make("set_output",{{"channel_id","AO"},{"voltage",0.0006}})); f.tick();
+    expect(f.engine.status().at("zero")=="有非零目标","small nonzero target reported as zero");
+    auto mark=f.hw.drives.size(); f.port.now+=1200*ms; f.port.heartbeat=f.port.now; f.engine.step();
+    expect(f.hw.drives.size()>mark && std::all_of(f.hw.drives.begin()+mark,f.hw.drives.end(),[](double v){return v==0;}) &&
+           f.engine.status().at("connection")=="FAULT" && f.engine.status().at("ready")==false,
+           "old drive sent after a stall exceeding the shortest watchdog");
+    Fixture delay; delay.port.delay_rotated_hello=true;
+    delay.send(delay.make("configure",{{"config",configuration()}}));
+    auto c=delay.make("connect",{{"interface","adapter"}}); c.payload["deadline_ns"]=delay.port.now+20'000*ms; delay.send(c);
+    delay.port.now+=10'001*ms; delay.port.heartbeat=delay.port.now;
+    expect(delay.engine.step()==0 && !delay.hw.closes.empty() && delay.hw.configurations==0 &&
+           delay.engine.shutdown_record().at("reason")=="epoch_handshake_timeout","orphaned PREOP during ring handshake");
+}
+
+void test_retired_protection_lookup() {
+    Fixture f; f.open();
+    auto original=f.port.scope.connection_epoch;
+    for(int i=0;i<5;++i) {
+        f.send(f.make("disconnect")); f.send(f.make("connect",{{"interface","adapter"}}));
+        f.tick();
+    }
+    auto zero=f.make("zero"); zero.payload["connection_epoch"]=original;
+    f.port.result_full=true; f.send(zero); f.tick(); f.port.result_full=false;
+    auto q=zero.payload; for(auto k:{"write_generation","deadline_ns","action","args"}) q.erase(k);
+    f.send({FrameKind::query,q});
+    expect(f.result(f.serial).at("ok")==true,"retired protection unavailable after lost notification");
+    q["connection_epoch"]="another-retired-epoch"; f.send({FrameKind::query,q});
+    expect(f.result(f.serial).at("error")=="expired_id","retired query leaked another epoch's result");
+}
+
+void test_retry_preserves_unacknowledged_epoch() {
+    Fixture f; f.open();
+    f.hw.replies={1,1,1,3}; f.tick(3);
+    f.port.delay_rotated_hello=true; f.hw.scan_fails=true;
+    f.tick(1001);
+    expect(f.hw.opens==2 && !f.port.hello,"expected failed reconnect awaiting its HELLO");
+    auto epoch=f.port.scope.connection_epoch;
+    f.tick(9500);
+    expect(f.hw.opens==2 && f.port.scope.connection_epoch==epoch,"automatic retries replaced an unacknowledged ring");
+    f.tick(510);
+    expect(f.engine.shutdown_record().at("reason")=="epoch_handshake_timeout","failed scan bypassed ring handshake timeout");
+}
+
+void test_priority_controls_and_maintenance_failure() {
+    Fixture f; f.open();
+    auto stale_arm=f.make("arm",{{"channel_ids",{"AO"}}});
+    ++f.port.urgent; f.send(stale_arm);
+    expect(f.result(f.serial).at("ok")==false && f.engine.status().at("armed")==false,
+           "queued same-generation authorization defeated emergency zero");
+    ++f.port.generation; f.arm();
+    f.send(f.make("lock_channel",{{"channel_ids",{"AO"}}})); f.tick();
+    f.send(f.make("bridge_setup",{{"cards",json::array({json{{"id","card"},{"outputs",{0}}}})}})); f.tick();
+    f.send(f.make("bridge_authorize",{{"card","card"}})); f.tick();
+    f.send(f.make("bridge_claim",{{"card","card"},{"token","t"}})); f.tick();
+    f.send(f.make("bridge_output",{{"card","card"},{"token","t"},
+        {"changes",json::array({json{{"index",0},{"voltage",1}}})}})); f.tick();
+    expect(f.hw.drives.back()==1,"bridge write not sent");
+    f.send(f.make("counter_preset",{{"channel_id","CNT"},{"value",123}})); auto counter=f.serial;
+    f.send(f.make("bridge_release",{{"card","card"},{"token","t"},{"safe",true}})); auto release=f.serial;
+    f.tick(); expect(f.hw.drives.back()==0 && f.result(release).at("ok")==true && f.hw.counter_pending,
+                     "TCP loss was queued behind or cancelled an independent counter");
+    f.tick(2); expect(f.result(counter).at("ok")==true,"independent counter did not finish");
+    auto cfg=configuration(); cfg["faults"]["policies"]["tcp"]["AO"]={{"action","value"},{"voltage",-0.5}};
+    f.send(f.make("runtime_config",{{"config",cfg}}));
+    f.send(f.make("bridge_authorize",{{"card","card"}})); f.tick();
+    f.send(f.make("bridge_claim",{{"card","card"},{"token","t2"}})); f.tick();
+    f.send(f.make("bridge_release",{{"card","card"},{"token","t2"},{"safe",false}})); release=f.serial;
+    f.send(f.make("bridge_stop")); auto stop=f.serial; f.tick();
+    expect(f.result(release).at("ok")==false && f.result(release).at("result").at("policy_confirmed")==false &&
+           f.result(stop).at("ok")==true && f.hw.drives.back()==0,
+           "subsequent stop credited a never-sent TCP failure target");
+    auto mark=f.hw.drives.size();
+    f.hw.replies={3,-1,3};
+    f.send(f.make("maintenance_read",{{"target","parameter"}}));
+    expect(f.result(f.serial).at("ok")==false && f.engine.status().at("connection")=="FAULT" &&
+           f.hw.drives.size()==mark+3 && std::all_of(f.hw.drives.begin()+mark,f.hw.drives.end(),[](double v){return v==0;}),
+           "maintenance loss reactivated a nonzero bus failure policy");
+}
+
+void test_web_protection_replaces_a_pending_target() {
+    Fixture f; f.open();
+    auto cfg=configuration();
+    cfg["faults"]["web_wait_ms"]=1;
+    cfg["faults"]["policies"]["web"]["AO"]={{"action","zero"},{"voltage",0}};
+    f.send(f.make("runtime_config",{{"config",cfg}})); f.arm();
+    f.send(f.make("web_presence",{{"present",false}}));
+    f.send(f.make("set_output",{{"channel_id","AO"},{"voltage",1}})); auto id=f.serial; f.tick();
+    expect(f.result(id).at("ok")==false && f.result(id).at("outcome")=="rejected" &&
+           f.hw.drives.back()==0 && f.port.latest.safety==SampleReceipt::acknowledged &&
+           f.engine.status().at("safety_receipt").at("kind")=="web_policy","WKC was credited to a superseded web command");
+}
+
+void test_partial_exchange_evidence() {
+    Fixture f; f.open(); f.hw.replies={-998,3}; f.tick();
+    expect(f.port.latest.send_ns && !f.port.latest.receive_ns && !(f.port.latest.flags&sample_wkc_present) &&
+           f.port.latest.safety_wkc==3 && f.port.latest.output==SampleReceipt::unknown,
+           "failed receive inherited an old WKC or lost this attempt's send");
+    Fixture decode; decode.open(); decode.hw.replies={-997,-998}; decode.tick();
+    expect(decode.port.latest.wkc==3 && decode.port.latest.flags&sample_wkc_present &&
+           decode.port.latest.error==SampleError::exchange_error && decode.port.latest.output==SampleReceipt::acknowledged &&
+           decode.port.latest.safety_send_ns && !decode.port.latest.safety_receive_ns &&
+           !(decode.port.latest.flags&sample_safety_wkc_present) && decode.port.latest.safety==SampleReceipt::unknown,
+           "input parse failure changed observed ordinary or safety PDO evidence");
+}
+} // namespace
+
+int main(int argc, char* argv[]) {
+    try {
+        if (argc==2 && std::string_view(argv[1])=="--wire-fixture") { wire_fixture(); return 0; }
+        test_fault_and_recovery(); test_ledger_and_priority(); test_lease_counter_and_exit();
+        test_review_and_maintenance(); test_scheduler_and_link_intent();
+        test_epoch_barrier_and_watchdog_gap(); test_priority_controls_and_maintenance_failure();
+        test_retired_protection_lookup();
+        test_retry_preserves_unacknowledged_epoch();
+        test_web_protection_replaces_a_pending_target();
+        test_partial_exchange_evidence();
+        std::cout<<"native engine state machine passed\n"; return 0;
+    } catch (const std::exception& e) { std::cerr<<e.what()<<"\n"; return 1; }
+}
