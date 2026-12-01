@@ -1,5 +1,5 @@
 """EtherCAT 站组、模块和通道身份；扫描顺序不作为持久配置主键。"""
-from collections import Counter
+from collections import Counter, defaultdict
 from copy import deepcopy
 from dataclasses import asdict
 import hashlib
@@ -53,6 +53,56 @@ def physical_signature(row):
     return {key: row.get(key) for key in ("vendor", "product", "revision", "serial", "alias", "station_index", "slot", "pdo")}
 
 
+def serial_key(row):
+    serial = row.get("serial")
+    if type(serial) is int and serial > 0xffff:
+        return row.get("vendor"), row.get("product"), serial
+    return None
+
+
+def identity_index(rows, key):
+    result = defaultdict(list)
+    for row in rows:
+        value = key(row)
+        if value:
+            result[value].append(row)
+    return result
+
+
+def match_identity(row, aliases, serials, old_aliases, old_serials, old_slots):
+    alias, serial = row["alias"], serial_key(row)
+    matching_aliases, matching_serials = old_aliases.get(alias, []), old_serials.get(serial, [])
+    duplicate_alias = alias and (len(aliases[alias]) > 1 or len(matching_aliases) > 1)
+    duplicate_serial = serial and (len(serials[serial]) > 1 or len(matching_serials) > 1)
+    if duplicate_alias:
+        row["identity_issues"].append("站别名在本次扫描或已保存拓扑中重复")
+    if duplicate_serial:
+        row["identity_issues"].append("序列号在本次扫描或已保存拓扑的同型号模块中重复")
+
+    alias_match = None
+    if alias and not duplicate_alias and matching_aliases:
+        old = matching_aliases[0]
+        if (old.get("vendor"), old.get("product")) == (row["vendor"], row["product"]):
+            alias_match = old
+    serial_match = matching_serials[0] if serial and not duplicate_serial and matching_serials else None
+    if alias_match:
+        old_serial = serial_key(alias_match)
+        if (serial_match and serial_match["id"] != alias_match["id"]) or (old_serial and serial and old_serial != serial):
+            row["identity_issues"].append("站别名与序列号指向不同设备，需人工核对")
+            return None, "new", True
+        return alias_match, "alias", False
+    if serial_match:
+        return serial_match, "serial", False
+
+    exact = old_slots.get(digest(physical_signature(row)), [])
+    if len(exact) > 1:
+        row["identity_issues"].append("存在多个相同的已保存槽位候选，需人工核对")
+        return None, "new", True
+    if exact:
+        return exact[0], "station_slot", False
+    return None, "new", False
+
+
 def discover(slaves, bus_id="", previous=None, inspect=False):
     previous = previous or {}
     rows = [descriptor(slave, i, inspect) for i, slave in enumerate(slaves, 1)]
@@ -60,26 +110,35 @@ def discover(slaves, bus_id="", previous=None, inspect=False):
     issues, stations, modules = [], [], []
     if not rows or rows[0]["kind"] != "coupler":
         issues.append("总线需要以支持的 EK1100 耦合器开始")
-    aliases = Counter(row["alias"] for row in rows if row["alias"])
-    serials = Counter((row["vendor"],row["product"],row["serial"]) for row in rows if row["serial_unique_candidate"])
-    station_index, slot, station = 0, 0, None
+    alias_key = lambda row: row.get("alias")
+    aliases, old_aliases = identity_index(rows, alias_key), identity_index(old_modules, alias_key)
+    serials, old_serials = identity_index(rows, serial_key), identity_index(old_modules, serial_key)
+    old_slots = identity_index(old_modules, lambda row: digest(physical_signature(row)))
+    station_index, slot = 0, 0
+    matches = []
     for row in rows:
         if row["kind"] == "coupler":
             station_index += 1
             slot = 0
         else:
             slot += 1
-        row.update(station_index=station_index, slot=slot)
-        identity = physical_signature(row)
-        exact = [old for old in old_modules if physical_signature(old) == identity]
-        candidates = exact
-        if row["alias"] and aliases[row["alias"]] == 1:
-            candidates = [old for old in old_modules if old.get("alias") == row["alias"] and old.get("product") == row["product"] and old.get("vendor") == row["vendor"]]
-        elif row["serial_unique_candidate"] and serials[(row["vendor"],row["product"],row["serial"])] == 1:
-            candidates = [old for old in old_modules if (old.get("vendor"),old.get("product"),old.get("serial")) == (row["vendor"],row["product"],row["serial"])]
-        row["id"] = candidates[0]["id"] if len(candidates) == 1 else uuid4().hex
+        row.update(station_index=station_index, slot=slot, identity_issues=[])
+        matches.append(match_identity(row, aliases, serials, old_aliases, old_serials, old_slots))
+
+    used = Counter(match["id"] for match, _, _ in matches if match)
+    station, identity_issues, review_required = None, [], False
+    for row, (match, basis, conflict) in zip(rows, matches):
+        if match and used[match["id"]] > 1:
+            row["identity_issues"].append("多个当前设备竞争同一已保存身份，需人工核对")
+            match, basis, conflict = None, "new", True
+        if conflict:
+            review_required = True
+        if basis == "station_slot":
+            row["identity_limit"] = "仅按原站组与槽位复用，无法识别相同模块的物理对调"
+        row["id"] = match["id"] if match else uuid4().hex
         row["module_id"] = row["id"]
-        row["identity_basis"] = "alias" if row["alias"] and aliases[row["alias"]] == 1 else "serial" if row["serial_unique_candidate"] else "station_slot"
+        row["identity_basis"] = basis
+        station_index, slot = row["station_index"], row["slot"]
         if row["kind"] == "coupler":
             station = dict(id=row["id"], index=station_index, name=f"耦合器 {station_index}", coupler_id=row["id"],
                            upstream_station_id=stations[-1]["id"] if stations else None, modules=[])
@@ -94,6 +153,7 @@ def discover(slaves, bus_id="", previous=None, inspect=False):
         if row["port_links"] and row["port_links"][3]:
             row["issues"].append("检测到额外分支端口，当前直线级联模型无法确认")
         issues.extend(f"从站 {row['position']} {row['name']}：{reason}" for reason in row["issues"])
+        identity_issues.extend(f"从站 {row['position']} {row['name']}：{reason}" for reason in row["identity_issues"])
         modules.append(row)
     channels = {"ai": [], "ao": [], "typed": []}
     for module in modules:
@@ -115,9 +175,16 @@ def discover(slaves, bus_id="", previous=None, inspect=False):
             channels[kind if kind in ("ai","ao") else "typed"].append(record)
     signature = digest([physical_signature(row) for row in modules])
     changed = signature != previous.get("fingerprint")
+    if review_required and not changed:
+        issues.extend(identity_issues)
+    identity_notice = ("无可靠身份的同型号模块只能按站组与槽位绑定，物理对调后请重新核对。"
+                       "序列号和站别名按本次及已保存的拓扑判定唯一性。")
+    if identity_issues:
+        identity_notice += " " + "；".join(identity_issues)
     return dict(bus_id=bus_id, stations=stations, modules=modules, channels=channels, fingerprint=signature,
-                issues=issues, changed=changed, confirmed=bool(previous.get("confirmed") and not changed),
-                identity_notice="没有唯一序列号或别名的同型号模块按站组与槽位绑定，物理对调后请重新核对。")
+                issues=issues, changed=changed, confirmed=bool(previous.get("confirmed") and not changed and not review_required),
+                identity_notice=identity_notice, identity_issues=identity_issues,
+                identity_review_required=review_required or bool(changed and identity_issues))
 
 
 def confirm(topology):
@@ -126,4 +193,5 @@ def confirm(topology):
     result = deepcopy(topology)
     result["confirmed"] = True
     result["changed"] = False
+    result["identity_review_required"] = False
     return result

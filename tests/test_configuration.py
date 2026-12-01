@@ -224,6 +224,9 @@ def service(tmp_path,monkeypatch,config=None):
     obj.publish_intent = True
     obj.emergency = Event()
     obj.operation = None
+    from viewer.supervision import TaskHealth
+    obj.task_health = TaskHealth()
+    obj.service_error = ""
     obj.heartbeat = lambda:None
     obj.record_stop = lambda:None
     obj.journal = SimpleNamespace(log=lambda *args,**kwargs:None)

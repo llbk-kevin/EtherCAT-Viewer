@@ -582,4 +582,6 @@ def test_output_only_fault_keeps_empty_input_vectors_and_csv_width():
     sample = worker.cycle(time.perf_counter_ns())
     assert sample["raw"] == sample["ai"] == sample["valid"] == sample["flags"] == []
     row = next(csv.reader(io.StringIO(csv_rows([sample]))))
-    assert len(row) == 21 and row[-2:] == ["default", "[]"]
+    assert len(row) == 31 and row[19:21] == ["default", "[]"]
+    assert row[21] == sample["run_id"] and int(row[23]) == sample["cycle_seq"]
+    assert json.loads(row[24])["state"] in ("unknown","confirmed")

@@ -182,8 +182,15 @@ def test_transient_wkc_freezes_then_recovers_without_disconnect():
         sample = worker.cycle(time.perf_counter_ns())
         assert not sample["ao_valid"] and worker.health == "TOLERATING" and worker.bus is not None
         assert worker.values[0] == pytest.approx(.5,abs=.001)
-    sample = worker.cycle(time.perf_counter_ns())
-    assert sample["ao_valid"] and worker.health == "NORMAL" and worker.owners()[0] == "web"
+    now = time.perf_counter_ns()
+    sample = worker.cycle(now)
+    assert sample["ao_valid"] and worker.health == "RECOVERING" and worker.owners()[0] == "web"
+    worker.bus.exchange = original
+    for step in range(1, 100):
+        worker.cycle(now+step*1_000_000)
+    assert worker.health == "RECOVERING"
+    worker.cycle(now+100_000_000)
+    assert worker.health == "NORMAL" and worker.owners()[0] == "web"
 
 
 @pytest.mark.parametrize("policy,voltage",[("zero",0),("hold",.5),("value",.2)])

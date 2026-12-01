@@ -40,6 +40,7 @@ def test_import_closes_old_runtimes_before_replacing_settings_and_restores_after
     from viewer.settings import Settings,bus_defaults
     monkeypatch.setattr("viewer.settings.settings_path",lambda:tmp_path/"settings.json")
     manager=BusManager.__new__(BusManager)
+    manager.closing=False
     manager.settings=Settings()
     old=manager.settings.data["buses"][0]["id"]
     manager.lock=asyncio.Lock()

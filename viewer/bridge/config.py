@@ -67,6 +67,11 @@ def validate_config(data, channels, fingerprint, addresses, bus_id=None):
             raise ValueError("类型化通道映射无效或重复")
         if card["profile"] == "legacy" and typed:
             raise ValueError("原版虚拟卡只接受电压通道")
+        if card["profile"] == "legacy":
+            gap_policy = card.get("source_gap_policy", "pause")
+            if gap_policy not in ("pause", "strict"):
+                raise ValueError("原版采集源缺口策略必须为 pause 或 strict")
+            card["source_gap_policy"] = gap_policy
         if any(value not in known.get("typed", set()) for value in typed):
             raise ValueError("映射的类型化通道不存在于本总线")
         card["typed"] = list(typed)
@@ -153,4 +158,6 @@ def preset(channels, fingerprint, profile, bus_id="default"):
                           profile=profile, ao_writable=[True]*len(outputs), auto_reauthorize=True, start_on_boot=False, authorize_on_boot=False, host="127.0.0.1", port=(6000 if profile == "legacy" else 7000)+i,
                           allow=["127.0.0.1/32"], ai=inputs, ao=outputs, ao_range="original",
                           sampling="hold", send_ms=50, backlog_ms=2000, saved_range=2, saved_divider=65000))
+        if profile == "legacy":
+            cards[-1]["source_gap_policy"] = "pause"
     return dict(version=1, fingerprint=fingerprint, cards=cards)
