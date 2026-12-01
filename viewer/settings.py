@@ -3,6 +3,8 @@ from copy import deepcopy
 import json
 import os
 from pathlib import Path
+from threading import RLock
+from uuid import uuid4
 from .calibration import validate_profile, drive_voltage
 from .generator import validated_period
 from .bridge.config import empty_config, validate_config
@@ -12,18 +14,55 @@ def settings_path():
     return Path(os.environ.get("LOCALAPPDATA") or Path.home()/"AppData/Local")/"EtherCAT-Viewer"/"settings.json"
 
 
+GLOBAL_STARTUP = {"open_browser": True, "minimized": False, "login": False}
+MODULE_DEFAULTS = {
+    "EL3104": {"filter": "current"},
+    "EL4134": {"watchdog_ms": 600},
+    "EL5152": {"counter_modes": ["encoder", "encoder"]},
+    "EL3202": {"sensor_types": [0, 0], "wire_modes": [0, 0], "filter": 0},
+}
+
+
+def module_models(configuration):
+    return {m["id"]: m.get("model", m.get("name", "")) for m in configuration.get("topology", {}).get("modules", [])}
+
+
 def module_settings(configuration, slave_position, model):
-    return configuration.get("modules", {}).get(f"s{slave_position}:{model}", {})
+    for module in configuration.get("topology", {}).get("modules", []):
+        if (module.get("slave_position", module.get("position")) == slave_position
+                and module.get("model", module.get("name")) == model):
+            return configuration.get("modules", {}).get(module["id"], {})
+    return {}
 
 
-def defaults():
-    return dict(version=3, revision=0, modules={},
+def validate_pair(value, choices, label):
+    if not isinstance(value, list) or len(value) != 2 or any(v not in choices or isinstance(v, bool) for v in value):
+        raise ValueError(label+"必须包含两路受支持的设置")
+    if all(isinstance(choice, int) for choice in choices) and any(type(v) is not int for v in value):
+        raise ValueError(label+"必须使用整数选项")
+
+
+def bus_defaults(bus_id=None, name="总线 1"):
+    return dict(version=4, revision=0, id=bus_id or uuid4().hex, name=name,
                 hardware=dict(interface="", period_ms=10, sync="current", receive_timeout_us=2000),
                 faults=dict(consecutive=10, duration_ms=500, auto_reconnect=True, web_wait_ms=5000,
                             policies={"bus": {}, "web": {}, "tcp": {}}),
-                startup=dict(auto_connect=False, open_browser=True, minimized=False, login=False),
-                topology=dict(channels={"ai": [], "ao": []}, fingerprint="", devices=[]),
-                channels={}, bridge=empty_config())
+                startup=dict(auto_connect=False, **GLOBAL_STARTUP),
+                topology=dict(channels={"ai": [], "ao": [], "typed": []}, fingerprint="", devices=[],
+                              stations=[], modules=[], confirmed=False, issues=[]),
+                modules={}, channels={}, bridge=empty_config())
+
+
+def stored_bus(bus):
+    result = deepcopy(bus)
+    result.pop("version", None)
+    result.pop("revision", None)
+    result["startup"] = {"auto_connect": bus["startup"]["auto_connect"]}
+    return result
+
+
+def defaults():
+    return dict(version=4, revision=0, startup=dict(GLOBAL_STARTUP), buses=[stored_bus(bus_defaults())])
 
 
 def integer(value, low, high, label):
@@ -32,23 +71,29 @@ def integer(value, low, high, label):
     return value
 
 
-def validate(data):
-    if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 3:
-        raise ValueError("配置版本必须为 3")
-    out = defaults()
+def object_value(value, label):
+    if not isinstance(value, dict):
+        raise ValueError(label+"必须为对象")
+    return value
+
+
+def validate_bus(data):
+    object_value(data, "总线配置")
+    if data.get("version", 4) != 4:
+        raise ValueError("总线配置版本必须为 4")
+    ident = data.get("id")
+    if not isinstance(ident, str) or not ident or len(ident) > 64:
+        raise ValueError("总线 ID 无效")
+    out = bus_defaults(ident, str(data.get("name", "总线"))[:100])
     for section in ("hardware", "faults", "startup", "topology"):
-        if not isinstance(data.get(section, {}), dict):
-            raise ValueError(f"{section} 配置必须为对象")
-        out[section].update(deepcopy(data.get(section, {})))
-    out["modules"] = deepcopy(data.get("modules", {}))
-    if not isinstance(out["modules"], dict):
-        raise ValueError("模块配置必须为对象")
+        out[section].update(deepcopy(object_value(data.get(section, {}), section)))
     h, f = out["hardware"], out["faults"]
-    if "filter" in h or "watchdog_ms" in h:
-        raise ValueError("滤波和看门狗仅支持逐模块配置")
-    if "unattended" in out["startup"]:
-        raise ValueError("启动配置仅支持 auto_connect，请删除 unattended")
-    h["interface"] = str(h["interface"])
+    if set(h) - {"interface", "period_ms", "sync", "receive_timeout_us"}:
+        raise ValueError("硬件配置包含不支持的字段，滤波和看门狗按模块保存")
+    if set(out["startup"]) - {"auto_connect", *GLOBAL_STARTUP}:
+        raise ValueError("启动配置包含不支持的字段")
+    if not isinstance(h["interface"], str):
+        raise ValueError("网卡接口必须为文本")
     validated_period(h["period_ms"])
     if h["sync"] not in ("current", "freerun", "sm", "dc"):
         raise ValueError("同步模式无效")
@@ -56,110 +101,218 @@ def validate(data):
     integer(f["consecutive"], 1, 10000, "连续异常次数")
     integer(f["duration_ms"], 1, 10000, "容错时间 / ms")
     integer(f["web_wait_ms"], 0, 3600000, "网页失联等待时间 / ms")
-    for key in ("auto_reconnect",):
-        if type(f[key]) is not bool:
-            raise ValueError(f"{key} 必须为布尔值")
-    for key in ("auto_connect", "open_browser", "minimized", "login"):
-        if type(out["startup"][key]) is not bool:
-            raise ValueError(f"{key} 必须为布尔值")
-    if not isinstance(data.get("channels", {}), dict):
-        raise ValueError("通道校准配置无效")
-    out["channels"] = {str(k): validate_profile(v) for k, v in data.get("channels", {}).items()}
+    if any(type(value) is not bool for value in out["startup"].values()):
+        raise ValueError("启动选项必须为布尔值")
+    if type(f["auto_reconnect"]) is not bool:
+        raise ValueError("自动重连必须为布尔值")
+
     topology = out["topology"]
-    channels = topology.get("channels")
-    if (not isinstance(topology.get("fingerprint"),str) or not isinstance(topology.get("devices"),list)
-            or any(not isinstance(d,dict) for d in topology["devices"]) or not isinstance(channels,dict)):
-        raise ValueError("保存的设备拓扑结构无效")
-    for kind in ("ai","ao"):
-        rows = channels.get(kind)
-        if not isinstance(rows,list) or any(not isinstance(c,dict) or not isinstance(c.get("id"),str) or not c["id"] for c in rows):
-            raise ValueError("保存的真实通道列表无效")
-        if len({c["id"] for c in rows}) != len(rows):
-            raise ValueError("保存的真实通道 ID 重复")
+    if not isinstance(topology["fingerprint"], str):
+        raise ValueError("拓扑签名必须为文本")
+    for key in ("stations", "modules", "devices", "issues"):
+        if not isinstance(topology[key], list):
+            raise ValueError("拓扑 "+key+" 必须为列表")
+    if any(not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]
+           for row in topology["modules"]):
+        raise ValueError("拓扑模块缺少稳定 ID")
+    models = module_models(out)
+    if any(not isinstance(model, str) for model in models.values()):
+        raise ValueError("模块型号必须为文本")
+    if len(models) != len(topology["modules"]):
+        raise ValueError("拓扑模块 ID 重复")
+    if type(topology["confirmed"]) is not bool:
+        raise ValueError("拓扑确认状态无效")
+    catalog = object_value(topology["channels"], "通道目录")
+    all_channels = set()
+    for kind in ("ai", "ao", "typed"):
+        rows = catalog.setdefault(kind, [])
+        if not isinstance(rows, list):
+            raise ValueError("通道目录必须为列表")
         for channel in rows:
-            channel_id = channel["id"]
-            out["channels"].setdefault(channel_id, validate_profile({}))
-            module_id = channel_id.rsplit(":", 1)[0]
-            if kind == "ai" and module_id.endswith(":EL3104"):
-                out["modules"].setdefault(module_id, dict(filter="current"))
-            elif kind == "ao" and module_id.endswith(":EL4134"):
-                out["modules"].setdefault(module_id, dict(watchdog_ms=600))
-    policies = f.get("policies", {})
-    if not isinstance(policies,dict) or any(not isinstance(policies.get(k,{}),dict) for k in ("bus","web","tcp")):
-        raise ValueError("故障策略必须按类型与通道保存为对象")
+            if not isinstance(channel, dict) or not isinstance(channel.get("id"), str) or not channel["id"]:
+                raise ValueError("通道缺少稳定 ID")
+            if channel["id"] in all_channels:
+                raise ValueError("真实通道 ID 重复")
+            all_channels.add(channel["id"])
+    voltage_ids = {row["id"] for kind in ("ai", "ao") for row in catalog[kind]}
+    ao_ids = {row["id"] for row in catalog["ao"]}
+    profile_data = object_value(data.get("channels", {}), "电压通道配置")
+    if set(profile_data) - voltage_ids:
+        raise ValueError("校准配置引用了未核对的电压通道")
+    out["channels"] = {key: validate_profile(profile_data.get(key, {})) for key in sorted(voltage_ids)}
+    for key in ao_ids:
+        drive_voltage(0, out["channels"][key])
+
+    policies = object_value(f.get("policies", {}), "失联策略")
     f["policies"] = {}
     for kind in ("bus", "web", "tcp"):
+        rules = object_value(policies.get(kind, {}), kind+"失联策略")
+        if set(rules) - ao_ids:
+            raise ValueError("失联策略引用了未核对的 AO 通道")
         f["policies"][kind] = {}
-        for ident, rule in policies.get(kind, {}).items():
-            if not isinstance(ident,str) or not isinstance(rule, dict) or rule.get("action") not in (("zero", "hold", "value", "continue") if kind == "web" else ("zero", "hold", "value")):
-                raise ValueError(f"{kind} 的故障动作无效")
+        for channel_id, rule in rules.items():
+            actions = ("zero", "hold", "value", "continue") if kind == "web" else ("zero", "hold", "value")
+            if not isinstance(rule, dict) or rule.get("action") not in actions:
+                raise ValueError(kind+"的失联动作无效")
             value = rule.get("voltage", 0)
-            drive_voltage(value, out["channels"].get(ident, {}))
-            f["policies"][kind][ident] = dict(action=rule["action"], voltage=value)
-    for ident, profile in out["channels"].items():
-        if ":AO" in ident:
-            drive_voltage(0, profile)
-    for ident, module in out["modules"].items():
-        if not isinstance(module, dict) or not isinstance(ident, str):
-            raise ValueError("模块参数结构无效")
-        if ident.endswith(":EL3104"):
-            selection = module.get("filter")
-            if selection not in ("current", "off", "fir50", "fir60", *[f"iir{i}" for i in range(1,9)]):
-                raise ValueError(f"{ident} 输入滤波无效")
+            drive_voltage(value, out["channels"][channel_id])
+            f["policies"][kind][channel_id] = dict(action=rule["action"], voltage=value)
+
+    module_data = object_value(data.get("modules", {}), "模块配置")
+    if set(module_data) - models.keys():
+        raise ValueError("模块参数引用了未核对的模块")
+    out["modules"] = {}
+    for module_id, model in models.items():
+        if model not in MODULE_DEFAULTS:
+            if module_data.get(module_id):
+                raise ValueError("该模块没有可写参数："+model)
+            continue
+        module = deepcopy(MODULE_DEFAULTS[model])
+        supplied = object_value(module_data.get(module_id, {}), "模块参数")
+        if set(supplied) - module.keys():
+            raise ValueError(model+"包含不支持的参数")
+        module.update(deepcopy(supplied))
+        if model == "EL3104":
+            selection = module["filter"]
+            if selection not in ("current", "off", "fir50", "fir60", *[f"iir{i}" for i in range(1, 9)]):
+                raise ValueError("EL3104 输入滤波无效")
             if h["sync"] in ("sm", "dc") and selection not in ("current", "off"):
-                raise ValueError(f"{ident} 帧同步／DC 必须关闭滤波")
+                raise ValueError("EL3104 帧同步／DC 必须关闭滤波")
             if h["sync"] == "freerun" and selection == "off":
-                raise ValueError(f"{ident} 自由运行需要滤波")
-        elif ident.endswith(":EL4134"):
-            value = integer(module.get("watchdog_ms"), 10, 20000, ident+" 看门狗 / ms")
-            if value < f["duration_ms"]+max(50,h["period_ms"]*2):
-                raise ValueError(f"{ident} 看门狗不足以覆盖容错窗口")
-        else:
-            raise ValueError("不支持该模块配置："+ident)
-    if out["startup"]["auto_connect"] and (not h["interface"] or not out["topology"].get("fingerprint")):
-        raise ValueError("启用无人值守前请先选择网卡并成功连接核对拓扑")
-    out["bridge"] = deepcopy(data.get("bridge", out["bridge"]))
-    bridge = out["bridge"]
-    if not isinstance(bridge,dict) or bridge.get("version") != 1 or not isinstance(bridge.get("cards"),list):
+                raise ValueError("EL3104 自由运行需要滤波")
+        elif model == "EL4134":
+            value = integer(module["watchdog_ms"], 10, 20000, "看门狗 / ms")
+            if value < f["duration_ms"]+max(50, h["period_ms"]*2):
+                raise ValueError("模块看门狗不足以覆盖容错窗口")
+        elif model == "EL5152":
+            validate_pair(module["counter_modes"], ("encoder", "counter"), "计数模式")
+        elif model == "EL3202":
+            validate_pair(module["sensor_types"], range(8), "探头类型")
+            validate_pair(module["wire_modes"], (0, 1), "接线制")
+            integer(module["filter"], 0, 11, "温度滤波")
+        out["modules"][module_id] = module
+
+    if out["startup"]["auto_connect"] and (not h["interface"] or not topology["fingerprint"] or not topology["confirmed"]):
+        raise ValueError("自动连接需要已保存网卡和已确认拓扑")
+    bridge = deepcopy(object_value(data.get("bridge", empty_config()), "桥接配置"))
+    if bridge.get("version") != 1 or not isinstance(bridge.get("cards"), list):
         raise ValueError("桥接配置无效")
     if bridge["cards"]:
-        if any(not isinstance(c,dict) or any(not isinstance(c.get(k),list) for k in ("ai","ao")) for c in bridge["cards"]):
-            raise ValueError("虚拟卡或通道映射结构无效")
-        declared = {k:[dict(id=ident) for ident in {v for c in bridge["cards"] for v in c[k] if isinstance(v,str)}] for k in ("ai","ao")}
-        # 文件读取仅检查结构与协议边界，实际绑定地址与设备映射在发布前再次核对。
-        out["bridge"] = validate_config(bridge,declared,bridge.get("fingerprint"),[c.get("host") for c in bridge["cards"]])
+        bridge = validate_config(bridge, catalog, topology["fingerprint"],
+                                 [c.get("host") for c in bridge["cards"] if isinstance(c, dict)], bus_id=ident)
+    out["bridge"] = bridge
     out["revision"] = integer(data.get("revision", 0), 0, 2**53-1, "配置修订")
     return out
+
+
+def validate(data):
+    if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 4:
+        raise ValueError("配置版本必须为 4，请重新发现并核对多总线拓扑；旧文件可供查阅")
+    startup = dict(GLOBAL_STARTUP)
+    startup.update(object_value(data.get("startup", {}), "系统启动配置"))
+    if set(startup) != set(GLOBAL_STARTUP) or any(type(value) is not bool for value in startup.values()):
+        raise ValueError("系统启动配置无效")
+    buses = data.get("buses")
+    if not isinstance(buses, list):
+        raise ValueError("配置必须包含总线列表")
+    result, identifiers, adapters, endpoints, card_ids = [], set(), set(), set(), set()
+    for source in buses:
+        bus = validate_bus(source)
+        if bus["id"] in identifiers:
+            raise ValueError("总线 ID 重复")
+        identifiers.add(bus["id"])
+        interface = bus["hardware"]["interface"].casefold()
+        if interface and interface in adapters:
+            raise ValueError("同一物理网卡不能分配给多条总线")
+        if interface:
+            adapters.add(interface)
+        for card in bus["bridge"]["cards"]:
+            if card["id"] in card_ids:
+                raise ValueError("虚拟卡 ID 跨总线重复")
+            card_ids.add(card["id"])
+            endpoint = (card["host"], card["port"])
+            if card["enabled"] and endpoint in endpoints:
+                raise ValueError("不同总线的虚拟卡监听地址和端口重复")
+            if card["enabled"]:
+                endpoints.add(endpoint)
+        result.append(stored_bus(bus))
+    return dict(version=4, revision=integer(data.get("revision", 0), 0, 2**53-1, "配置修订"),
+                startup=startup, buses=result)
 
 
 class Settings:
     def __init__(self):
         self.path = settings_path()
         self.error = ""
+        self.lock = RLock()
         try:
             self.data = validate(json.loads(self.path.read_text(encoding="utf-8")))
         except FileNotFoundError:
             self.data = defaults()
         except (ValueError, OSError) as exc:
             self.data = defaults()
-            self.error = f"配置读取失败，已禁止无人值守启动：{exc}；可导入备份恢复"
+            self.error = f"配置需要重新核对，原文件已保留：{exc}"
 
     def save(self, data, revision):
-        if revision != self.data["revision"]:
-            raise ValueError("配置已被其他页面修改，请重新读取后保存")
-        checked = validate(data)
-        if checked == self.data:
-            return deepcopy(self.data)
-        checked["revision"] = revision+1
-        encoded = json.dumps(checked, ensure_ascii=False, indent=2, allow_nan=False)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_suffix(".tmp")
-        with temporary.open("w", encoding="utf-8") as stream:
-            stream.write(encoded)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if self.path.exists():
-            self.path.with_suffix(".backup.json").write_bytes(self.path.read_bytes())
-        temporary.replace(self.path)
-        self.data, self.error = checked, ""
-        return deepcopy(checked)
+        with self.lock:
+            if revision != self.data["revision"]:
+                raise ValueError("配置已被其他页面修改，请重新读取后保存")
+            checked = validate(data)
+            if checked == self.data and not self.error:
+                return deepcopy(self.data)
+            checked["revision"] = revision+1
+            encoded = json.dumps(checked, ensure_ascii=False, indent=2, allow_nan=False)
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self.path.with_suffix(".tmp")
+            with temporary.open("w", encoding="utf-8") as stream:
+                stream.write(encoded)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if self.path.exists():
+                self.path.with_suffix(".backup.json").write_bytes(self.path.read_bytes())
+                if self.error:
+                    archived = self.path.with_name("settings-before-v4.json")
+                    if not archived.exists():
+                        archived.write_bytes(self.path.read_bytes())
+            temporary.replace(self.path)
+            self.data, self.error = checked, ""
+            return deepcopy(checked)
+
+
+class BusSettings:
+    """单总线运行器使用的配置投影，持久化仍由共享文档串行完成。"""
+    def __init__(self, store, bus_id):
+        self.store, self.bus_id = store, bus_id
+
+    @property
+    def path(self):
+        return self.store.path
+
+    @property
+    def error(self):
+        return self.store.error
+
+    @property
+    def data(self):
+        with self.store.lock:
+            bus = next((b for b in self.store.data["buses"] if b["id"] == self.bus_id), None)
+            if bus is None:
+                raise ValueError("总线配置已删除")
+            result = deepcopy(bus)
+            result.update(version=4, revision=self.store.data["revision"])
+            result["startup"].update(self.store.data["startup"])
+            return result
+
+    def save(self, data, revision):
+        with self.store.lock:
+            if data.get("id") != self.bus_id:
+                raise ValueError("总线身份不能通过参数保存改变")
+            checked = validate_bus(data)
+            document = deepcopy(self.store.data)
+            index = next((i for i, b in enumerate(document["buses"]) if b["id"] == self.bus_id), None)
+            if index is None:
+                raise ValueError("总线配置已删除")
+            document["buses"][index] = stored_bus(checked)
+            document["startup"].update({key:checked["startup"][key] for key in GLOBAL_STARTUP})
+            self.store.save(document, revision)
+            return self.data

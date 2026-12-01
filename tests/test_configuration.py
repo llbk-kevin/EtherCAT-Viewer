@@ -6,7 +6,7 @@ from threading import Event
 import pytest
 
 from viewer.configuration import make_plan, SettingError, merge_cards
-from viewer.settings import defaults, validate, Settings
+from viewer.settings import bus_defaults as defaults, validate_bus as validate, Settings, BusSettings, stored_bus
 from viewer.bridge.config import preset
 from viewer.hardware import channel_catalog, EXPECTED
 from viewer.server import Service
@@ -15,12 +15,10 @@ from test_bridge import make_worker, apply
 
 
 def configuration():
-    data = defaults()
-    slaves = [SimpleNamespace(man=2,id=p,rev=1,name=n) for p,n in EXPECTED]
-    channels, signature = channel_catalog(slaves)
-    data["topology"].update(channels=channels,fingerprint=signature)
+    data = defaults("default")
+    data["topology"] = deepcopy(bus().topology)
     data["hardware"].update(sync="sm",interface=r"\Device\NPF_{TEST}")
-    data["modules"]["s2:EL3104"] = dict(filter="off")
+    data["modules"]["fixture-ai"] = dict(filter="off")
     return validate(data)
 
 
@@ -45,10 +43,10 @@ def test_single_field_merge_allows_unrelated_revision_but_rejects_same_field():
 
 def test_dependencies_are_explicit_and_do_not_apply_unrelated_drafts():
     data = configuration()
-    plan = make_plan(data,[change(data,["modules","s2:EL3104","filter"],"fir60")],dict(connection="OP"))
+    plan = make_plan(data,[change(data,["modules","fixture-ai","filter"],"fir60")],dict(connection="OP"))
     assert plan["mode"] == "reconnect"
     assert plan["config"]["hardware"]["sync"] == "freerun"
-    assert plan["config"]["modules"]["s2:EL3104"]["filter"] == "fir60"
+    assert plan["config"]["modules"]["fixture-ai"]["filter"] == "fir60"
     assert any(c["path"]==["hardware","sync"] and c["related"] for c in plan["changes"])
     assert plan["config"]["hardware"]["period_ms"] == 10
 
@@ -56,28 +54,26 @@ def test_dependencies_are_explicit_and_do_not_apply_unrelated_drafts():
 def test_software_tolerance_lists_required_module_watchdog_change():
     data = configuration()
     plan = make_plan(data,[change(data,["faults","duration_ms"],700)],dict(connection="OP"))
-    assert plan["config"]["modules"]["s3:EL4134"]["watchdog_ms"] == 750
+    assert plan["config"]["modules"]["fixture-ao"]["watchdog_ms"] == 750
     assert plan["mode"] == "reconnect"
     with pytest.raises(SettingError,match="至少"):
-        make_plan(data,[change(data,["modules","s3:EL4134","watchdog_ms"],100)])
+        make_plan(data,[change(data,["modules","fixture-ao","watchdog_ms"],100)])
 
 
 def test_unrelated_switch_does_not_reconfigure_preserved_filter():
     data = configuration()
-    data["modules"]["s2:EL3104"]["filter"] = "current"
+    data["modules"]["fixture-ai"]["filter"] = "current"
     plan = make_plan(data,[change(data,["startup","open_browser"],False)],dict(connection="OP"))
     assert len(plan["changes"]) == 1 and plan["mode"] == "live"
 
 
 def test_discovered_modules_get_native_defaults_and_keep_saved_values():
     data = defaults()
-    slaves = [SimpleNamespace(man=2,id=p,rev=1,name=n) for p,n in EXPECTED]
-    channels, signature = channel_catalog(slaves)
-    data["topology"].update(channels=channels, fingerprint=signature)
+    data["topology"] = deepcopy(bus().topology)
     discovered = validate(data)
-    assert discovered["modules"] == {"s2:EL3104": {"filter": "current"}, "s3:EL4134": {"watchdog_ms": 600}}
-    discovered["modules"]["s2:EL3104"]["filter"] = "fir60"
-    discovered["modules"]["s3:EL4134"]["watchdog_ms"] = 900
+    assert discovered["modules"] == {"fixture-ai": {"filter": "current"}, "fixture-ao": {"watchdog_ms": 600}}
+    discovered["modules"]["fixture-ai"]["filter"] = "fir60"
+    discovered["modules"]["fixture-ao"]["watchdog_ms"] = 900
     assert validate(discovered)["modules"] == discovered["modules"]
 
 
@@ -96,7 +92,9 @@ def test_same_value_save_does_not_touch_disk_or_revision(tmp_path,monkeypatch):
     monkeypatch.setattr("viewer.settings.settings_path",lambda:tmp_path/"settings.json")
     store = Settings()
     data = configuration()
-    store.save(data,0)
+    document = deepcopy(store.data)
+    document["buses"] = [stored_bus(data)]
+    store.save(document,0)
     before = store.path.stat().st_mtime_ns
     revision = store.data["revision"]
     assert store.save(store.data,revision)["revision"] == revision
@@ -129,6 +127,15 @@ def test_runtime_rejection_preserves_running_wave_and_period():
     assert worker.wave[0] is waveform and worker.period_ms == 10
 
 
+def test_sensor_freerun_does_not_block_voltage_module_frame_sync():
+    data = configuration()
+    data["hardware"]["sync"] = "current"
+    plan = make_plan(data,[change(data,["hardware","sync"],"sm")],
+                     dict(connection="OP",hardware_details=[dict(kind="ai",supported_modes=3),
+                          dict(kind="counter",supported_modes=1),dict(kind="temperature",supported_modes=1)]))
+    assert plan["config"]["hardware"]["sync"] == "sm"
+
+
 def test_parameter_poll_reads_without_writes_and_marks_actual_filter():
     hardware = bus()
     hardware.configure(configuration())
@@ -141,8 +148,8 @@ def test_parameter_poll_reads_without_writes_and_marks_actual_filter():
         if result:
             results.append(result)
     assert not calls
-    assert hardware.parameter_values["modules/s2:EL3104/filter"] == "off"
-    assert hardware.parameter_values["modules/s3:EL4134/watchdog_ms"] == 600
+    assert hardware.parameter_values["modules/fixture-ai/filter"] == "off"
+    assert hardware.parameter_values["modules/fixture-ao/watchdog_ms"] == 600
     assert hardware.parameter_values["hardware/sync"] == "sm"
     assert results and all("time_ns" in r and "duration_ms" in r for r in results)
 
@@ -150,8 +157,13 @@ def test_parameter_poll_reads_without_writes_and_marks_actual_filter():
 def service(tmp_path,monkeypatch):
     monkeypatch.setattr("viewer.settings.settings_path",lambda:tmp_path/"settings.json")
     obj = Service.__new__(Service)
-    obj.settings = Settings()
-    obj.settings.save(configuration(),0)
+    store = Settings()
+    document = deepcopy(store.data)
+    document["buses"] = [stored_bus(configuration())]
+    store.save(document,0)
+    obj.settings = BusSettings(store,"default")
+    obj.bus_id = "default"
+    obj.manager = None
     obj.config_lock = asyncio.Lock()
     obj.status = dict(connection="OP",ready=True,period_ms=10,hardware_details=[],output_owners=["web"]*4)
     obj.calls = []

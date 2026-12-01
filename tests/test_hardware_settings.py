@@ -3,7 +3,8 @@ from types import SimpleNamespace
 import pytest
 from viewer.hardware import Hardware, EXPECTED, channel_catalog
 from viewer.pdo import raw_voltage
-from viewer.settings import defaults
+from viewer.settings import bus_defaults
+from viewer.topology import discover, confirm
 from test_hardware_topology import Slave, Master
 
 class ConfiguredSlave(Slave):
@@ -37,11 +38,34 @@ class ConfiguredMaster(Master):
         return True
 
 
+def fixture_topology(slaves):
+    topology = confirm(discover(slaves,"fixture-bus"))
+    ids = ["fixture-coupler","fixture-ai","fixture-ao"]
+    old_ids = {module["id"]:ident for module,ident in zip(topology["modules"],ids)}
+    for module,ident in zip(topology["modules"],ids):
+        module.update(id=ident,module_id=ident,station_id="fixture-coupler")
+    for station in topology["stations"]:
+        station.update(id="fixture-coupler",coupler_id="fixture-coupler",modules=ids)
+    for kind in ("ai","ao","typed"):
+        for channel in topology["channels"][kind]:
+            ident = old_ids[channel["module_id"]]
+            channel.update(id=ident+":"+channel["id"].split(":")[-1],module_id=ident,station_id="fixture-coupler")
+    return topology
+
+
+def defaults():
+    config = bus_defaults("fixture-bus")
+    slaves = [ConfiguredSlave(p,n,i) for i,(p,n) in enumerate(EXPECTED,1)]
+    config["topology"] = fixture_topology(slaves)
+    return config
+
+
 def bus():
     slaves = [ConfiguredSlave(p,n,i) for i,(p,n) in enumerate(EXPECTED,1)]
     obj = Hardware.__new__(Hardware)
     obj.master = ConfiguredMaster(slaves,3)
-    obj.channels,obj.fingerprint = channel_catalog(slaves)
+    obj.topology = fixture_topology(slaves)
+    obj.channels,obj.fingerprint = obj.topology["channels"],obj.topology["fingerprint"]
     obj.ai_modules = [[slaves[1],None]]
     obj.ao_modules = [[slaves[2],None]]
     obj.opened,obj.output_ready = True,False
@@ -55,7 +79,7 @@ def test_sync_filter_watchdog_readback(sync,filter):
     hardware = bus()
     config = defaults()
     config["hardware"]["sync"] = sync
-    config["modules"]["s2:EL3104"] = dict(filter=filter)
+    config["modules"][hardware.module_id(hardware.master.slaves[1])] = dict(filter=filter)
     hardware.configure(config)
     assert hardware.watchdog == 600
     details = hardware.hardware_details

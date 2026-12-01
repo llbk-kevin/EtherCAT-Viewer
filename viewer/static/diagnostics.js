@@ -12,11 +12,11 @@ class DiagnosticCharts {
   follow(){this.end=null;this.width=30;this.update();}
   zoom(factor,anchor=.5){const end=this.end??Date.now()/1000,point=end-this.width+this.width*anchor;this.width=Math.max(.05,Math.min(1800,this.width*factor));this.end=point+this.width*(1-anchor);this.update();}
   async update(){if(!this.visible()||this.busy)return;this.busy=true;const epoch=this.requestEpoch;try{const end=this.end??Date.now()/1000,start=end-this.width;
-      const response=await fetch('/api/diagnostics/history?start='+start*1000+'&end='+end*1000+'&limit=4000');if(!response.ok)throw Error("诊断历史读取失败");const data=await response.json();
+      const response=await fetch(busUrl('/api/diagnostics/history?start='+start*1000+'&end='+end*1000+'&limit=4000'));if(!response.ok)throw Error("诊断历史读取失败");const data=await response.json();
       const x=data.rows.map(r=>r[0]/1000),ys=[data.rows.map(r=>r[1]),data.rows.map(r=>r[1]==null?null:r[1]-r[3]),data.rows.map(r=>r[2]),data.rows.map(r=>r[4])];
       this.plots.forEach((u,i)=>u.batch(()=>{u.setData([x,ys[i]],false);u.setScale("x",{min:start,max:end});u.setScale("y",{min:null,max:null});}));
       document.getElementById("diag-window").textContent=this.width.toFixed(this.width<1?2:0)+" 秒 · "+(this.end===null?"实时":"历史");
-      const events=await fetch("/api/events").then(r=>r.json());if(epoch!==this.requestEpoch)return;if(this.generation!==events.generation){this.requestEpoch++;this.resetEvents();this.generation=events.generation;}this.events=events.events;this.renderEvents();document.getElementById("journal-error").textContent=events.error||"";
+      const events=await fetch(busUrl("/api/events")).then(r=>r.json());if(epoch!==this.requestEpoch)return;if(this.generation!==events.generation){this.requestEpoch++;this.resetEvents();this.generation=events.generation;}this.events=events.events;this.renderEvents();document.getElementById("journal-error").textContent=events.error||"";
     }catch(error){document.getElementById("journal-error").textContent=error.message;}finally{this.busy=false;}}
   resetEvents(){for(const row of this.rows.values())row.clip?.destroy();this.rows.clear();this.events=[];document.getElementById("event-list").replaceChildren();}
   async clear(){
@@ -47,7 +47,7 @@ class DiagnosticCharts {
     if(row.loading||!force&&row.loadedRevision===row.event.revision)return;
     const epoch=this.requestEpoch,generation=this.generation,revision=row.event.revision;row.loading=true;
     if(!row.loadedRevision)row.body.textContent="正在加载事件详情…";
-    try{const response=await fetch("/api/events/"+encodeURIComponent(row.event.event_id)+"?generation="+encodeURIComponent(generation),{signal:AbortSignal.timeout(10000)});const result=await response.json();if(!response.ok)throw Error(result.detail||"读取失败");if(epoch!==this.requestEpoch||result.generation!==this.generation)return;
+    try{const response=await fetch(busUrl("/api/events/"+encodeURIComponent(row.event.event_id)+"?generation="+encodeURIComponent(generation)),{signal:AbortSignal.timeout(10000)});const result=await response.json();if(!response.ok)throw Error(result.detail||"读取失败");if(epoch!==this.requestEpoch||result.generation!==this.generation)return;
       const event=result.event;row.loadedRevision=revision;
       if(!row.content){row.body.replaceChildren();row.content=document.createElement("div");row.body.append(row.content);}row.content.replaceChildren();
       const line=(text)=>{if(!text)return;const p=document.createElement("p");p.className="muted";p.textContent=text;row.content.append(p);};

@@ -18,7 +18,7 @@ class BridgePanel {
     on("bridge-start",()=>this.post("bridge_start"));on("bridge-stop",()=>this.post("bridge_stop"));
     fetch("/api/bridge/network").then(r=>r.json()).then(d=>{this.addresses=d.addresses||this.addresses;if(this.draft&&!this.dirty)this.draw();}).catch(()=>{});
   }
-  nextPort(profile){const used=new Set(this.draft.cards.map(c=>c.port));let port=profile==="legacy"?6000:7000;while(used.has(port)&&port<65535)port++;return port;}
+  nextPort(profile){const used=new Set([...(this.settings.document?.buses||[]).flatMap(bus=>bus.bridge?.cards||[]),...this.draft.cards].map(c=>c.port));let port=profile==="legacy"?6000:7000;while(used.has(port)&&port<65535)port++;return port;}
   changed(){this.saveFeedback="";this.dirty=this.quantityDrafts.size>0||!settingSame(this.draft,this.base);this.renderControls();}
   checkQuantities(cardId){const entry=[...this.quantityDrafts.values()].find(d=>!cardId||d.card===cardId);if(!entry)return true;this.selected=entry.card;this.draw();const input=document.querySelector('#bridge-card-panel [data-field="'+entry.kind.toUpperCase()+' 数量"]');input?.focus();input?.reportValidity();return false;}
   revealSelected(){requestAnimationFrame(()=>revealInStrip(document.getElementById("bridge-tabs"),document.getElementById("tab-"+this.selected)));}
@@ -28,7 +28,7 @@ class BridgePanel {
     const occupied=new Set(this.draft.cards.flatMap(c=>c.ao.filter((v,i)=>v&&(c.ao_writable?.[i]??true)&&c.enabled)));
     if(mapped){ai.forEach((_,i)=>ai[i]=this.channels.ai[i]?.id||null);ao.forEach((_,i)=>ao[i]=this.channels.ao[i]?.id||null);}
     const id=crypto.randomUUID().replaceAll("-","").slice(0,12),port=this.nextPort(profile);
-    this.draft.cards.push({id,name:"虚拟卡 "+(this.draft.cards.length+1),enabled:true,profile,host:"127.0.0.1",port,allow:["127.0.0.1/32"],ai,ao,ao_writable:ao.map(v=>!!v&&!occupied.has(v)),auto_reauthorize:true,ao_range:"original",sampling:"hold",send_ms:50,backlog_ms:2000,saved_range:2,saved_divider:65000,start_on_boot:false,authorize_on_boot:false});
+    this.draft.cards.push({id,bus_id:selectedBusId,typed:[],name:"虚拟卡 "+(this.draft.cards.length+1),enabled:true,profile,host:"127.0.0.1",port,allow:["127.0.0.1/32"],ai,ao,ao_writable:ao.map(v=>!!v&&!occupied.has(v)),auto_reauthorize:true,ao_range:"original",sampling:"hold",send_ms:50,backlog_ms:2000,saved_range:2,saved_divider:65000,start_on_boot:false,authorize_on_boot:false});
     this.selected=id;this.changed();this.draw();
   }
   merge(remote){
@@ -58,7 +58,7 @@ class BridgePanel {
   select(options,value,change){const node=document.createElement("select");for(const[k,v]of options)node.add(new Option(v,k));if(value!=null&&value!==""&&!options.some(([k])=>k===value))node.add(new Option("已失效："+value,value));node.value=value??"";node.onchange=()=>{change(node.value);this.changed();};return node;}
   input(value,type,change,min,max){const n=document.createElement("input");n.type=type;n.value=value;if(min!=null)n.min=min;if(max!=null)n.max=max;if(type==="number"){n.required=true;n.step="1";}n.oninput=()=>{change(type==="number"?n.valueAsNumber:n.value);this.changed();};return n;}
   draw(){
-    if(!this.draft)return;const cards=this.draft.cards;if(!cards.some(c=>c.id===this.selected))this.selected=cards[0]?.id||null;try{if(this.selected)sessionStorage.setItem("viewer-bridge-card",this.selected);else sessionStorage.removeItem("viewer-bridge-card");}catch{}
+    if(!this.draft)return;const cards=this.draft.cards;for(const card of cards)card.bus_id=selectedBusId;if(!cards.some(c=>c.id===this.selected))this.selected=cards[0]?.id||null;try{if(this.selected)sessionStorage.setItem("viewer-bridge-card",this.selected);else sessionStorage.removeItem("viewer-bridge-card");}catch{}
     const tabs=document.getElementById("bridge-tabs");tabs.replaceChildren();
     for(const card of cards){const tab=document.createElement("button");tab.type="button";tab.role="tab";tab.className="virtual-card-tab";tab.dataset.card=card.id;tab.id="tab-"+card.id;tab.setAttribute("aria-selected",String(card.id===this.selected));tab.setAttribute("aria-controls","bridge-card-panel");tab.tabIndex=card.id===this.selected?0:-1;
       const image=document.createElement("img");image.src="/static/images/modules/e1682.png";image.alt="中瑞 E1682 产品图";const name=document.createElement("strong");name.className="virtual-card-name";name.textContent=card.name;const profile=document.createElement("span");profile.className="virtual-card-protocol";profile.textContent=(card.profile==="legacy"?"原版":"扩展 v1")+" · "+card.ai.length+" AI / "+card.ao.length+" AO";tab.append(image,name,profile);
@@ -75,7 +75,7 @@ class BridgePanel {
     this.field(group,"启用本卡",this.select([["yes","启用"],["no","停用"]],card.enabled?"yes":"no",v=>card.enabled=v==="yes"));
     this.field(group,"协议类型",this.select([["legacy","原版 8 AI＋2 AO"],["extended","扩展 v1 · 可变通道"]],card.profile,v=>{
       if([...this.quantityDrafts.values()].some(d=>d.card===card.id)){for(const[key,d]of this.quantityDrafts)if(d.card===card.id)this.quantityDrafts.delete(key);this.notify("协议类型已改变，已清除本卡尚未应用的通道数量输入");}
-      if(v==="legacy"){const lost=card.ai.slice(8).filter(Boolean).length+card.ao.slice(2).filter(Boolean).length;card.ai=Array.from({length:8},(_,i)=>card.ai[i]??null);card.ao=Array.from({length:2},(_,i)=>card.ao[i]??null);card.ao_writable=Array.from({length:2},(_,i)=>card.ao_writable[i]??false);if(lost)this.notify("缩减为原版将移除 "+lost+" 个映射；保存前请核对");}
+      if(v==="legacy"){if(card.typed?.length)this.notify("改为原版将移除 "+card.typed.length+" 个类型化采集映射");card.typed=[];const lost=card.ai.slice(8).filter(Boolean).length+card.ao.slice(2).filter(Boolean).length;card.ai=Array.from({length:8},(_,i)=>card.ai[i]??null);card.ao=Array.from({length:2},(_,i)=>card.ao[i]??null);card.ao_writable=Array.from({length:2},(_,i)=>card.ao_writable[i]??false);if(lost)this.notify("缩减为原版将移除 "+lost+" 个映射；保存前请核对");}
       card.profile=v;this.changed();this.draw();
     }));
     this.field(group,"监听地址",this.select(this.addresses.map(a=>[a,a]),card.host,v=>card.host=v));
@@ -106,6 +106,20 @@ class BridgePanel {
     const copy=document.createElement("button");copy.type="button";copy.textContent="复制为只读卡";copy.onclick=()=>{if(!this.checkQuantities(card.id))return;const c=structuredClone(card);c.id=crypto.randomUUID().replaceAll("-","").slice(0,12);c.name+=" 副本";c.port=this.nextPort(c.profile);c.ao_writable=c.ao.map(()=>false);c.start_on_boot=false;c.authorize_on_boot=false;this.draft.cards.push(c);this.selected=c.id;this.changed();this.draw();};
     const remove=document.createElement("button");remove.type="button";remove.className="danger";remove.textContent="删除本卡";remove.onclick=()=>{const index=this.draft.cards.indexOf(card);this.draft.cards.splice(index,1);for(const[key,d]of this.quantityDrafts)if(d.card===card.id)this.quantityDrafts.delete(key);this.selected=this.draft.cards[Math.min(index,this.draft.cards.length-1)]?.id||null;this.notify("将删除 "+card.name+" 及其 "+card.ai.filter(Boolean).length+" 个 AI、"+card.ao.filter(Boolean).length+" 个 AO 映射；保存前可放弃草稿");this.changed();this.draw();};
     actions.append(copy,remove);fields.append(actions);box.append(fields);
+    if(card.profile==="extended"){
+      const typed=document.createElement("div");typed.className="typed-mappings";
+      typed.setAttribute("role","group");typed.setAttribute("aria-label","类型化只读通道");
+      const title=document.createElement("h4");title.textContent="类型化只读通道";fields.append(title);
+      card.typed ||= [];
+      for(const source of this.channels.typed||[]){
+        const label=document.createElement("label"),input=document.createElement("input");
+        input.type="checkbox";input.checked=card.typed.includes(source.id);input.dataset.typedChannel=source.id;
+        input.onchange=()=>{card.typed=input.checked?[...card.typed,source.id]:card.typed.filter(id=>id!==source.id);this.changed();};
+        label.append(input,source.label+" / "+source.unit);typed.append(label);
+      }
+      if(!typed.childElementCount)typed.textContent="当前总线尚无已确认的温度或计数通道。";
+      fields.append(typed);
+    }
     const boot=document.createElement("div");boot.className="card-boot";boot.setAttribute("role","group");boot.setAttribute("aria-label","本卡下次启动选项");box.append(boot);
     if(this.settings.config?.bridge.cards.some(c=>c.id===card.id)){
       for(const[key,label]of[["start_on_boot","启动时监听本卡"],["authorize_on_boot","启动时允许 TCP 写入"]])this.settings.field(boot,["bridge","cards",card.id,key],label,"checkbox",{instant:true,help:"拨动即保存，下次冷启动生效。连接后先确认零值，不恢复旧输出。"});

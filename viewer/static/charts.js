@@ -117,7 +117,7 @@ class SharedCharts {
       const time = (sample.time_ns - this.origin) / 1e9;
       if (this.rows.length && sample.seq <= this.rows.at(-1).seq) continue;
       this.rows.push({x: time, seq: sample.seq, session: sample.session,
-                      values: [...sample.ao, ...sample.ai]});
+                      values: [...sample.ao, ...sample.ai, ...(sample.typed||[]).map(value=>value.valid?value.value:null)]});
     }
     const cutoff = (this.rows.at(-1)?.x ?? 0) - HISTORY_SECONDS;
     while (this.start < this.rows.length && this.rows[this.start].x < cutoff) this.start++;

@@ -17,13 +17,13 @@ class SettingsPanel{
     document.getElementById("config-import-cancel").onclick=()=>{this.importDraft=null;document.getElementById("import-preview").hidden=true;};
     document.getElementById("config-import-apply").onclick=()=>this.importApply();
   }
-  async load({quiet=false}={}){if(this.loadTask)return this.loadTask;this.loading=true;this.loadTask=(async()=>{try{const response=await fetch("/api/config",{signal:AbortSignal.timeout(10000)});if(!response.ok)throw Error("配置读取失败");const data=await response.json();this.accept(data.config);this.capabilities=data.capabilities;this.login=data.login;this.path=data.path;document.getElementById("config-location").textContent=data.path;
+  async load({quiet=false}={}){if(this.loadTask)return this.loadTask;this.loading=true;this.loadTask=(async()=>{try{const busId=typeof selectedBusId==="undefined"?"":selectedBusId;let response=await fetch(typeof busUrl==="function"?busUrl("/api/config",busId):"/api/config",{signal:AbortSignal.timeout(10000)});if(response.status===404&&busId){response=await fetch("/api/config",{signal:AbortSignal.timeout(10000)});if(typeof selectedBusId!=="undefined")selectedBusId="";}if(!response.ok)throw Error("配置读取失败");const data=await response.json();if(typeof selectedBusId!=="undefined"&&busId&&selectedBusId&&busId!==selectedBusId)return null;if(typeof busList!=="undefined"&&data.buses)busList=data.buses;if(typeof selectedBusId!=="undefined"&&!selectedBusId)selectedBusId=data.selected_bus_id||data.bus_id||data.config?.bus_id||data.buses?.[0]?.id||"";this.document=data.document;this.accept(data.config);this.capabilities=data.capabilities;this.login=data.login;this.path=data.path;document.getElementById("config-location").textContent=data.path;
       const login=document.getElementById("login-status"),wanted=!!data.config.startup.login;login.textContent=data.login?.enabled&&!data.login.current?"登录启动路径已变化，请重新应用登录启动设置。":data.login?.supported&&wanted!==!!data.login.enabled?"登录启动设置与 Windows 注册结果不一致，请重新核对。":"";login.hidden=!login.textContent;
       if(data.error&&this.configError!==data.error&&!quiet){this.notify(data.error,true);this.configError=data.error;}return data;
     }catch(e){if(!quiet)this.notify(e.message,true);return null;}finally{this.loading=false;this.loadTask=null;}})();return this.loadTask;}
-  accept(config,requests){const ids=new Set(config.bridge.cards.map(c=>c.id));for(const[key,e]of this.store.entries)if(e.path[0]==="bridge"&&e.path[1]==="cards"&&!ids.has(e.path[2])){this.store.entries.delete(key);this.controls.delete(key);}if(requests)this.store.accepted(config,requests);else this.store.sync(config);this.config=config;const schema=JSON.stringify(config.topology);if(schema!==this.schema){this.schema=schema;this.build();}this.ready=true;this.paint();}
+  accept(config,requests){const ids=new Set(config.bridge.cards.map(c=>c.id));for(const[key,e]of this.store.entries)if(e.path[0]==="bridge"&&e.path[1]==="cards"&&!ids.has(e.path[2])){this.store.entries.delete(key);this.controls.delete(key);}if(requests)this.store.accepted(config,requests);else this.store.sync(config);this.config=config;const schema=JSON.stringify([config.bus_id,config.topology]);if(schema!==this.schema){this.schema=schema;this.build();}this.ready=true;this.paint();}
   definition(path){return this.controls.get(path.join("/"))?.definition;}
-  format(value,def){if(value==null)return"未知";if(value==="mixed")return"模块模式不一致";if(def.type==="checkbox")return value?"开启":"关闭";if(def.options)return def.options.find(([v])=>v===String(value))?.[1]||String(value);if(def.type==="policy")return({zero:"归零并锁定",hold:"保持末值",continue:"继续任务",value:"指定 "+value.voltage+" V"})[value.action]||"未知";if(Array.isArray(value))return value.length+" 条";return String(typeof value==="number"?Number(value.toPrecision(12)):value)+(def.unit?" "+def.unit:"");}
+  format(value,def){if(value==null)return"未知";if(value==="mixed")return"模块模式不一致";if(def.type==="checkbox")return value?"开启":"关闭";if(def.options)return def.options.find(([v])=>String(v)===String(value))?.[1]||String(value);if(def.type==="policy")return({zero:"归零并锁定",hold:"保持末值",continue:"继续任务",value:"指定 "+value.voltage+" V"})[value.action]||"未知";if(Array.isArray(value))return value.length+" 条";return String(typeof value==="number"?Number(value.toPrecision(12)):value)+(def.unit?" "+def.unit:"");}
   field(parent,path,label,type="number",options={}){
     const key=path.join("/"),fallback=options.fallback??(type==="checkbox"?false:type==="number"?0:"");
     const existing=this.controls.get(key);if(options.instant&&existing?.definition.instant&&!existing.row.isConnected){parent.append(existing.row);this.paintControl(existing);return existing;}
@@ -42,9 +42,9 @@ class SettingsPanel{
     const saved=document.createElement("div");saved.className="setting-values";const details=document.createElement("div");details.className="setting-plan";const error=document.createElement("p");error.className="field-error";error.setAttribute("role","status");
     const conflict=document.createElement("div");conflict.className="field-conflict";const discard=document.createElement("button");discard.type="button";discard.textContent="使用后台值";const rebase=document.createElement("button");rebase.type="button";rebase.textContent="保留草稿并重新核对";conflict.append(discard,rebase);
     row.append(title,line,saved,details,error,conflict);parent.append(row);
-    const control={definition:{path,label,type,...options},entry,row,input,apply,saved,details,error,conflict,progress,retry,busy:false,plan:null,timer:null,planSerial:0};
+    const control={definition:{path,label,type,...options},entry,row,input,apply,saved,details,error,conflict,progress,retry,busy:false,plan:null,timer:null,planSerial:0,forcePaint:true};
     this.controls.set(key,control);
-    const edited=()=>{let value;if(type==="checkbox")value=input.checked;else if(type==="number")value=input.valueAsNumber;else if(type==="policy"){const[a,v]=input.children;value={action:a.value,voltage:a.value==="value"?v.valueAsNumber:0};}else value=input.value;
+    const edited=()=>{let value;if(type==="checkbox")value=input.checked;else if(type==="number")value=input.valueAsNumber;else if(type==="policy"){const[a,v]=input.children;value={action:a.value,voltage:a.value==="value"?v.valueAsNumber:0};}else value=options.numeric?Number(input.value):input.value;
       if(options.instant){this.applyInstant(control,value);return;}
       this.store.edit(path,value);control.plan=null;control.failure="";control.applied=false;this.paintControl(control);clearTimeout(control.timer);control.timer=setTimeout(()=>this.preview(control),220);
     };
@@ -107,13 +107,13 @@ class SettingsPanel{
   drift(path){const values=this.state.parameter_readback?.values,key=path.join("/");const saved=settingValueAt(this.config||{},path)??this.controls.get(key)?.entry.fallback;return this.state.parameter_readback?.connected&&Object.hasOwn(values||{},key)&&saved!=="current"&&!settingSame(values[key],saved);}
   paint(){for(const c of this.controls.values())this.paintControl(c);}
   updateSyncOptions(){const control=this.controls.get("hardware/sync");if(!control)return;const choices=this.syncOptions(),key=JSON.stringify(choices);if(key===this.syncKey)return;this.syncKey=key;const value=control.entry.draft;control.input.replaceChildren();for(const[v,t]of choices)control.input.add(new Option(t,v));if(!choices.some(([v])=>v===value)){const option=new Option("当前草稿不受设备支持",value);option.disabled=true;control.input.add(option);}control.input.value=value;}
-  syncOptions(){const devices=this.state.hardware_details?.length?this.state.hardware_details:this.capabilities||[];if(!devices.length)return syncChoices;return syncChoices.filter(([mode])=>mode==="current"||devices.every(d=>d.supported_modes&({freerun:1,sm:2,dc:12}[mode])));}
+  syncOptions(){const devices=(this.state.hardware_details?.length?this.state.hardware_details:this.capabilities||[]).filter(d=>!['counter','temperature'].includes(d.kind));if(!devices.length)return syncChoices;return syncChoices.filter(([mode])=>mode==="current"||devices.every(d=>d.supported_modes&({freerun:1,sm:2,dc:12}[mode])));}
   build(){
     if(!this.config)return;this.controls.clear();
     for(const id of["communication-settings","fault-settings","startup-settings","interface-settings","module-settings","channel-settings"])document.getElementById(id).replaceChildren();
     const comm=document.getElementById("communication-settings");
     this.field(comm,["hardware","period_ms"],"通信周期 / ms","number",{min:1,max:50,step:"1",fallback:10,help:"主站计划的 PDO 交换间隔。实际间隔与独立 ADC 采样率不同；DC 模式改周期需要重连。"});
-    this.field(comm,["hardware","sync"],"同步模式","select",{options:this.syncOptions(),help:"模式由模块能力决定。帧同步和 DC 需要关闭输入滤波，关联变化会在应用前列出。"});
+    this.field(comm,["hardware","sync"],"电压模块同步模式","select",{options:this.syncOptions(),help:"应用于 EL3104/EL4134。EL5152 和 EL3202 本版使用独立自由运行模式。帧同步和 DC 需要关闭电压输入滤波，关联变化会在应用前列出。"});
     this.field(comm,["hardware","receive_timeout_us"],"收包超时 / μs","number",{min:100,max:20000,step:"1",fallback:2000,help:"等待一轮 PDO 回应的最长时间，太短可能增加接收超时。"});
     const fault=document.getElementById("fault-settings");
     this.field(fault,["faults","consecutive"],"连续 WKC 异常 / 次","number",{min:1,max:10000,step:"1",fallback:10,help:"连续异常达到阈值时执行故障策略；次数与持续时间任一达到即触发。"});
@@ -125,13 +125,40 @@ class SettingsPanel{
     this.field(document.getElementById("interface-settings"),["startup","auto_connect"],"启动时自动连接固定网卡","checkbox",{instant:true,help:"使用已保存的网卡与拓扑，零输出稳定后按每张卡的启动选项发布；不恢复旧的非零输出。"});
     this.buildModules();
   }
-  buildModules(){const byModule=new Map();
-    for(const[d,i]of(this.config.topology.devices||[]).map((d,i)=>[d,i])){const id=moduleIdentity(i+1,d.name);byModule.set(id,{id,name:d.name,position:i+1,channels:[]});}
-    for(const kind of["ai","ao"])for(const channel of this.config.topology.channels[kind]){const id=channel.id.split(":").slice(0,-1).join(":");if(!byModule.has(id))byModule.set(id,{id,name:channel.module,position:channel.slave_position,channels:[]});byModule.get(id).channels.push({kind,...channel});}
-    const modules=[...byModule.values()].sort((a,b)=>a.position-b.position),tabs=document.getElementById("module-tabs");tabs.replaceChildren();
+  buildModules(){
+    const byModule=new Map();
+    for(const [index,device]of(this.config.topology.devices||[]).entries()){
+      const id=device.module_id||device.id;
+      if(!id)continue;
+      byModule.set(id,{id,name:device.name,position:device.position||index+1,station_id:device.station_id,station_index:device.station_index,label:device.label,channels:[],device});
+    }
+    const catalog=this.config.topology.channels;
+    for(const kind of ["ai","ao","typed"]){
+      for(const source of catalog[kind]||[]){
+        const id=source.module_id;
+        if(!byModule.has(id))byModule.set(id,{id,name:source.module,position:source.slave_position,station_index:source.station_index,label:source.label,channels:[]});
+        byModule.get(id).channels.push({...source,kind:kind==="typed"?source.kind:kind,typed:kind==="typed"});
+      }
+    }
+    const modules=[...byModule.values()].sort((a,b)=>a.position-b.position),tabs=document.getElementById("module-tabs");
+    tabs.replaceChildren();
     if(!byModule.has(this.module))this.module=modules.find(m=>m.channels.length)?.id||modules[0]?.id||"";
-    for(const module of modules){const b=document.createElement("button");b.type="button";b.role="tab";b.className="module-tab";b.id="module-tab-"+module.id;b.dataset.module=module.id;b.setAttribute("aria-controls","module-panel-"+module.id);b.append(modulePicture(module.name));const label=document.createElement("strong");label.textContent="从站 "+module.position+" · "+module.name;const desc=document.createElement("span");desc.textContent=module.channels.length?module.channels.length+" 路模拟量" :module.name==="EK1100"?"EtherCAT 耦合器":"设备信息";b.append(label,desc);b.onclick=()=>this.selectModule(module.id);tabs.append(b);this.buildModule(module);}
-    wireTabKeys(tabs);this.showModule();if(!modules.length)document.getElementById("module-settings").textContent="连接并核对从站后，可查看模块与通道配置。";
+    for(const module of modules){
+      const button=document.createElement("button");
+      button.type="button";button.role="tab";button.className="module-tab";
+      button.id="module-tab-"+module.id;button.dataset.module=module.id;
+      button.setAttribute("aria-controls","module-panel-"+module.id);
+      button.append(modulePicture(module.name));
+      const label=document.createElement("strong"),description=document.createElement("span");
+      label.textContent="耦合器 "+(module.station_index||"—")+" · "+module.name;
+      description.className="module-origin";
+      description.textContent="从站 "+module.position+" · "+(module.name==="EK1100"?"耦合器":module.channels.length+" 个测量通道");
+      button.append(label,description);
+      button.onclick=()=>this.selectModule(module.id);
+      tabs.append(button);this.buildModule(module);
+    }
+    wireTabKeys(tabs);this.showModule();
+    if(!modules.length)document.getElementById("module-settings").textContent="扫描并确认拓扑后，可查看模块与通道配置。";
   }
   selectModule(id,{focus=false}={}){this.module=id;this.showModule();this.revealModule(focus);}
   revealModule(focus=false){requestAnimationFrame(()=>{const tab=document.getElementById("module-tab-"+this.module),strip=document.getElementById("module-tabs");if(!tab||!strip.getClientRects().length)return;revealInStrip(strip,tab);if(focus)tab.focus({preventScroll:true});});}
@@ -139,7 +166,63 @@ class SettingsPanel{
     if(!module.channels.length){const heading=document.createElement("h3");heading.textContent=module.name==="EK1100"?"EtherCAT 耦合器":"设备信息";const info=document.createElement("p");info.textContent=module.name==="EK1100"?"连接专用以太网接口与后续 E-bus 模块。本从站没有模拟量通道，无需设置电气校准或物理量映射。":"此从站没有可配置的模拟量通道。";box.append(heading,info);}
     if(module.name==="EL3104")this.field(box,["modules",module.id,"filter"],"输入滤波","select",{options:filterChoices,help:"按整片 EL3104 设置，并非每通道独立。50/60 Hz FIR 用于抑制相应工频干扰；IIR 级别越高平滑越强、响应越慢。启用滤波需要自由运行模式。"});
     if(module.name==="EL4134")this.field(box,["modules",module.id,"watchdog_ms"],"硬件看门狗 / ms","number",{min:10,max:20000,step:"1",fallback:600,help:"该片模块的过程数据看门狗；需覆盖软件容错时间和至少两个通信周期的余量。"});
-    for(const channel of module.channels)this.buildChannel(module,channel);
+    if(module.name==="EL3202"){
+      this.field(box,["modules",module.id,"filter"],"输入滤波","select",{fallback:0,options:[[0,"50 Hz"],[1,"60 Hz"],[2,"100 Hz"],[3,"500 Hz"],[4,"1000 Hz"],[5,"2000 Hz"],[6,"3750 Hz"],[7,"7500 Hz"],[8,"15000 Hz"],[9,"30000 Hz"],[10,"5 Hz"],[11,"10 Hz"]],numeric:true,help:"整片模块共用滤波。设备回读与转换时间按实际修订核对。"});
+    }
+    for(const channel of module.channels){
+      if(channel.typed)this.buildTypedChannel(module,channel);
+      else this.buildChannel(module,channel);
+    }
+  }
+  buildTypedChannel(module,channel){
+    const card=document.createElement("article");card.className="panel channel-profile typed-profile";
+    card.dataset.channel=channel.id;card.dataset.module=module.id;
+    const heading=document.createElement("h3");heading.id="channel-heading-"+channel.id;heading.textContent=({counter:"计数",temperature:"温度",frequency:"频率",period:"周期"}[channel.kind]||channel.kind)+" "+channel.channel;
+    card.setAttribute("role","group");card.setAttribute("aria-labelledby",heading.id);
+    const value=document.createElement("output");value.className="typed-value";value.textContent="—";value.dataset.typedValue=channel.id;
+    const status=document.createElement("p");status.className="typed-state";status.dataset.typedState=channel.id;status.textContent="等待数据";
+    const extra=document.createElement("p");extra.className="typed-extra muted";
+    card.append(heading,value,status,extra);
+    const index=String(channel.channel-1);
+    if(module.name==="EL3202"){
+      const sensors=[[0,"Pt100"],[1,"Ni100"],[2,"Pt1000"],[3,"Pt500"],[4,"Pt200"],[5,"Ni1000"],[6,"Ni1000 TK5000"],[7,"Ni120"]];
+      this.field(card,["modules",module.id,"sensor_types",index],"探头类型","select",{options:sensors,numeric:true,fallback:0,help:"按实际传感器类型设置，重配会先确认本总线零输出。"});
+      this.field(card,["modules",module.id,"wire_modes",index],"接线制","select",{options:[[0,"两线"],[1,"三线"]],numeric:true,fallback:0});
+    }
+    if(module.name==="EL5152"&&channel.kind==="counter"){
+      this.field(card,["modules",module.id,"counter_modes",index],"计数工作模式","select",{options:[["encoder","增量编码器"],["counter","加减计数"]],fallback:"encoder"});
+      const form=document.createElement("form");form.className="typed-control";
+      const label=document.createElement("label");label.textContent="预置计数";
+      const input=document.createElement("input");input.type="number";input.step="1";input.required=true;input.value="0";input.min=String(channel.min??-2147483648);input.max=String(channel.max??2147483647);
+      input.setAttribute("aria-label",channel.label+" 预置计数");label.append(input);
+      const apply=document.createElement("button");apply.type="submit";apply.textContent="预置";
+      const zero=document.createElement("button");zero.type="button";zero.textContent="计数清零";
+      const feedback=document.createElement("p");feedback.className="muted";feedback.setAttribute("role","status");
+      const execute=async value=>{
+        if(!this.managed()||form.dataset.busy)return;
+        form.dataset.busy="true";feedback.textContent="等待设备握手与读回…";
+        this.renderTypedControls();
+        try{await this.send("encoder_preset",{channel_id:channel.id,value});feedback.textContent="计数预置已获设备确认";}
+        catch(error){feedback.textContent=error.message;}
+        finally{delete form.dataset.busy;this.renderTypedControls();}
+      };
+      form.onsubmit=event=>{event.preventDefault();if(form.checkValidity())execute(input.valueAsNumber);};
+      zero.onclick=()=>execute(0);
+      form.append(label,apply,zero);card.append(form,feedback);
+    }
+    document.getElementById("channel-settings").append(card);
+  }
+  renderTypedControls(){
+    for(const card of document.querySelectorAll(".typed-profile")){
+      const channel=this.config?.topology.channels.typed?.find(c=>c.id===card.dataset.channel);
+      const values=this.state.typed||this.state.latest_typed||[];
+      const entry=values.find?.(v=>(v.channel_id||v.id)===channel?.id);
+      const output=card.querySelector(".typed-value"),status=card.querySelector(".typed-state");
+      if(entry){output.textContent=entry.valid?String(entry.value)+" "+(entry.unit||channel.unit||""):"—";status.textContent=typeof typedStatus==="function"?typedStatus(entry):entry.valid?"正常":"数据无效";}
+      else{output.textContent="—";status.textContent="等待数据";}
+      card.querySelector(".typed-extra").textContent=typeof typedMeasurements==="function"?typedMeasurements(entry):"";
+      for(const form of card.querySelectorAll(".typed-control"))for(const control of form.querySelectorAll("input,button"))control.disabled=!this.managed()||this.state.connection!=="OP"||!!form.dataset.busy;
+    }
   }
   buildChannel(module,channel){const card=document.createElement("article");card.className="panel channel-profile";card.dataset.channel=channel.id;card.dataset.module=module.id;
     const heading=document.createElement("h3");heading.id="channel-heading-"+channel.id;heading.textContent=channel.kind.toUpperCase()+channel.channel;
@@ -183,18 +266,18 @@ class SettingsPanel{
     actions.append(calculate,apply);box.append(actions,note);parent.append(box);
   }
   showModule(){for(const box of document.querySelectorAll("#module-settings [data-module],#channel-settings [data-module]"))box.hidden=box.dataset.module!==this.module;for(const tab of document.querySelectorAll("#module-tabs [role=tab]")){const selected=tab.dataset.module===this.module;tab.setAttribute("aria-selected",String(selected));tab.tabIndex=selected?0:-1;}try{if(this.module)sessionStorage.setItem("viewer-module",this.module);}catch{}this.revealModule();}
-  render(state){this.state=state;this.updateSyncOptions();for(const id of["config-open","config-import","config-import-apply"])document.getElementById(id).disabled=!this.managed();const importLabel=document.getElementById("config-import-label");importLabel.classList.toggle("is-disabled",!this.managed());importLabel.setAttribute("aria-disabled",String(!this.managed()));importLabel.tabIndex=this.managed()?0:-1;for(const node of document.querySelectorAll("[data-managed]"))node.disabled=!this.managed();if(!this.config||(state.config_revision!=null&&state.config_revision!==this.config.revision))this.load();for(const control of this.controls.values()){this.paintControl(control);if(!control.definition.instant&&(control.entry.dirty||this.drift(control.entry.path))&&!control.plan&&!control.entry.conflict&&!control.failure&&!control.busy&&!control.previewing&&!control.timer&&this.managed()){control.timer=setTimeout(()=>this.preview(control),120);}}
+  render(state){this.state=state;this.renderTypedControls();this.updateSyncOptions();for(const id of["config-open","config-import","config-import-apply"])document.getElementById(id).disabled=!this.managed();const importLabel=document.getElementById("config-import-label");importLabel.classList.toggle("is-disabled",!this.managed());importLabel.setAttribute("aria-disabled",String(!this.managed()));importLabel.tabIndex=this.managed()?0:-1;for(const node of document.querySelectorAll("[data-managed]"))node.disabled=!this.managed();if(!this.config||(state.config_revision!=null&&state.config_revision!==this.config.revision))this.load();for(const control of this.controls.values()){this.paintControl(control);if(!control.definition.instant&&(control.entry.dirty||this.drift(control.entry.path))&&!control.plan&&!control.entry.conflict&&!control.failure&&!control.busy&&!control.previewing&&!control.timer&&this.managed()){control.timer=setTimeout(()=>this.preview(control),120);}}
     for(const records of document.querySelectorAll(".records-text")){const rows=this.config?.channels?.[records.dataset.channel]?.measurements||[];const text=rows.map(measurementText).join("\n\n")||"暂无校准记录";if(records.textContent!==text)records.textContent=text;}
   }
-  async export(){try{const data=await fetch("/api/config").then(r=>r.json());const url=URL.createObjectURL(new Blob([JSON.stringify(data.config,null,2)],{type:"application/json"}));const a=document.createElement("a");a.href=url;a.download="EtherCAT-Viewer配置.json";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}catch(e){this.notify(e.message,true);}}
+  async export(){try{const data=await fetch(typeof busUrl==="function"?busUrl("/api/config"):"/api/config").then(r=>r.json());const url=URL.createObjectURL(new Blob([JSON.stringify(data.document||data.config,null,2)],{type:"application/json"}));const a=document.createElement("a");a.href=url;a.download="EtherCAT-Viewer配置.json";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}catch(e){this.notify(e.message,true);}}
   async importFile(event){
     const file=event.target.files[0];if(!file)return;
     const preview=document.getElementById("import-preview");preview.hidden=true;this.importDraft=null;
     try{
-      const incoming=JSON.parse(await file.text());if(incoming?.version!==3)throw Error("配置版本必须为 3");
-      document.getElementById("import-summary").textContent="将替换本机配置：网卡 "+(incoming.hardware.interface||"未设置")+"，"+incoming.bridge.cards.length+" 张虚拟卡。导入会清零并断开当前连接。";
+      const incoming=JSON.parse(await file.text());if(incoming?.version!==4)throw Error("配置版本必须为 4");
+      document.getElementById("import-summary").textContent="将替换本机配置："+incoming.buses.length+" 条总线。导入会清零并断开全部总线。";
       this.importDraft=incoming;this.importRevision=this.config.revision;preview.hidden=false;
     }catch(e){this.notify(e.message,true);}event.target.value="";
   }
-  async importApply(){if(!this.importDraft)return;try{await this.send("disconnect",{});const result=await this.send("config_save",{config:this.importDraft,revision:this.importRevision});this.accept(result.config);await this.load();this.importDraft=null;document.getElementById("import-preview").hidden=true;this.notify("配置已导入，重新核对网卡后手动连接");}catch(e){this.notify(e.message,true);}}
+  async importApply(){if(!this.importDraft)return;try{const result=await this.send("config_save",{config:this.importDraft,revision:this.importRevision});if(result.selected_bus_id&&typeof switchBus==="function")await switchBus(result.selected_bus_id);await this.load();this.importDraft=null;document.getElementById("import-preview").hidden=true;this.notify("配置已导入，重新核对网卡后手动连接");}catch(e){this.notify(e.message,true);}}
 }

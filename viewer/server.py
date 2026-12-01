@@ -27,7 +27,7 @@ from .console import BusConsole, console_message, log_stop
 from .diagnostics import History, Journal
 from .hardware import adapters
 from .paths import data_root
-from .settings import Settings, validate
+from .settings import Settings, BusSettings, validate_bus as validate
 from .configuration import SettingError, get_value, make_plan, merge_cards
 from .system import login_status, set_login, open_config_directory
 from .timing import TimingWindow
@@ -49,16 +49,17 @@ def csv_rows(samples):
         writer.writerow([s["seq"],s["time_ns"],s["mode"],s["wkc"],s["expected_wkc"],*s["raw"],*s["ai"],
                          *s["valid"],*(json.dumps(f) for f in s["flags"]),*s["ao"],s["ao_valid"],s["period_ms"],
                          s["interval_ms"],s["roundtrip_ms"],s.get("host_send_ns"),s.get("host_return_ns"),
-                         *s.get("engineering",[]),*s.get("ao_engineering",[])])
+                         *s.get("engineering",[]),*s.get("ao_engineering",[]),s.get("bus_id",""),json.dumps(s.get("typed",[]),ensure_ascii=False)])
     return stream.getvalue()
 
 
 class Service:
-    def __init__(self):
+    def __init__(self, settings=None, journal=None, hub=None):
+        self.hub = hub
         self.ctx = mp.get_context("spawn")
         self.lease,self.stop = self.ctx.Array("q",2),self.ctx.Event()
         self.emergency,self.cleanup_done = self.ctx.Event(),self.ctx.Event()
-        self.settings = Settings()
+        self.settings = settings if settings is not None else Settings()
         self.config_lock = asyncio.Lock()
         self.status = dict(mode="LIVE",connection="DISCONNECTED",health="NORMAL",period_ms=10)
         self.console = BusConsole(self.status)
@@ -75,8 +76,8 @@ class Service:
         self.adapter_cache = None
         self.recent = deque(maxlen=3000)
         self.history = History()
-        self.journal = Journal(data_root()/"logs"/"diagnostics")
-        self.bridge = Bridge(self.bridge_request,self.critical_zero)
+        self.journal = journal if journal is not None else Journal(data_root()/"logs"/"diagnostics")
+        self.bridge = Bridge(self.bridge_request,self.critical_zero,bus_id=self.settings.data.get("id",""))
         self.bridge.config = deepcopy(self.settings.data["bridge"])
         self.bridge.persist_callback = self.persist_bridge
         self.bridge.event_callback = self.journal.log
@@ -112,7 +113,7 @@ class Service:
         self.emergency.set()
 
     async def bridge_request(self,action,args):
-        answer = await worker_request(self,action,args,self.generation)
+        answer = await worker_request(self,action,dict(args,internal=True),self.generation)
         if not answer["ok"]:
             raise ValueError(answer["error"])
         return answer.get("result")
@@ -306,7 +307,7 @@ class Service:
             raise ValueError("正在记录")
         folder = data_root()/"recordings"
         folder.mkdir(parents=True,exist_ok=True)
-        target = folder/f"live-{datetime.now():%Y%m%d-%H%M%S-%f}.csv"
+        target = folder/f"{self.settings.data.get('id','bus')}-live-{datetime.now():%Y%m%d-%H%M%S-%f}.csv"
         nai = len(self.status.get("channels",{}).get("ai",[0]*4))
         nao = len(self.status.get("ao",[0]*4))
         with target.open("x",encoding="utf-8-sig",newline="") as stream:
@@ -314,14 +315,14 @@ class Service:
                 *[f"{field}{i}" for field in ("raw","ai_v","valid","flags") for i in range(1,nai+1)],
                 *[f"ao_v{i}" for i in range(1,nao+1)],"ao_valid","target_period_ms","interval_ms","roundtrip_ms",
                 "host_send_ns","host_return_ns",*[f"ai_engineering{i}" for i in range(1,nai+1)],
-                *[f"ao_engineering{i}" for i in range(1,nao+1)]])
+                *[f"ao_engineering{i}" for i in range(1,nao+1)],"bus_id","typed_channels_json"])
         self.recording,self.record_error = target,None
 
     def record_stop(self):
         self.last_recording,self.recording = self.recording or self.last_recording,None
 
     def status_for(self,token):
-        return dict(self.status,app_version=__version__,controller=self.controller==token,controller_busy=bool(self.controller),
+        return dict(self.status,bus_id=self.settings.data.get("id"),bus_name=self.settings.data.get("name"),buses=self.hub.summaries() if self.hub else [],app_version=__version__,controller=self.controller==token,controller_busy=bool(self.controller),
                     recording=self.recording is not None,export=self.last_recording is not None,record_error=self.record_error,
                     timing=self.timing_summary,viewer_drops=self.viewer_drops.get(token,0),bridge=self.bridge.status(),
                     config_revision=self.settings.data["revision"],config_error=self.settings.error,
@@ -371,7 +372,7 @@ class Service:
     async def supervise(self):
         self.heartbeat()
         await self.bridge_request("configure",dict(config=self.settings.data))
-        if self.settings.data["startup"]["auto_connect"] and not self.settings.error:
+        if self.settings.data["startup"]["auto_connect"] and not self.settings.error and not self.manual_lock:
             interface = self.settings.data["hardware"]["interface"]
             if interface:
                 self.publish_intent = [c["id"] for c in self.settings.data["bridge"]["cards"] if c["enabled"] and c.get("start_on_boot")]
@@ -416,10 +417,10 @@ class Service:
                     self.publish_intent = False
                     self.bridge.last_error = str(exc)
                     self.journal.log("connection",f"桥接自动恢复失败：{exc}","error")
-            if self.status.get("fingerprint") and self.settings.data["topology"]["fingerprint"] != self.status["fingerprint"]:
+            if self.status.get("connection") == "OP" and self.status.get("topology",{}).get("confirmed") and self.settings.data["topology"]["fingerprint"] != self.status["fingerprint"]:
                 async with self.config_lock:
                     config = deepcopy(self.settings.data)
-                    config["topology"] = {k:self.status[k] for k in ("channels","fingerprint","devices")}
+                    config["topology"] = self.status.get("topology",config["topology"])
                     await asyncio.to_thread(self.settings.save,config,config["revision"])
             if time.monotonic()-self.last_nic > 5:
                 self.last_nic = time.monotonic()
@@ -513,7 +514,7 @@ class Service:
                 for token,queue in tuple(self.clients.items()):
                     if queue.full():
                         self.viewer_drops[token] += len(queue.get_nowait()["samples"])
-                    queue.put_nowait(dict(kind="samples",status=self.status_for(token),samples=collected))
+                    queue.put_nowait(dict(kind="samples",bus_id=self.settings.data.get("id"),status=self.status_for(token),samples=collected))
             await asyncio.sleep(.01)
 
 
@@ -524,30 +525,13 @@ def append_recording(path,content):
 
 @asynccontextmanager
 async def lifespan(app):
-    service = app.state.service = Service()
-    tasks = [asyncio.create_task(f()) for f in (service.pump,service.source_pump,service.supervise)]
+    from .buses import BusManager
+    manager = app.state.service = BusManager(Service)
+    manager.start()
     try:
         yield
     finally:
-        service.stop.set()
-        if service.operation_task:
-            service.operation_task.cancel()
-        await service.bridge.stop("服务退出",shutdown=True)
-        console_message("正在停止服务，清理 EtherCAT 连接…")
-        await asyncio.to_thread(service.worker.join,2.5)
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks,return_exceptions=True)
-        for stamp,ident,generation in service.fault_clips:
-            service.journal.update(ident,generation,fragment_state="incomplete",
-                                   after=service.history.query(stamp-5000,time.time()*1000,2000))
-        if service.worker.is_alive():
-            log_stop("worker_stop_timeout",worker_pid=service.worker.pid,zero="unknown")
-            service.worker.terminate()
-            await asyncio.to_thread(service.worker.join,.25)
-        elif not service.cleanup_done.is_set():
-            log_stop("worker_stop_failed",worker_pid=service.worker.pid,zero="unknown",exitcode=service.worker.exitcode)
-        await asyncio.to_thread(service.journal.close)
+        await manager.close()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -567,7 +551,7 @@ async def index():
 
 @app.get("/api/status")
 async def status(request:Request):
-    return request.app.state.service.status_for(request.headers.get("x-viewer-session",""))
+    return request.app.state.service.runtime(request.query_params.get("bus_id")).status_for(request.headers.get("x-viewer-session",""))
 
 async def worker_request(service,action,args,generation=0):
     if not service.worker.is_alive():
@@ -586,7 +570,7 @@ async def worker_request(service,action,args,generation=0):
 
 @app.get("/api/adapters")
 async def get_adapters(request:Request):
-    service = request.app.state.service
+    service = request.app.state.service.runtime(request.query_params.get("bus_id"))
     service.adapter_cache = await asyncio.to_thread(adapters)
     return service.adapter_cache
 
@@ -596,19 +580,21 @@ async def bridge_network():
 
 @app.get("/api/config")
 async def config(request:Request):
-    service = request.app.state.service
-    return dict(config=service.settings.data,error=service.settings.error,login=await asyncio.to_thread(login_status),
+    service = request.app.state.service.runtime(request.query_params.get("bus_id"))
+    return dict(document=request.app.state.service.settings.data,buses=request.app.state.service.summaries(),selected_bus_id=service.settings.data["id"],config=service.settings.data,error=service.settings.error,login=await asyncio.to_thread(login_status),
                 path=str(service.settings.path),backup=str(service.settings.path.with_suffix(".backup.json")),
                 readback=service.status.get("parameter_readback",{}),capabilities=service.status.get("hardware_details",[]))
 
 @app.get("/api/diagnostics/history")
 async def history(request:Request,start:float|None=None,end:float|None=None,limit:int=4000):
-    return request.app.state.service.history.query(start,end,limit)
+    return request.app.state.service.runtime(request.query_params.get("bus_id")).history.query(start,end,limit)
 
 @app.get("/api/events")
 async def events(request:Request,category:str="",after:int=0):
     journal = request.app.state.service.journal
-    return dict(events=journal.list(category,after),generation=journal.generation,error=journal.error,dropped=journal.dropped)
+    selected_bus = request.query_params.get("bus_id")
+    rows = [event for event in journal.list(category,after) if not selected_bus or event.get("bus_id") == selected_bus]
+    return dict(events=rows,generation=journal.generation,error=journal.error,dropped=journal.dropped)
 
 @app.get("/api/events/{event_id}")
 async def event_detail(event_id:str,request:Request,generation:str|None=None):
@@ -626,7 +612,7 @@ async def event_detail(event_id:str,request:Request,generation:str|None=None):
 
 @app.get("/api/diagnostics/export")
 async def export_diagnostics(request:Request):
-    service = request.app.state.service
+    service = request.app.state.service.runtime(request.query_params.get("bus_id"))
     output = io.BytesIO()
     def build():
         with zipfile.ZipFile(output,"w",zipfile.ZIP_DEFLATED) as z:
@@ -640,15 +626,23 @@ async def export_diagnostics(request:Request):
 
 @app.post("/api/commands")
 async def commands(command:Command,request:Request):
-    service = request.app.state.service
+    manager = request.app.state.service
     token = request.headers.get("x-viewer-session")
+    service = manager.runtime(command.args.get("bus_id")) if hasattr(manager,"runtime") else manager
     if request.headers.get("origin") != f"http://{request.headers.get('host')}" or token not in service.clients:
         raise HTTPException(403,"请求需要同源浏览器会话")
-    action,args = command.action,command.args
+    action,args = command.action,dict(command.args)
+    if hasattr(manager,"runtime") and action != "claim" and not args.get("bus_id"):
+        raise HTTPException(400,"命令必须明确指定总线 ID")
+    if "internal" in args:
+        raise HTTPException(403,"内部通信标识不允许由网页提交")
     if action == "claim":
         if service.controller not in (None,token) and not args.get("takeover"):
             raise HTTPException(409,"另一页面正在管理，可显式切换到本页")
-        service.controller = token
+        if hasattr(manager,"claim"):
+            manager.claim(token)
+        else:
+            service.controller = token
         return dict(id=command.id,ok=True,result=service.status_for(token))
     if service.controller != token:
         raise HTTPException(403,"本页为只读，请先切换管理到本页")
@@ -658,7 +652,10 @@ async def commands(command:Command,request:Request):
     service.heartbeat()
     try:
         extra = {}
-        if action == "preview_settings":
+        if hasattr(manager,"manage_command") and action in ("bus_add","bus_remove","bus_rename","scan","confirm_topology","zero"):
+            extra.update(await manager.manage_command(action,args,token))
+            service = manager.runtime(extra.get("selected_bus_id") or args.get("bus_id"))
+        elif action == "preview_settings":
             plan = service.settings_plan(args["changes"])
             return dict(id=command.id,ok=True,plan={k:v for k,v in plan.items() if k!="config"})
         elif action == "apply_settings":
@@ -668,7 +665,8 @@ async def commands(command:Command,request:Request):
         elif action == "clear_diagnostics":
             # 不接收路径参数，也不清空连续诊断历史、CSV 或退出日志。
             extra["diagnostics"] = await asyncio.to_thread(service.journal.clear)
-            service.fault_clips.clear()
+            for runtime in getattr(manager,"runtimes",{"current":service}).values():
+                runtime.fault_clips.clear()
         elif action == "set_period":
             changes = [dict(path=["hardware","period_ms"],base=service.settings.data["hardware"]["period_ms"],value=args["period_ms"])]
             plan = service.settings_plan(changes)
@@ -676,11 +674,18 @@ async def commands(command:Command,request:Request):
                 raise ValueError("该修改需要清零重连，请使用逐项应用入口")
             extra.update(await service.apply_settings(changes,plan["changes"]))
         elif action == "config_save":
-            extra["config"] = await service.save_config(args["config"],args["revision"])
+            if hasattr(manager,"import_configuration") and "buses" in args["config"]:
+                extra["document"] = await manager.import_configuration(args["config"],args["revision"])
+                service = manager.runtime()
+                extra.update(config=service.settings.data,selected_bus_id=service.settings.data["id"])
+            else:
+                extra["config"] = await service.save_config(args["config"],args["revision"])
         elif action == "calibration_two_point":
             extra["calibration"] = two_point(*(args[k] for k in ("x1","y1","x2","y2")))
         elif action == "connect":
             service.manual_lock = False
+            if hasattr(manager,"check_interface"):
+                manager.check_interface(service.settings.data["id"],args["interface"])
             await service.begin_connect(args["interface"])
         elif action == "bridge_preset":
             extra["config"] = service.bridge.make_preset(args["profile"],service.status)
@@ -743,7 +748,7 @@ async def commands(command:Command,request:Request):
 
 @app.get("/api/recording")
 async def recording(request:Request):
-    path = request.app.state.service.last_recording
+    path = request.app.state.service.runtime(request.query_params.get("bus_id")).last_recording
     if not path or not path.is_file():
         raise HTTPException(404,"尚无已完成的记录")
     return FileResponse(path,filename=path.name,media_type="text/csv")

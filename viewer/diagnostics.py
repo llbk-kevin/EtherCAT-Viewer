@@ -94,7 +94,7 @@ class Journal:
 
     @staticmethod
     def _summary(record):
-        summary = {k:record[k] for k in ("id","event_id","time","time_ms","category","severity","message","revision") if k in record}
+        summary = {k:record[k] for k in ("id","event_id","time","time_ms","category","severity","message","revision","bus_id","bus_name") if k in record}
         summary["fragment_state"] = record.get("fragment_state", "complete" if "before" in record or "after" in record else "none")
         return summary
 

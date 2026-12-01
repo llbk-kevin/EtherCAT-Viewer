@@ -29,24 +29,47 @@ def integer(value, low, high, label):
     return value
 
 
-def validate_config(data, channels, fingerprint, addresses):
-    if not isinstance(data, dict) or data.get("version") != 1 or data.get("fingerprint") != fingerprint or not fingerprint:
-        raise ValueError("设备拓扑已变化或未核对，请重新生成预设并核对映射")
+def validate_config(data, channels, fingerprint, addresses, bus_id=None):
+    if not isinstance(data, dict) or data.get("version") != 1:
+        raise ValueError("虚拟卡配置格式无效")
     cards = data.get("cards")
     if not isinstance(cards, list):
         raise ValueError("虚拟卡列表无效")
+    if not cards:
+        saved_fingerprint = data.get("fingerprint", "")
+        if not isinstance(saved_fingerprint, str):
+            raise ValueError("设备拓扑签名必须为文本")
+        return dict(version=1, fingerprint=saved_fingerprint, cards=[])
+    if data.get("fingerprint") != fingerprint or not fingerprint:
+        raise ValueError("设备拓扑已变化或未核对，请重新生成预设并核对映射")
     known = {kind: {c["id"] for c in rows} for kind, rows in channels.items()}
     result, used, ports, ids = [], set(), set(), set()
     for source in cards:
         if not isinstance(source, dict):
             raise ValueError("虚拟卡配置必须是对象")
         card = dict(source)
+        card_bus = card.get("bus_id")
+        if not isinstance(card_bus, str) or not card_bus or len(card_bus) > 64:
+            raise ValueError("虚拟卡必须绑定有效的总线 ID")
+        if bus_id is None:
+            bus_id = card_bus
+        if card_bus != bus_id:
+            raise ValueError("同一虚拟卡配置只能绑定一条总线")
         ident = card.get("id")
         if not isinstance(ident, str) or not ident or len(ident) > 64 or ident in ids:
             raise ValueError("虚拟卡 ID 无效或重复")
         ids.add(ident)
         if card.get("profile") not in ("legacy", "extended"):
             raise ValueError("协议类型无效")
+        typed = card.get("typed", [])
+        if (not isinstance(typed, list) or len(typed) > 65535 or
+                any(not isinstance(value, str) for value in typed) or len(set(typed)) != len(typed)):
+            raise ValueError("类型化通道映射无效或重复")
+        if card["profile"] == "legacy" and typed:
+            raise ValueError("原版虚拟卡只接受电压通道")
+        if any(value not in known.get("typed", set()) for value in typed):
+            raise ValueError("映射的类型化通道不存在于本总线")
+        card["typed"] = list(typed)
         if type(card.get("enabled", True)) is not bool:
             raise ValueError("启用状态无效")
         card["enabled"] = card.get("enabled", True)
@@ -81,7 +104,7 @@ def validate_config(data, channels, fingerprint, addresses):
             card[field] = card.get(field, False)
         for kind in ("ai", "ao"):
             mapping = card.get(kind)
-            if not isinstance(mapping, list) or len(mapping) > 65535 or (kind == "ai" and not mapping):
+            if not isinstance(mapping, list) or len(mapping) > 65535 or (kind == "ai" and not mapping and not typed):
                 raise ValueError("通道映射列表无效")
             if card["profile"] == "legacy" and len(mapping) != (8 if kind == "ai" else 2):
                 raise ValueError("原版虚拟卡必须为 8 AI＋2 AO")
@@ -106,11 +129,14 @@ def validate_config(data, channels, fingerprint, addresses):
             estimate = len(json.dumps(dict(channels=list(range(n)), valid=[True]*n, mapped=[True]*n, clipped=[False]*n)).encode())+2*n+8192
             if estimate > 1048576:
                 raise ValueError("通道元数据超过扩展 v1 的 1 MiB 单帧上限，请拆分虚拟卡")
+            typed_descriptors = [c for c in channels.get("typed", []) if c["id"] in typed]
+            if len(json.dumps(typed_descriptors, ensure_ascii=False).encode("utf-8")) + 512*len(typed) + 8192 > 1048576:
+                raise ValueError("类型化通道超过扩展 v1 的 1 MiB 单帧上限，请拆分虚拟卡")
         result.append(card)
     return dict(version=1, fingerprint=fingerprint, cards=result)
 
 
-def preset(channels, fingerprint, profile):
+def preset(channels, fingerprint, profile, bus_id="default"):
     ai = [c["id"] for c in channels["ai"]]
     ao = [c["id"] for c in channels["ao"]]
     cards = []
@@ -123,7 +149,7 @@ def preset(channels, fingerprint, profile):
             outputs = (outputs + [None]*2)[:2]
         else:
             inputs, outputs = ai or [None], ao
-        cards.append(dict(id=uuid.uuid4().hex[:12], name=f"虚拟卡 {i+1}", enabled=True,
+        cards.append(dict(id=uuid.uuid4().hex[:12], bus_id=bus_id, typed=[], name=f"虚拟卡 {i+1}", enabled=True,
                           profile=profile, ao_writable=[True]*len(outputs), auto_reauthorize=True, start_on_boot=False, authorize_on_boot=False, host="127.0.0.1", port=(6000 if profile == "legacy" else 7000)+i,
                           allow=["127.0.0.1/32"], ai=inputs, ao=outputs, ao_range="original",
                           sampling="hold", send_ms=50, backlog_ms=2000, saved_range=2, saved_divider=65000))

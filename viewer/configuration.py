@@ -1,6 +1,6 @@
 """按字段比较、关联规划与应用类别；不接触硬件或磁盘。"""
 from copy import deepcopy
-from .settings import validate
+from .settings import validate_bus as validate, module_models, MODULE_DEFAULTS
 
 MISSING = None
 
@@ -15,7 +15,10 @@ def get_value(data, path):
     value = data
     for key in path:
         if isinstance(value, list):
-            value = next((row for row in value if row.get("id") == key), None)
+            if key in ("0", "1") and int(key) < len(value):
+                value = value[int(key)]
+            else:
+                value = next((row for row in value if isinstance(row, dict) and row.get("id") == key), None)
         elif isinstance(value, dict):
             value = value.get(key)
         else:
@@ -27,10 +30,16 @@ def put_value(data, path, value):
     target = data
     for key in path[:-1]:
         if isinstance(target, list):
-            target = next(row for row in target if row["id"] == key)
+            if key in ("0", "1"):
+                target = target[int(key)]
+            else:
+                target = next(row for row in target if row["id"] == key)
         else:
             target = target.setdefault(key, {})
-    target[path[-1]] = deepcopy(value)
+    if isinstance(target, list):
+        target[int(path[-1])] = deepcopy(value)
+    else:
+        target[path[-1]] = deepcopy(value)
 
 
 def allowed(data, path):
@@ -43,8 +52,11 @@ def allowed(data, path):
                 (path[0] == "startup" and path[1] in ("auto_connect", "open_browser", "minimized", "login")) or
                 (path[0] == "faults" and path[1] in ("consecutive", "duration_ms", "auto_reconnect", "web_wait_ms")))
     if len(path) == 3:
-        return ((path[0] == "modules" and path[1] in data["modules"] and path[2] in ("filter","watchdog_ms") and path[2] in data["modules"][path[1]]) or
+        return ((path[0] == "modules" and path[1] in data["modules"] and path[2] in MODULE_DEFAULTS.get(module_models(data).get(path[1]), {}) and path[2] in data["modules"][path[1]]) or
                 (path[0] == "channels" and path[1] in ai | ao and path[2] in ("name", "calibration", "engineering", "measurements")))
+    if len(path) == 4 and path[0] == "modules":
+        model = module_models(data).get(path[1])
+        return (path[2] in MODULE_DEFAULTS.get(model, {}) and isinstance(data["modules"].get(path[1], {}).get(path[2]), list) and path[3] in ("0", "1"))
     if len(path) == 4 and path[0]=="channels" and path[1] in ai|ao:
         return ((path[2]=="calibration" and path[3] in ("enabled","gain","offset")) or
                 (path[2]=="engineering" and path[3] in ("enabled","unit","voltage1","value1","voltage2","value2")))
@@ -55,12 +67,13 @@ def allowed(data, path):
     return False
 
 
-def reconnect_required(paths, status):
+def reconnect_required(paths, status, data=None):
+    ao_ids = {c["id"] for c in (data or {}).get("topology", {}).get("channels", {}).get("ao", [])}
     dc = any(d.get("sync_mode") in (2, 3) for d in status.get("hardware_details", []))
     for path in paths:
         if path[0] == "modules" or path[:3] == ["faults", "policies", "bus"]:
             return True
-        if path[0]=="channels" and ":AO" in path[1] and path[2]=="calibration":
+        if path[0]=="channels" and path[1] in ao_ids and path[2]=="calibration":
             return True
         if path == ["hardware", "sync"] or (path == ["hardware", "period_ms"] and dc):
             return True
@@ -95,9 +108,9 @@ def make_plan(current, requested, status=None):
         selected[tuple(path)] = dict(path=path, base=get_value(current, path), value=value)
         reasons[tuple(path)] = reason
 
-    ai_modules = [k for k in candidate["modules"] if k.endswith(":EL3104")]
+    ai_modules = [k for k, model in module_models(candidate).items() if model == "EL3104"]
     explicit_sync = ("hardware", "sync") in selected
-    filter_changes = [c for p, c in selected.items() if p[0] == "modules" and p[-1] == "filter"]
+    filter_changes = [c for p, c in selected.items() if p[0] == "modules" and p[1] in ai_modules and p[-1] == "filter"]
     if filter_changes and not explicit_sync:
         wants_filter = any(c["value"] not in ("off", "current") for c in filter_changes)
         wants_off = any(c["value"] == "off" for c in filter_changes)
@@ -116,6 +129,8 @@ def make_plan(current, requested, status=None):
         requested_mode = candidate["hardware"]["sync"]
         mask = {"freerun":1,"sm":2,"dc":12}.get(requested_mode)
         for module in status.get("hardware_details",[]):
+            if module.get("kind") in ("counter","temperature"):
+                continue
             if mask and module.get("supported_modes") is not None and not module["supported_modes"] & mask:
                 raise SettingError(module.get("name","模块")+" 不支持所选同步模式", [["hardware","sync"]])
     minimum = candidate["faults"]["duration_ms"] + max(50, candidate["hardware"]["period_ms"]*2)
@@ -135,7 +150,7 @@ def make_plan(current, requested, status=None):
     online = status.get("connection") == "OP"
     observed = status.get("parameter_readback", {}).get("values", {})
     drift = any("/".join(c["path"]) in observed and c["value"] != "current" and observed["/".join(c["path"])] != c["value"] for c in changes)
-    reconnect = reconnect_required(paths, status)
+    reconnect = reconnect_required(paths, status, current)
     return dict(config=checked, changes=changes,
                 mode="reconnect" if online and reconnect else "live" if online else "offline",
                 noop=checked == current and not drift,
