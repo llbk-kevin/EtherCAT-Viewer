@@ -108,6 +108,7 @@ struct DeviceTrace {
     int opens = 0, configurations=0, counter_requests = 0, counter_cycles = 0, parameter_reads = 0;
     bool counter_pending = false, esc_nonop = false, needs_window = true, close_ack = true, scan_fails=false;
     bool configure_fails = false;
+    std::optional<IdentityVerificationFailure> identity_failure;
     bool interrupt_close = false;
     bool* device_destroyed = nullptr;
     std::optional<int> al_read_wkc;
@@ -131,6 +132,8 @@ struct FakeBus final : BusDevice {
         ++trace.configurations;
         expect(zero.size()==1 && fail.size()==1 && zero[0]==0 && fail[0]==-0.5,"calibrated configuration");
         setup_errors=trace.configure_errors;
+        if (trace.identity_failure)
+            throw IdentityVerificationError(*trace.identity_failure, "model identity verification failure");
         if(trace.configure_fails) throw std::runtime_error("model configuration failure");
     }
     json take_setup_access_errors() override {
@@ -931,10 +934,67 @@ void test_setup_access_evidence() {
             connect.tick();
         }
         const auto& denied=connect.result(connect.serial);
+        const auto status=connect.engine.status();
         expect(denied.at("ok")==false && denied.at("setup_evidence").at("setup_operation")=="configure" &&
                denied.at("setup_evidence").at("access_errors")==connect.hw.configure_errors &&
-               connect.hw.closes.size()==1 && connect.hw.closes.back(),
-               "hardware configuration failure lost register evidence or skipped protection");
+               connect.hw.closes.size()==1 && connect.hw.closes.back() &&
+               status.at("desired_connected")==true && status.at("reconnect_at_ns").get<uint64_t>()>connect.port.now &&
+               status.at("recovery_intent")=="link_fault",
+                "hardware configuration failure lost evidence, protection or existing link retry");
+    }
+}
+
+void test_identity_rejection_does_not_reconnect(bool final_readback) {
+    using Failure = IdentityVerificationFailure;
+    for (const auto failure : {Failure::unreadable, Failure::changed}) {
+        for (const auto delayed : {false,true}) {
+            Fixture f;
+            f.send(f.make("configure",{{"config",configuration()}}));
+            f.hw.identity_failure = failure;
+            if (final_readback) {
+                const char* why = failure==Failure::unreadable ? "pdo_assignment_unreadable" : "pdo_assignment_changed";
+                f.hw.configure_errors.push_back(json{{"operation","ecx_config_map_group"},{"stage","configure_mapping"},
+                    {"occurred_ns",f.port.now},{"reason",why},{"failed_position",1},{"failed_direction","output"}});
+            }
+            if (failure==Failure::unreadable) {
+                auto access = esc_error(final_readback ? "configure_readback" : "verify_identity",0x1c12,2,-1,f.port.now);
+                access.update(json{{"operation","SDO read"},{"index",0x1c12},{"sub",1},
+                                   {"expected_size",2},{"actual_size",nullptr},{"soem_size_out",2},{"soem_errors",arr}});
+                f.hw.configure_errors.push_back(std::move(access));
+            }
+            f.port.delay_rotated_hello=delayed;
+            const auto request=f.make("connect",{{"interface","adapter"}});
+            f.send(request);
+            if (delayed) {
+                expect(f.engine.status().at("connection")=="CONNECTING" && f.hw.configurations==0,
+                       "model did not wait for the new HELLO before attempting initial verification");
+                f.port.hello=true;
+                f.tick();
+            }
+            const auto denied=f.result(f.serial);
+            const auto status=f.engine.status();
+            const char* intent = failure==Failure::unreadable ? "identity_unverified" : "identity_changed";
+            expect(!denied.at("ok").get<bool>() && denied.at("error")=="model identity verification failure" &&
+                   status.at("connection")=="FAULT" && status.at("cycle_seq")==0 &&
+                   status.at("desired_connected")==false && status.at("reconnect_at_ns")==0 &&
+                   status.at("recovery_intent")==intent && f.hw.closes==std::vector<bool>{true} && f.hw.drives.empty(),
+                   "identity verification did not leave the bus closed, locked and awaiting operator action");
+            if (!f.hw.configure_errors.empty()) {
+                const auto& evidence=denied.at("setup_evidence");
+                expect(evidence.at("setup_operation")=="configure" && evidence.at("access_errors")==f.hw.configure_errors &&
+                       evidence.at("connection_epoch")==f.port.scope.connection_epoch,
+                       "identity rejection lost original mapping or SDO evidence or its setup epoch");
+            } else {
+                expect(!denied.contains("setup_evidence"),"confirmed change fabricated read error evidence");
+            }
+            auto query=request.payload;
+            for (auto field : {"args","action","deadline_ns","write_generation"}) query.erase(field);
+            f.send({FrameKind::query,std::move(query)});
+            expect(f.result(f.serial)==denied,"identity rejection and evidence were not retained for QUERY");
+            f.tick(1100);
+            expect(f.hw.opens==1 && f.hw.configurations==1 && f.hw.drives.empty(),
+                   "identity rejection silently reopened the interface or reattempted verification");
+        }
     }
 }
 
@@ -1129,7 +1189,8 @@ int main(int argc, char* argv[]) {
         test_partial_exchange_evidence();
         test_hybrid_wait(); test_hybrid_wait_owner_boundaries();
         test_trace_phase_boundaries(); test_trace_file_and_limits();
-        test_setup_access_evidence(); test_runtime_access_evidence();
+        test_setup_access_evidence(); test_identity_rejection_does_not_reconnect(false);
+        test_identity_rejection_does_not_reconnect(true); test_runtime_access_evidence();
         test_fault_snapshot_order_and_receipts(); test_fault_snapshot_limits();
         test_fault_snapshot_priority(); test_fault_snapshot_invalid_responses();
         std::cout<<"native engine state machine passed\n"; return 0;

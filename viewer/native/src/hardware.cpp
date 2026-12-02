@@ -101,6 +101,22 @@ public:
     DeviceAccessFailure failure;
 };
 
+bool serial_object_absent(const DeviceAccessFailure& failure) {
+    constexpr uint32_t missing_object = 0x06020000, missing_subindex = 0x06090011;
+    if (failure.raw_wkc != 0 || !failure.sdo || failure.sdo->errors.empty()) return false;
+    return std::all_of(failure.sdo->errors.begin(),failure.sdo->errors.end(),[&](const ec_errort& error) {
+        if (error.Etype != EC_ERR_TYPE_SDO_ERROR || error.Slave != failure.position ||
+            error.Index != failure.address || error.SubIdx != failure.sdo->sub) return false;
+        const auto abort = static_cast<uint32_t>(error.AbortCode);
+        return abort == missing_object || abort == missing_subindex;
+    });
+}
+
+[[noreturn]] void identity_unreadable(size_t position, const char* field, const std::exception& error) {
+    throw IdentityVerificationError(IdentityVerificationFailure::unreadable,
+        "无法核对从站 " + std::to_string(position) + " 的 " + field + "，读取失败：" + error.what());
+}
+
 struct ImageDirection {
     size_t expected_bytes, actual_bytes, actual_bits;
     unsigned start_bit;
@@ -460,12 +476,18 @@ struct Hardware::Impl {
         }
         return fields;
     }
-    json discover(const char* stage) {
+    json discover(const char* stage, bool verify_identity = false) {
         owner_check();
         check(opened && !configured, "scan requires an open, unconfigured master");
         startup = true;
         check_stop();
-        check(ecx_config_init(&m.ctx, FALSE) > 0, "未发现 EtherCAT 从站");
+        if (ecx_config_init(&m.ctx, FALSE) <= 0) {
+            check_stop();
+            if (verify_identity)
+                throw IdentityVerificationError(IdentityVerificationFailure::unreadable,
+                                                "无法核对物理身份，未发现 EtherCAT 从站");
+            throw std::runtime_error("未发现 EtherCAT 从站");
+        }
         // Two ESC reads, a serial read and up to two PDO assignment failures
         // per slave, plus the image report, a configuration error and possible recovery.
         setup_access_errors.reserve(size_t(m.count) * 5 + 3);
@@ -476,6 +498,11 @@ struct Hardware::Impl {
         for (uint16_t pos = 1; pos <= m.count; ++pos) {
             check_stop();
             const auto& s = m.slaves[pos];
+            // The fixed SOEM SII reader returns a zero-initialized value on failure.
+            // None of the supported identities has a zero vendor, product or revision.
+            if (verify_identity && (!s.eep_man || !s.eep_id || !s.eep_rev))
+                throw IdentityVerificationError(IdentityVerificationFailure::unreadable,
+                    "无法核对从站 " + std::to_string(pos) + " 的 SII 厂商、型号和 Revision，发现值不完整");
             auto type = module_type(s.eep_man, s.eep_id);
             modules.push_back(SlaveModule{type, pos});
             auto& module = modules.back();
@@ -490,16 +517,27 @@ struct Hardware::Impl {
                     auto serial = sdo(pos, 0x1018, 4, 4, stage);
                     row["serial"] = serial;
                     row["serial_unique_candidate"] = serial > 0xffff;
-                } catch (const std::runtime_error&) { check_stop(); }
+                } catch (const DeviceAccessError& e) {
+                    check_stop();
+                    // Serial is optional if the device explicitly reports that it does not expose the object.
+                    if (verify_identity && !serial_object_absent(e.failure))
+                        identity_unreadable(pos,"序列号",e);
+                }
             }
             uint16_t value{};
             try { fprd(pos, 0x0012, 2, &value, stage); row["alias"] = value; }
-            catch (const std::runtime_error&) { check_stop(); }
+            catch (const DeviceAccessError& e) {
+                check_stop();
+                if (verify_identity) identity_unreadable(pos,"站点别名",e);
+            }
             try {
                 fprd(pos, 0x0110, 2, &value, stage);
                 row["port_links"] = json::array();
                 for (int port = 0; port < 4; ++port) row["port_links"].push_back(bool(value & (0x10U << port)));
-            } catch (const std::runtime_error&) { check_stop(); }
+            } catch (const DeviceAccessError& e) {
+                check_stop();
+                if (verify_identity) identity_unreadable(pos,"端口链路",e);
+            }
             if (type.kind != ModuleKind::unsupported && !supported_revision(type.kind, s.eep_rev))
                 row["issues"].push_back("当前型号的 Revision 尚未核对：" + hex(s.eep_rev, 8));
             if ((s.state & 0xf) != EC_STATE_PRE_OP) row["issues"].push_back("从站未进入 PREOP");
@@ -512,7 +550,11 @@ struct Hardware::Impl {
                     auto& fields = output ? module.outputs : module.inputs;
                     fields = read_mapping(pos, assignment, stage);
                     row["pdo"][std::to_string(assignment)] = entries_json(fields);
-                } catch (const std::exception& e) { check_stop(); row["issues"].push_back(e.what()); }
+                } catch (const std::exception& e) {
+                    check_stop();
+                    if (verify_identity) identity_unreadable(pos,"PDO 映射",e);
+                    row["issues"].push_back(e.what());
+                }
             }
             descriptors.push_back(std::move(row));
         }
@@ -809,12 +851,24 @@ void Hardware::Impl::configure(const json& config, const std::vector<double>& ze
     // Repeat discovery under this master's lock. The physical chain may have
     // changed while the operator reviewed the earlier descriptors.
     const auto previous = std::move(descriptors);
-    discover("verify_identity");
-    check(previous.size() == descriptors.size(),"slave count changed since scan");
+    discover("verify_identity",true);
+    if (previous.size() != descriptors.size())
+        throw IdentityVerificationError(IdentityVerificationFailure::changed,
+            "从站数量与扫描时不同（" + std::to_string(previous.size()) + " → " +
+            std::to_string(descriptors.size()) + "）");
     for (size_t i = 0; i < descriptors.size(); ++i)
-        for (auto key : {"vendor","product","revision","alias","serial","pdo","port_links"})
-            check(previous[i].at(key) == descriptors[i].at(key),"physical identity changed since scan: " +
-                  std::to_string(i+1) + " " + key);
+        for (auto key : {"vendor","product","revision","alias","serial","pdo","port_links"}) {
+            const auto& before = previous[i].at(key);
+            const auto& after = descriptors[i].at(key);
+            if (before == after) continue;
+            const auto field = "从站 " + std::to_string(i+1) + " 的 " + key;
+            const bool incomplete_pdo = before.is_object() && before.size() != after.size();
+            if (before.is_null() || after.is_null() || incomplete_pdo)
+                throw IdentityVerificationError(IdentityVerificationFailure::unreadable,
+                                                "无法核对" + field + "，缺少可比较的读回值");
+            throw IdentityVerificationError(IdentityVerificationFailure::changed,
+                                            field + " 与扫描时不同，物理身份已变化");
+        }
     configured = startup = true;
     zeros = zero_drive;
     check(zeros.size() == fail_drive.size(), "watchdog drive vector length mismatch");
@@ -881,11 +935,14 @@ void Hardware::Impl::configure(const json& config, const std::vector<double>& ze
         throw std::runtime_error(std::string(message) + ": mapped " + std::to_string(size) +
             " bytes, expected " + std::to_string(report.expected_bytes) + ", capacity " + std::to_string(image.size()));
     };
-    const auto reject_slave = [&](const ImageSlave& slave, const char* direction, const char* reason,
-                                  const std::string& message) {
+    const auto mark_slave_failure = [&](const ImageSlave& slave, const char* direction, const char* reason) {
         report.failure = reason;
         report.failed_position = slave.position;
         report.failed_direction = direction;
+    };
+    const auto reject_slave = [&](const ImageSlave& slave, const char* direction, const char* reason,
+                                  const std::string& message) {
+        mark_slave_failure(slave,direction,reason);
         throw std::runtime_error("slave " + std::to_string(slave.position) + " " + slave.name +
                                  " " + direction + ": " + message);
     };
@@ -898,6 +955,21 @@ void Hardware::Impl::configure(const json& config, const std::vector<double>& ze
         if (!direction.within_group(size_t(size)))
             reject_slave(slave,name,"slave_pointer_outside_group","SOEM process image pointer outside group");
     };
+    const auto verify_mapping = [&](const ImageSlave& slave, const char* direction, uint16_t assignment,
+                                    const std::vector<PdoEntry>& expected) {
+        if (expected.empty()) return;
+        std::vector<PdoEntry> actual;
+        try { actual = read_mapping(slave.position,assignment,"configure_readback"); }
+        catch (const std::runtime_error& e) {
+            check_stop();
+            mark_slave_failure(slave,direction,"pdo_assignment_unreadable");
+            identity_unreadable(slave.position,"PDO 映射",e);
+        }
+        if (entries_json(actual) == entries_json(expected)) return;
+        mark_slave_failure(slave,direction,"pdo_assignment_changed");
+        throw IdentityVerificationError(IdentityVerificationFailure::changed,
+            "从站 " + std::to_string(slave.position) + " 的 PDO 映射 " + hex(assignment,4) + " 在配置期间发生变化");
+    };
     try {
         if (size <= 0 || size_t(size) > image.size())
             reject_group("group_size_invalid","SOEM group process image size mismatch");
@@ -906,12 +978,8 @@ void Hardware::Impl::configure(const json& config, const std::vector<double>& ze
             verify_direction(slave,slave.input,"input");
             verify_direction(slave,slave.output,"output");
             // CoE mapping must still match the descriptor used to compile the codec.
-            if (!mod.inputs.empty() &&
-                entries_json(read_mapping(mod.position,0x1c13,"configure_readback")) != entries_json(mod.inputs))
-                reject_slave(slave,"input","pdo_assignment_changed","PDO changed during configuration");
-            if (!mod.outputs.empty() &&
-                entries_json(read_mapping(mod.position,0x1c12,"configure_readback")) != entries_json(mod.outputs))
-                reject_slave(slave,"output","pdo_assignment_changed","PDO changed during configuration");
+            verify_mapping(slave,"input",0x1c13,mod.inputs);
+            verify_mapping(slave,"output",0x1c12,mod.outputs);
             if (mod.type.kind == ModuleKind::ao) {
                 int target = options.value(mod.id,json::object()).value("watchdog_ms",600);
                 configure_watchdog(mod,bounded(target,10,20000,"watchdog_ms"));

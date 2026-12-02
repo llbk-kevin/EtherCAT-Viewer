@@ -408,6 +408,7 @@ struct Engine::Impl : StatusFields {
     void schedule_retry();
     void safe_close(bool safe, json* setup_errors = nullptr);
     json report_setup_access(const char* operation, const char* error = nullptr);
+    json fail_connect_setup(const char* operation, const std::exception& error);
     void zero(const std::string& why);
     void shutdown(std::string cause);
     void fault(const std::string& message, const char* cause, uint64_t occurred, uint64_t anchor);
@@ -722,6 +723,26 @@ void Engine::Impl::schedule_retry() {
     }
 }
 
+json Engine::Impl::fail_connect_setup(const char* operation, const std::exception& error) {
+    auto evidence = report_setup_access(operation,error.what());
+    ++connection_errors;
+    connection = health = "FAULT";
+    reason = last_error = error.what();
+    if (command_expired()) {
+        intent = "command_cancelled";
+        desired = false;
+        retry_at = 0;
+    } else if (const auto* identity = dynamic_cast<const IdentityVerificationError*>(&error)) {
+        intent = identity->failure == IdentityVerificationFailure::unreadable ? "identity_unverified" : "identity_changed";
+        desired = false;
+        retry_at = 0;
+    } else {
+        intent = "link_fault";
+        schedule_retry();
+    }
+    return evidence;
+}
+
 json Engine::Impl::connect(const std::string& interface) {
     require(!online() && !config->is_null(),"请先配置并断开当前总线");
     require(!bus || interface_name == interface,"所选网卡与本次扫描不一致");
@@ -749,10 +770,7 @@ json Engine::Impl::connect(const std::string& interface) {
         }
         return nullptr;
     } catch (const std::exception& e) {
-        auto evidence = report_setup_access(operation,e.what());
-        ++connection_errors; connection = health = "FAULT"; reason = last_error = e.what();
-        if(command_expired()) { intent="command_cancelled"; desired=false; retry_at=0; }
-        else { intent = "link_fault"; schedule_retry(); }
+        auto evidence = fail_connect_setup(operation,e);
         if (!evidence.is_null()) throw SetupAccessError(e.what(),std::move(evidence));
         throw;
     }
@@ -1577,11 +1595,8 @@ uint64_t Engine::Impl::step(TraceStep* trace, soem_pdo_trace_t* soem_trace) {
             if(pending) { active_generation=pending->generation; active_deadline=pending->deadline; }
             enter_op(); end_pending("completed","",status());
         } catch(const std::exception& e) {
-            auto evidence = report_setup_access("configure",e.what());
-            ++connection_errors; connection=health="FAULT";
-            reason=last_error=e.what(); end_pending("rejected",reason,nullptr,std::move(evidence));
-            if(command_expired()) { intent="command_cancelled"; desired=false; retry_at=0; }
-            else { intent="link_fault"; schedule_retry(); }
+            auto evidence = fail_connect_setup("configure",e);
+            end_pending("rejected",reason,nullptr,std::move(evidence));
         }
         active_deadline=0;
         now=clock();

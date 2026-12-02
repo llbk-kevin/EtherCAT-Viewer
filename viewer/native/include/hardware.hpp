@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -26,6 +27,15 @@ struct CycleData {
 struct ExchangeEvidence {
     uint64_t send_ns = 0, receive_ns = 0;
     std::optional<int> wkc;
+};
+
+enum class IdentityVerificationFailure { unreadable, changed };
+
+class IdentityVerificationError final : public std::runtime_error {
+public:
+    IdentityVerificationError(IdentityVerificationFailure failure, const std::string& message)
+        : std::runtime_error(message), failure(failure) {}
+    const IdentityVerificationFailure failure;
 };
 
 // The constructing thread owns the NIC, all SOEM access and destruction.

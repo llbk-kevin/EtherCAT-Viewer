@@ -207,6 +207,7 @@ struct SimBus {
     std::map<std::pair<uint16_t,uint16_t>,int> read_wkc;
     std::map<uint16_t,std::deque<int>> write_wkc;
     std::map<SdoKey,SdoReply> sdo_read_replies, sdo_write_replies;
+    std::map<SdoKey,unsigned> sdo_read_counts;
     std::deque<ec_errort> soem_errors;
     std::vector<ec_errort> map_errors;
     int map_calls = 0, map_output_bytes = 8, map_output_bits = 64, map_output_offset = 0;
@@ -303,7 +304,9 @@ boolean ecx_poperror(ecx_contextt*,ec_errort* error) {
 }
 int ecx_SDOread(ecx_contextt*,uint16 pos,uint16 index,uint8 sub,boolean,int* size,void* data,int) {
     ++sim.reads;
-    if (auto it = sim.sdo_read_replies.find({pos,index,sub}); it != sim.sdo_read_replies.end()) {
+    const SdoKey key{pos,index,sub};
+    ++sim.sdo_read_counts[key];
+    if (auto it = sim.sdo_read_replies.find(key); it != sim.sdo_read_replies.end()) {
         const auto& reply = it->second;
         sim.soem_errors.insert(sim.soem_errors.end(),reply.errors.begin(),reply.errors.end());
         if (reply.size_out) *size = *reply.size_out;
@@ -679,6 +682,137 @@ void sdo_access_evidence_tests() {
            "successful SDO read left ring entries to contaminate the next access");
 }
 
+void identity_verification_tests() {
+    using Failure = IdentityVerificationFailure;
+    const std::vector<double> zeros{-.5,0,0,0}, substitute{-.5,0,1.5,0};
+    const auto reject = [&](Hardware& bus, const json& config, Failure failure, const char* detail) {
+        bool rejected = false;
+        try { bus.configure(config,zeros,substitute); }
+        catch (const IdentityVerificationError& e) {
+            rejected = e.failure==failure && std::string(e.what()).find(detail)!=std::string::npos;
+        }
+        expect(rejected && !sim.opened && !sim.request_op && sim.state==EC_STATE_INIT &&
+               sim.map_calls==0 && sim.receives==0,
+               "identity rejection misclassified the evidence or attempted OP/PDO");
+    };
+    const SdoKey assignment{2,0x1c12,1};
+    for (const auto& reply : {SdoReply{EC_NOFRAME,std::nullopt,{}}, SdoReply{1,1,{}}}) {
+        sim = {};
+        Hardware bus(adapter);
+        const auto config = config_for(bus.scan());
+        const auto reads = sim.sdo_read_counts.at(assignment);
+        sim.sdo_read_replies[assignment] = reply;
+        reject(bus,config,Failure::unreadable,"0x1C12:0x01");
+        const auto errors = bus.take_setup_access_errors();
+        const auto& row = errors.at(0);
+        expect(errors.size()==1 && row.at("stage")=="verify_identity" && row.at("position")==2 &&
+               row.at("index")==0x1c12 && row.at("sub")==1 && row.at("raw_wkc")==reply.wkc &&
+               row.at("expected_size")==2 &&
+               row.at("actual_size")== (reply.size_out ? json(*reply.size_out) : json(nullptr)) &&
+               !row.contains("actual_value") && sim.sdo_read_counts.at(assignment)==reads+1,
+               "unreadable PDO lost original access evidence or was silently retried");
+    }
+    sim = {};
+    {
+        Hardware bus(adapter);
+        const auto config = config_for(bus.scan());
+        sim.corrupt_mapping = true;
+        reject(bus,config,Failure::changed,"pdo");
+        expect(bus.take_setup_access_errors().empty(),"a valid different PDO fabricated a read failure");
+    }
+    sim = {};
+    {
+        Hardware bus(adapter);
+        const auto config = config_for(bus.scan());
+        sim.revision = 0;
+        reject(bus,config,Failure::unreadable,"SII");
+        expect(bus.take_setup_access_errors().empty(),"an incomplete SII value fabricated a register receipt");
+    }
+    sim = {};
+    {
+        Hardware bus(adapter);
+        const auto config = config_for(bus.scan());
+        sim.read_wkc[{2,0x0012}] = EC_NOFRAME;
+        reject(bus,config,Failure::unreadable,"0x0012");
+        const auto row = bus.take_setup_access_errors().at(0);
+        expect(row.at("operation")=="FPRD" && row.at("stage")=="verify_identity" &&
+               row.at("raw_wkc")==EC_NOFRAME,"failed alias read lost raw evidence");
+    }
+    const SdoKey serial{2,0x1018,4};
+    for (const auto abort : {0x06020000U,0x06090011U}) {
+        const SdoReply absent{0,std::nullopt,{sdo_error(2,0x1018,4,abort)}};
+        sim = {};
+        {
+            Hardware bus(adapter);
+            sim.sdo_read_replies[serial] = absent;
+            const auto config = config_for(bus.scan());
+            expect(config.at("topology").at("modules").at(1).at("serial").is_null(),"optional serial is present");
+            bus.configure(config,zeros,substitute);
+            const auto errors = bus.take_setup_access_errors();
+            expect(sim.request_op && errors.size()==1 && errors.at(0).at("stage")=="verify_identity" &&
+                   errors.at(0).at("soem_errors").at(0).at("abort_code")==abort,
+                   "station with confirmed optional serial absence lost compatibility or its abort evidence");
+        }
+        sim = {};
+        {
+            Hardware bus(adapter);
+            sim.sdo_read_replies[serial] = absent;
+            const auto config = config_for(bus.scan());
+            sim.sdo_read_replies[serial] = {EC_NOFRAME,std::nullopt,{}};
+            reject(bus,config,Failure::unreadable,"0x1018:0x04");
+        }
+        sim = {};
+        {
+            Hardware bus(adapter);
+            const auto config = config_for(bus.scan());
+            sim.sdo_read_replies[serial] = absent;
+            reject(bus,config,Failure::unreadable,"serial");
+        }
+    }
+}
+
+void final_pdo_identity_verification_tests() {
+    using Failure = IdentityVerificationFailure;
+    const std::vector<double> zeros{-.5,0,0,0}, substitute{-.5,0,1.5,0};
+    const SdoKey assignment{2,0x1c12,1};
+    for (const bool unreadable : {false,true}) {
+        sim = {};
+        bool injected = false;
+        Hardware bus(adapter,[&] {
+            if (sim.map_calls && !injected) {
+                if (unreadable) sim.sdo_read_replies[assignment] = {EC_NOFRAME,std::nullopt,{}};
+                else sim.corrupt_mapping = true;
+                injected = true;
+            }
+            return false;
+        });
+        const auto config = config_for(bus.scan());
+        bool rejected = false;
+        try { bus.configure(config,zeros,substitute); }
+        catch (const IdentityVerificationError& e) {
+            rejected = e.failure==(unreadable ? Failure::unreadable : Failure::changed) &&
+                       std::string(e.what()).find("0x1C12")!=std::string::npos;
+        }
+        expect(rejected && injected && !sim.opened && !sim.request_op && sim.state==EC_STATE_INIT &&
+               sim.map_calls==1 && sim.receives==0 && sim.sdo_read_counts.at(assignment)==3,
+               "final PDO recheck was misclassified, retried the read, or sent data before rejection");
+        const auto errors = bus.take_setup_access_errors();
+        const auto& map = errors.at(0);
+        expect(errors.size()==(unreadable ? 2 : 1) && map.at("operation")=="ecx_config_map_group" &&
+               map.at("reason")== (unreadable ? "pdo_assignment_unreadable" : "pdo_assignment_changed") &&
+               map.at("failed_position")==2 && map.at("failed_direction")=="output" &&
+               map.at("mapped_image_bytes")==8 && !map.contains("raw_wkc"),
+               "final PDO recheck lost process image evidence or fabricated a frame count");
+        if (unreadable) {
+            const auto& readback = errors.at(1);
+            expect(readback.at("stage")=="configure_readback" && readback.at("index")==0x1c12 &&
+                   readback.at("sub")==1 && readback.at("raw_wkc")==EC_NOFRAME &&
+                   readback.at("actual_size").is_null() && readback.at("expected_size")==2 &&
+                   !readback.contains("actual_value"),"final PDO recheck lost the original SDO evidence");
+        }
+    }
+}
+
 void process_image_evidence_tests() {
     const std::vector<double> zeros{-.5,0,0,0}, substitute{-.5,0,1.5,0};
     sim = {};
@@ -757,7 +891,7 @@ void process_image_evidence_tests() {
 
 int main() {
     try { codec_tests(); hardware_tests(); watchdog_tests(); esc_access_evidence_tests(); sdo_access_evidence_tests();
-          process_image_evidence_tests(); }
+          identity_verification_tests(); final_pdo_identity_verification_tests(); process_image_evidence_tests(); }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
     return 0;
 }
