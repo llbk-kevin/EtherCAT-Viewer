@@ -157,6 +157,28 @@ struct ReadGroup {
     bool maintenance = false;
     json values = json::array(), last_values = nullptr;
 };
+struct FaultRegister {
+    const char* field;
+    int address, size;
+};
+struct FaultRead {
+    int position;
+    FaultRegister reg;
+};
+constexpr size_t fault_read_limit = 32;
+constexpr uint64_t fault_read_window = 20 * ms, fault_item_window = 2 * ms;
+
+struct FaultAttempt {
+    uint64_t started_ns = 0, deadline_ns = 0, returned_ns = 0;
+    json result;
+};
+struct FaultSnapshot {
+    uint64_t started_ns = 0, deadline_ns = 0, finished_ns = 0;
+    const char* stop_reason = nullptr;
+    bool priority = false;
+    size_t attempted = 0;
+    std::array<FaultAttempt,fault_read_limit> attempts;
+};
 struct Scaling { bool enabled; double v1, y1, slope; };
 struct Watchdog {
     int position;
@@ -244,6 +266,7 @@ struct Engine::Impl : StatusFields {
     JsonRef shutdown_protection;
     std::vector<Read> reads;
     std::vector<ReadGroup> groups;
+    std::vector<FaultRead> fault_reads;
     size_t read_cursor = 0;
     std::vector<SampleAi> ai;
     std::vector<SampleAo> ao;
@@ -375,7 +398,7 @@ struct Engine::Impl : StatusFields {
         dc_error = dc_integral = 0;
         expected = 0; dc_enabled = false; management_cost = command_cost = 0;
         watchdogs.clear(); min_watchdog=watchdog_refreshed=0; watchdog_known=true;
-        management_status.clear(); reads.clear(); groups.clear(); read_cursor = 0;
+        management_status.clear(); reads.clear(); groups.clear(); fault_reads.clear(); read_cursor = 0;
         next_status = 0;
     }
     void apply_config(const json& candidate, bool live);
@@ -389,6 +412,8 @@ struct Engine::Impl : StatusFields {
     void zero(const std::string& why);
     void shutdown(std::string cause);
     void fault(const std::string& message, const char* cause, uint64_t occurred, uint64_t anchor);
+    void capture_fault_snapshot(FaultSnapshot& snapshot);
+    json fault_snapshot_details(FaultSnapshot& snapshot) const;
     json safety_exchange(const char* kind, bool track = true);
     void handle(const Frame& f, uint64_t now);
     void execute(const Key&, const json& command, uint64_t now);
@@ -556,8 +581,10 @@ void Engine::Impl::apply_config(const json& candidate, bool live) {
 }
 
 void Engine::Impl::build_reads() {
-    reads.clear(); groups.clear(); read_cursor = 0;
+    reads.clear(); groups.clear(); fault_reads.clear(); read_cursor = 0;
     std::map<std::pair<std::string,std::string>,size_t> by_path;
+    std::vector<int> output_stations, other_stations;
+    const auto rx_assignment = std::to_string(0x1c12);
     const auto now = clock();
     auto add = [&](int p, const char* cat, std::string field, int address, int sub, int size, std::string path) {
         auto [it,inserted] = by_path.emplace(std::make_pair(cat,path),groups.size());
@@ -567,6 +594,11 @@ void Engine::Impl::build_reads() {
     };
     for (const auto& row : config->at("topology").at("modules")) {
         int p = row.at("position");
+        const auto& pdo = row.at("pdo");
+        const auto outputs = pdo.find(rx_assignment);
+        auto& stations = outputs != pdo.end() && outputs->is_array() && !outputs->empty() ?
+                         output_stations : other_stations;
+        stations.push_back(p);
         auto id = row.at("id").get<std::string>(), kind = row.at("kind").get<std::string>();
         auto prefix = std::to_string(p)+"/";
         add(p,"state","al",0x0130,-1,6,prefix+"al");
@@ -604,6 +636,16 @@ void Engine::Impl::build_reads() {
             }
             if (kind == "temperature") add(p,"parameter","filter",0x8000,0x15,2,"modules/"+id+"/filter");
         }
+    }
+    std::sort(output_stations.begin(),output_stations.end());
+    std::sort(other_stations.begin(),other_stations.end());
+    constexpr FaultRegister al{"al",0x0130,6};
+    for (int p : output_stations) fault_reads.push_back({p,al});
+    for (int p : other_stations) fault_reads.push_back({p,al});
+    for (int p : output_stations) {
+        for (const auto& reg : {FaultRegister{"sm2",0x0814,4},FaultRegister{"watchdog_divider",0x0400,2},
+                               FaultRegister{"watchdog_timeout",0x0420,2},FaultRegister{"watchdog",0x0440,4}})
+            fault_reads.push_back({p,reg});
     }
     reachable.assign(config->at("topology").at("modules").size(),1);
     next_management = now;
@@ -982,6 +1024,110 @@ json Engine::Impl::safety_exchange(const char* kind, bool track) {
     return *protection;
 }
 
+void Engine::Impl::capture_fault_snapshot(FaultSnapshot& snapshot) {
+    snapshot.started_ns = clock();
+    snapshot.deadline_ns = snapshot.started_ns+fault_read_window;
+    const auto priority_requested = [&](uint64_t now) {
+        const char* reason = stop_reason(now);
+        if (!reason && port.emergency_generation() != emergency) reason = "manual_zero";
+        if (!reason) return false;
+        snapshot.priority = true;
+        snapshot.stop_reason = reason;
+        return true;
+    };
+    const auto limit = std::min(fault_reads.size(),snapshot.attempts.size());
+    while (snapshot.attempted < limit) {
+        const auto now = clock();
+        if (priority_requested(now)) break;
+        if (now >= snapshot.deadline_ns) { snapshot.stop_reason = "total_deadline"; break; }
+        const auto& job = fault_reads[snapshot.attempted];
+        auto& attempt = snapshot.attempts[snapshot.attempted++];
+        attempt.started_ns = now;
+        attempt.deadline_ns = std::min(snapshot.deadline_ns,now+fault_item_window);
+        try {
+            attempt.result = bus->management_read(job.position,job.reg.address,-1,job.reg.size,now,attempt.deadline_ns);
+        } catch (const std::exception& error) {
+            attempt.result = {{"status","error"},{"error",error.what()},{"value",nullptr}};
+        } catch (...) {
+            attempt.result = {{"status","error"},{"error","固定寄存器读取发生未知异常"},{"value",nullptr}};
+        }
+        attempt.returned_ns = clock();
+        if (priority_requested(attempt.returned_ns)) break;
+        if (attempt.returned_ns > attempt.deadline_ns) {
+            snapshot.stop_reason = attempt.returned_ns > snapshot.deadline_ns ? "total_deadline" : "item_deadline";
+            break;
+        }
+        if (attempt.result.is_object() && attempt.result.value("status","") == "deferred") {
+            snapshot.stop_reason = "insufficient_access_budget";
+            break;
+        }
+    }
+    if (!snapshot.stop_reason && snapshot.attempted < fault_reads.size()) snapshot.stop_reason = "read_limit";
+    snapshot.finished_ns = clock();
+}
+
+json Engine::Impl::fault_snapshot_details(FaultSnapshot& snapshot) const {
+    json rows = json::array();
+    const auto stop_reason = snapshot.stop_reason ? json(snapshot.stop_reason) : json(nullptr);
+    for (size_t index=0; index<fault_reads.size(); ++index) {
+        const auto& job = fault_reads[index];
+        json row;
+        if (index >= snapshot.attempted) {
+            row = {{"status","skipped"},{"skip_reason",stop_reason},{"value",nullptr},
+                   {"raw_wkc",nullptr},{"actual_size",nullptr}};
+        } else {
+            const auto& attempt = snapshot.attempts[index];
+            row = std::move(snapshot.attempts[index].result);
+            if (!row.is_object())
+                row = {{"status","error"},{"error","固定寄存器读取缺少结果"},{"value",nullptr}};
+            const auto status = row.value("status","error");
+            const bool received = status == "ok"; // Fixed-position Hardware accepts exactly WKC 1.
+            if (!row.contains("raw_wkc")) {
+                row["raw_wkc"] = received ? json(1) : json(nullptr);
+                auto errors = row.find("access_errors");
+                if (errors != row.end() && errors->is_array() && !errors->empty()) {
+                    const auto raw = errors->front().find("raw_wkc");
+                    if (raw != errors->front().end()) row["raw_wkc"] = *raw;
+                }
+            }
+            const auto bytes = row.value("value",json(nullptr));
+            row["actual_size"] = bytes.is_array() ? json(bytes.size()) : json(nullptr);
+            row["engine_access_started_ns"] = attempt.started_ns;
+            row["engine_access_returned_ns"] = attempt.returned_ns;
+            row["deadline_ns"] = attempt.deadline_ns;
+            row["deadline_missed"] = attempt.returned_ns > attempt.deadline_ns || row.value("deadline_missed",false);
+            if (status == "deferred") {
+                row["status"] = "skipped";
+                row["skip_reason"] = "insufficient_access_budget";
+            }
+            if (received) {
+                const bool valid = bytes.is_array() && bytes.size() == size_t(job.reg.size) &&
+                    std::all_of(bytes.begin(),bytes.end(),[](const json& byte) {
+                        return byte.is_number_integer() && byte >= 0 && byte <= 255;
+                    });
+                if (!valid) {
+                    row["status"] = "invalid_response";
+                    row["error"] = "固定寄存器回读长度或字节无效";
+                    row["raw_value"] = bytes;
+                    row["value"] = nullptr;
+                } else if (job.reg.address == 0x0130) {
+                    const unsigned al = bytes.at(0).get<unsigned>() | bytes.at(1).get<unsigned>() << 8;
+                    row["al_state"] = al & 0x0f;
+                    row["al_error"] = bool(al & 0x10);
+                    row["al_status_code"] = bytes.at(4).get<unsigned>() | bytes.at(5).get<unsigned>() << 8;
+                }
+            }
+        }
+        row.update(json{{"position",job.position},{"field",job.reg.field},{"address",job.reg.address},
+                        {"expected_size",job.reg.size},{"expected_wkc",1}});
+        rows.push_back(std::move(row));
+    }
+    return {{"started_ns",snapshot.started_ns},{"deadline_ns",snapshot.deadline_ns},
+            {"finished_ns",snapshot.finished_ns},{"deadline_missed",snapshot.finished_ns > snapshot.deadline_ns},
+            {"attempted",snapshot.attempted},{"planned",fault_reads.size()},{"stop_reason",stop_reason},
+            {"reads",std::move(rows)}};
+}
+
 void Engine::Impl::fault(const std::string& message, const char* cause, uint64_t occurred, uint64_t anchor) {
     auto ordinary = confirmation(true);
     auto owners = control.snapshot().at("output_owners");
@@ -992,14 +1138,16 @@ void Engine::Impl::fault(const std::string& message, const char* cause, uint64_t
     if (force_zero) control.zero();
     else control.apply_policy(FaultSource::bus);
     auto protected_output = safety_exchange(force_zero ? "fault_zero" : "fault_policy",anchor!=0);
-    json following;
-    if (online() && !interrupted() && !reads.empty()) {
-        const auto start = clock();
-        try {
-            following = bus->management_read(reads.front().position,0x0130,-1,6,start,start+std::min(period,2*ms));
-        } catch (const std::exception& e) { following = {{"status","error"},{"error",e.what()}}; }
+    std::optional<FaultSnapshot> following;
+    if (online() && !fault_reads.empty()) {
+        following.emplace();
+        try { capture_fault_snapshot(*following); }
+        catch (...) {
+            following->stop_reason = "capture_error";
+            following->finished_ns = clock();
+        }
     }
-    const bool priority_zero = interrupted();
+    const bool priority_zero = (following && following->priority) || interrupted();
     if (priority_zero) control.zero();
     safe_close(priority_zero);
     end_pending("unknown","故障时控制目标缺少回执");
@@ -1011,9 +1159,10 @@ void Engine::Impl::fault(const std::string& message, const char* cause, uint64_t
          {"timing",anchor ? json{{"planned_ns",last.planned_ns},{"send_ns",last.send_ns},{"return_ns",last.receive_ns},
                     {"finished_ns",last.finished_ns}} : json(nullptr)},{"output_confirmation",ordinary},
          {"safety_receipt",protected_output},{"recovery_intent",intent}},occurred,anchor);
-    if (!following.is_null())
+    if (following)
         emit("diagnostic",{{"category","runtime"},{"severity","info"},{"message","保护动作后的从站状态读取"},
-                          {"access_stage","post_protection"},{"device_diagnostic",std::move(following)}},clock(),anchor);
+                          {"access_stage","post_protection"},{"device_diagnostic",fault_snapshot_details(*following)}},
+             following->finished_ns,anchor);
     if (intent == "link_fault" || intent == "watchdog_interval_exceeded") schedule_retry();
     else { desired = false; retry_at = 0; }
 }

@@ -111,6 +111,7 @@ struct DeviceTrace {
     bool interrupt_close = false;
     bool* device_destroyed = nullptr;
     std::optional<int> al_read_wkc;
+    std::function<void(json&)> on_management_read;
     uint64_t last_send = 0;
 };
 
@@ -192,6 +193,7 @@ struct FakeBus final : BusDevice {
             result["error"] = "model ESC read failure";
             result["access_errors"] = json::array({esc_error("management",addr,size,*trace.al_read_wkc,port.now)});
         }
+        if (trace.on_management_read) trace.on_management_read(result);
         return result;
     }
     bool close(bool safe) override {
@@ -225,8 +227,8 @@ struct Fixture {
             if (i->payload.at("command_id") == id) return i->payload.at("result");
         throw std::runtime_error("command result missing");
     }
-    void open() {
-        send(make("configure",{{"config",configuration()}}));
+    void open(const json& config = configuration()) {
+        send(make("configure",{{"config",config}}));
         expect(result(serial).at("ok") == true,"configure failed");
         auto connect = make("connect",{{"interface","adapter"}}); auto old = port.scope.connection_epoch;
         send(connect);
@@ -806,8 +808,151 @@ void test_runtime_access_evidence() {
     post.send(post.make("link_fault"));
     const auto& after=post.port.significant.back().payload.at("details");
     expect(after.at("access_stage")=="post_protection" &&
-           after.at("device_diagnostic").at("access_errors").at(0).at("raw_wkc")==-1 &&
+           after.at("device_diagnostic").at("reads").at(0).at("access_errors").at(0).at("raw_wkc")==-1 &&
            post.hw.drives.back()==-0.5,"post-protection register access lost the separate raw result");
+}
+
+void open_fault_topology(Fixture& f,int stations) {
+    auto config=configuration();
+    auto& modules=config["topology"]["modules"];
+    for (int position=1;position<=stations;++position) {
+        auto row=descriptor();
+        row["position"]=position;
+        row["id"]=position==1 ? "module" : "station"+std::to_string(position);
+        if (position!=1) row["kind"]="counter";
+        if (position==1 || position==5 || position==7)
+            row["pdo"][std::to_string(0x1c12)]=json::array({json{{"index",0x7000},{"subindex",1},{"bits",16}}});
+        if (position==1) modules[0]=std::move(row);
+        else modules.push_back(std::move(row));
+    }
+    // The snapshot sorts by physical position, regardless of configuration row order.
+    std::reverse(modules.begin()+1,modules.end());
+    f.hw.raw=modules;
+    f.open(config);
+}
+
+const json& fault_diagnostic(const Fixture& f,const char* field) {
+    for (auto event=f.port.significant.rbegin();event!=f.port.significant.rend();++event)
+        if (event->payload.at("name")=="diagnostic" && event->payload.at("details").contains(field))
+            return event->payload;
+    throw std::runtime_error("fault diagnostic is missing");
+}
+
+const json& fault_snapshot(const Fixture& f) {
+    return fault_diagnostic(f,"device_diagnostic").at("details").at("device_diagnostic");
+}
+
+void test_fault_snapshot_order_and_receipts() {
+    Fixture f; open_fault_topology(f,8);
+    f.hw.on_management_read=[&](json& row) {
+        expect(f.hw.drives.back()==-0.5 && f.hw.closes.empty() && row.at("sub").is_null(),
+               "fault snapshot must follow the protection PDO and precede close using register reads");
+        expect(row.at("deadline_ns")==f.port.now+2*ms,"register item was given the wrong deadline");
+    };
+    f.hw.replies={1,1,1,1}; f.tick(3);
+    const auto& evidence=fault_diagnostic(f,"device_diagnostic");
+    const auto& fault=fault_diagnostic(f,"safety_receipt");
+    const auto& safety=fault.at("details").at("safety_receipt");
+    expect(evidence.at("cycle_seq")==f.port.latest.cycle_seq && evidence.at("cycle_seq")==fault.at("cycle_seq") &&
+           evidence.at("connection_epoch")==fault.at("connection_epoch") && evidence.at("run_id")==fault.at("run_id") &&
+           evidence.at("bus_id")==fault.at("bus_id"),"fault snapshot lost the originating scope or cycle");
+    expect(safety.at("wkc")==1 && safety.at("expected_wkc")==3 && safety.at("state")=="unknown" &&
+           f.port.latest.safety_wkc==1 && f.port.latest.safety==SampleReceipt::unknown &&
+           f.hw.closes==std::vector<bool>{false},"register replies promoted an unacknowledged protection PDO");
+    const auto& snapshot=fault_snapshot(f);
+    const auto& rows=snapshot.at("reads");
+    expect(snapshot.at("attempted")==20 && rows.size()==20 && snapshot.at("stop_reason").is_null(),
+           "eight-station fault snapshot did not finish every register");
+    const std::vector<int> order{1,5,7,2,3,4,6,8};
+    for (size_t index=0;index<order.size();++index) {
+        const auto& row=rows.at(index);
+        expect(row.at("position")==order[index] && row.at("address")==0x0130 && row.at("expected_size")==6 &&
+               row.at("actual_size")==6 && row.at("raw_wkc")==1 && row.at("al_state")==8,
+               "AL slots must cover every station before reading supplemental output registers");
+    }
+    const std::vector<int> registers{0x0814,0x0400,0x0420,0x0440}, sizes{4,2,2,4};
+    for (size_t index=8;index<rows.size();++index) {
+        const size_t station=(index-8)/4, field=(index-8)%4;
+        expect(rows.at(index).at("position")==order[station] && rows.at(index).at("address")==registers[field] &&
+               rows.at(index).at("actual_size")==sizes[field],"output register order or size differs from the snapshot plan");
+    }
+}
+
+void test_fault_snapshot_limits() {
+    Fixture large; open_fault_topology(large,40);
+    large.send(large.make("link_fault"));
+    const auto& capped=fault_snapshot(large);
+    const auto& rows=capped.at("reads");
+    expect(capped.at("attempted")==32 && capped.at("planned")==52 && rows.size()==52 &&
+           rows.at(31).at("position")==32 && rows.at(31).at("status")=="ok" &&
+           rows.at(32).at("position")==33 && rows.at(32).at("status")=="skipped" &&
+           rows.at(39).at("position")==40 && rows.at(40).at("address")==0x0814 &&
+           rows.back().at("skip_reason")=="read_limit" && rows.back().at("value").is_null() &&
+           large.hw.closes==std::vector<bool>{false},"fault access cap truncated the topology or left its unread results implicit");
+
+    Fixture budget; open_fault_topology(budget,8);
+    budget.hw.on_management_read=[&](json&) { budget.port.now+=2*ms; };
+    budget.send(budget.make("link_fault"));
+    const auto& total=fault_snapshot(budget);
+    expect(total.at("attempted")==10 && total.at("finished_ns")==total.at("deadline_ns") &&
+           total.at("deadline_missed")==false && total.at("stop_reason")=="total_deadline" &&
+           total.at("reads").at(10).at("status")=="skipped" && budget.hw.closes==std::vector<bool>{false},
+           "fault snapshot started another access after the total deadline");
+
+    Fixture overrun; open_fault_topology(overrun,8);
+    overrun.hw.on_management_read=[&](json&) { overrun.port.now+=3*ms; };
+    overrun.send(overrun.make("link_fault"));
+    const auto& late=fault_snapshot(overrun);
+    const auto& first=late.at("reads").at(0);
+    expect(late.at("attempted")==1 && late.at("stop_reason")=="item_deadline" && first.at("deadline_missed")==true &&
+           first.at("engine_access_returned_ns").get<uint64_t>()-first.at("engine_access_started_ns").get<uint64_t>()==3*ms &&
+           late.at("reads").at(1).at("skip_reason")=="item_deadline" && overrun.hw.closes==std::vector<bool>{false},
+           "late register response was hidden or another access followed the overrun");
+}
+
+void test_fault_snapshot_priority() {
+    for (const char* cause : {"manual_zero","requested","parent_exit","service_lease_lost"}) {
+        Fixture f; open_fault_topology(f,8); f.hw.close_ack=false;
+        f.hw.replies={1};
+        f.hw.on_management_read=[&](json&) {
+            const std::string_view reason=cause;
+            if (reason=="manual_zero") ++f.port.urgent;
+            else if (reason=="requested") f.port.stop=true;
+            else if (reason=="parent_exit") f.port.alive=false;
+            else f.port.heartbeat=0;
+        };
+        f.send(f.make("link_fault"));
+        const auto& snapshot=fault_snapshot(f);
+        const auto& receipt=fault_diagnostic(f,"safety_receipt").at("details").at("safety_receipt");
+        expect(snapshot.at("attempted")==1 && snapshot.at("stop_reason")==cause &&
+               snapshot.at("reads").at(1).at("skip_reason")==cause && f.hw.closes==std::vector<bool>{true} &&
+               receipt.at("state")=="unknown" && receipt.at("wkc")==1,
+               "priority interruption must stop reads and request zero during close, retaining the original receipt");
+        if (std::string_view(cause)=="manual_zero") {
+            f.engine.step();
+            expect(f.port.urgent_ack==f.port.urgent,"existing priority generation was not acknowledged after fault close");
+        }
+    }
+}
+
+void test_fault_snapshot_invalid_responses() {
+    Fixture f; open_fault_topology(f,8);
+    f.hw.on_management_read=[](json& row) {
+        if (row.at("address")!=0x0130) return;
+        if (row.at("position")==1) throw std::runtime_error("model read exception");
+        if (row.at("position")==5) row["value"]={8,0,0,0,0};
+        if (row.at("position")==7) row["value"]={8,0,0,300,0,0};
+        if (row.at("position")==2) row["value"]={0x14,0,0,0,0x1b,0};
+    };
+    f.send(f.make("link_fault"));
+    const auto& snapshot=fault_snapshot(f);
+    const auto& rows=snapshot.at("reads");
+    expect(snapshot.at("attempted")==20 && rows.at(0).at("status")=="error" && rows.at(0).at("raw_wkc").is_null() &&
+           rows.at(0).at("error")=="model read exception" && rows.at(1).at("status")=="invalid_response" &&
+           rows.at(1).at("actual_size")==5 && rows.at(1).at("value").is_null() && !rows.at(1).contains("al_state") &&
+           rows.at(2).at("status")=="invalid_response" && rows.at(2).at("raw_value").at(3)==300 &&
+           rows.at(3).at("al_state")==4 && rows.at(3).at("al_error")==true && rows.at(3).at("al_status_code")==0x1b &&
+           f.hw.closes==std::vector<bool>{false},"invalid AL data was decoded or stopped later station evidence and cleanup");
 }
 } // namespace
 
@@ -825,6 +970,8 @@ int main(int argc, char* argv[]) {
         test_partial_exchange_evidence();
         test_trace_phase_boundaries(); test_trace_file_and_limits();
         test_setup_access_evidence(); test_runtime_access_evidence();
+        test_fault_snapshot_order_and_receipts(); test_fault_snapshot_limits();
+        test_fault_snapshot_priority(); test_fault_snapshot_invalid_responses();
         std::cout<<"native engine state machine passed\n"; return 0;
     } catch (const std::exception& e) { std::cerr<<e.what()<<"\n"; return 1; }
 }
