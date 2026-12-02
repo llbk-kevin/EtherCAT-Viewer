@@ -35,10 +35,15 @@ class WriteIntent:
     controller: str | None = None
     confirmed_action: str | None = None
     receipt: dict | None = None
+    submit_before: float | None = None
 
     @classmethod
-    def capture(cls, service, controller=None):
-        return cls(service, service.worker.current_scope, service.emergency_seq, controller)
+    def capture(cls, service, controller=None, *, submit_before=None):
+        return cls(service, service.worker.current_scope, service.emergency_seq, controller, submit_before=submit_before)
+
+    def check_submission(self, now):
+        if self.submit_before is not None and now >= self.submit_before:
+            raise ValueError("冷启动准入期限已结束，本次动作未投递")
 
     def check(self, service, *, scope=None):
         if (self.service is not service or self.emergency != service.emergency_seq

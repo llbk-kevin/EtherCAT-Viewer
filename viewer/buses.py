@@ -180,7 +180,11 @@ class BusManager:
                 await runtime.bridge_request("configure",dict(config=candidate))
                 result = await runtime.bridge_request("scan",dict(interface=interface))
                 update_worker_status(runtime,result)
-                return dict(discovered=runtime.status.get("topology"))
+                response = dict(discovered=runtime.status.get("topology"))
+                intent = check_write(runtime)
+                if intent and intent.confirmed_action == action and intent.receipt.get("setup_evidence"):
+                    response["receipt"] = intent.receipt
+                return response
             if action == "confirm_topology":
                 async with runtime.config_lock:
                     check_write(runtime)

@@ -2,13 +2,224 @@
 import asyncio
 import time
 from collections import OrderedDict
+from copy import deepcopy
 from queue import Queue
 from types import SimpleNamespace
 
 import pytest
 
-from viewer.server import Service, connect_outcome
+from viewer.server import Service, connect_outcome, worker_request
 from viewer.supervision import TaskHealth
+
+
+@pytest.fixture
+def boot_service(monkeypatch):
+    from viewer.bridge.config import preset
+    from viewer.bridge.runtime import Bridge
+    from viewer.requests import WriteIntent
+    from viewer.server import BootCard
+
+    service, _ = authority()
+    channels = {"ai": [{"id":"input"}], "ao": [{"id":"output"}]}
+    config = preset(channels, "fingerprint", "legacy", "bus")
+    legacy = config["cards"][0]
+    legacy.update(id="legacy", start_on_boot=True)
+    extended = preset(channels, "fingerprint", "extended", "bus")["cards"][0]
+    extended.update(id="extended", start_on_boot=True, ao_writable=[False])
+    config["cards"].append(extended)
+    model = SimpleNamespace(now=100., results={}, calls=[], listeners=[], events=[], occupied=set())
+    monkeypatch.setattr("viewer.server.time",SimpleNamespace(monotonic=lambda:model.now,perf_counter_ns=time.perf_counter_ns))
+    monkeypatch.setattr("viewer.bridge.runtime.local_addresses",lambda:["127.0.0.1"])
+    class Listener:
+        def close(self):
+            self.closed = True
+        async def wait_closed(self):
+            pass
+        async def start_serving(self):
+            self.serving = True
+    async def open_listener(_callback,_host,port,**_kwargs):
+        if port in model.occupied:
+            raise OSError("端口已占用")
+        listener = Listener()
+        listener.port,listener.serving,listener.closed = port,False,False
+        model.listeners.append(listener)
+        return listener
+    monkeypatch.setattr("viewer.bridge.runtime.asyncio.start_server",open_listener)
+    async def native(_service,action,args,_generation):
+        if action == "bridge_setup":
+            ident = args["cards"][0]["id"]
+        elif action == "bridge_add":
+            ident = args["definition"]["id"]
+        else:
+            ident = args["card"]
+        model.calls.append((action,ident))
+        responses = model.results.get((action,ident), [])
+        if responses:
+            outcome,error = responses.pop(0)
+            return dict(ok=False,outcome=outcome,error=error,run_id="run",connection_epoch="epoch")
+        return dict(ok=True,outcome="completed",result={})
+    monkeypatch.setattr("viewer.server.worker_request",native)
+    service.status = dict(connection="OP",ready=True,channels=channels,fingerprint="fingerprint",bus_id="bus")
+    service.settings = SimpleNamespace(data={"id":"bus","bridge":config})
+    service.bridge = Bridge(service.bridge_request,service.critical_zero,"bus")
+    service.bridge.config = deepcopy(config)
+    service.config_lock = asyncio.Lock()
+    service.stopping = False
+    service.journal.log = lambda *event:model.events.append(event)
+    service.boot_scope = WriteIntent.capture(service, submit_before=130.)
+    service.publish_intent = {c["id"]:BootCard(deepcopy(c)) for c in config["cards"]}
+    return service,model
+
+
+def test_cold_start_temporarily_rejected_first_card_retries_without_restarting_its_peer(boot_service):
+    service,model = boot_service
+    async def run():
+        model.results["bridge_setup","legacy"] = [("rejected","等待通信连续正常 1 秒")]
+        await service.publish_boot_cards()
+        assert model.calls == [("bridge_setup","legacy"),("bridge_setup","extended")]
+        assert model.listeners[0].closed and not model.listeners[0].serving
+        assert model.listeners[1].serving and list(service.bridge.cards) == ["extended"]
+        model.now += .2
+        await service.publish_boot_cards()
+        assert len(model.calls) == 2
+        model.now += .1
+        await service.publish_boot_cards()
+        assert model.calls[-1] == ("bridge_add","legacy")
+        assert set(service.bridge.cards) == {"legacy","extended"} and len(model.listeners)==3
+        assert model.listeners[1].serving and not model.listeners[1].closed
+        assert not service.publish_intent and not any(c.authorized for c in service.bridge.cards.values())
+        assert any("已恢复" in e[1] for e in model.events)
+    asyncio.run(run())
+
+
+def test_cold_start_retries_only_authorization_for_an_existing_listener(boot_service):
+    service,model = boot_service
+    async def run():
+        service.settings.data["bridge"]["cards"][0]["authorize_on_boot"] = True
+        service.publish_intent["legacy"].config["authorize_on_boot"] = True
+        model.results["bridge_authorize","legacy"] = [("rejected","等待输出看门狗回读确认")]
+        await service.publish_boot_cards()
+        await service.publish_boot_cards()
+        assert not service.bridge.cards["legacy"].authorized
+        model.now += 1
+        await service.publish_boot_cards()
+        assert service.bridge.cards["legacy"].authorized and not service.publish_intent
+        assert model.calls == [("bridge_setup","legacy"),("bridge_add","extended"),("bridge_authorize","legacy"),("bridge_authorize","legacy")]
+        assert len(model.listeners)==2 and not any(l.closed for l in model.listeners)
+    asyncio.run(run())
+
+
+def test_cold_start_zero_during_native_registration_discards_all_unfinished_boot_work(boot_service,monkeypatch):
+    service,model = boot_service
+    async def run():
+        submitted,reply = asyncio.Event(),asyncio.Event()
+        async def late_registration(_service,action,args,_generation):
+            assert action=="bridge_setup" and args["cards"][0]["id"]=="legacy"
+            submitted.set()
+            await reply.wait()
+            return dict(ok=True,outcome="completed",result={})
+        monkeypatch.setattr("viewer.server.worker_request",late_registration)
+        batch = asyncio.create_task(service.publish_boot_cards())
+        await submitted.wait()
+        service.critical_zero()
+        reply.set()
+        await batch
+        assert not service.publish_intent and not service.bridge.cards
+        assert len(model.listeners)==1 and model.listeners[0].closed and not model.listeners[0].serving
+        service.manual_lock = False
+        await service.publish_boot_cards()
+        assert len(model.listeners)==1
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("timing", ["slow_address_lookup","expired_at_enqueue","late_ack","late_unknown"])
+def test_cold_start_deadline_bounds_submission_and_preserves_late_receipt(boot_service,monkeypatch,timing):
+    service,model = boot_service
+    async def run():
+        service.publish_intent.pop("extended")
+        service.pending,service.late_receipts = {},OrderedDict()
+        service.run_id,service.command_seq = "run",0
+        model.now = 129.9
+        def submit(command):
+            model.calls.append((command["action"],model.now))
+            model.now = 131.
+            known = timing=="late_ack"
+            receipt = dict(ok=known,outcome="completed" if known else "unknown",result={} if known else None,
+                           error=None if known else "PDO 回执未知",run_id="run",connection_epoch="epoch")
+            asyncio.get_running_loop().call_soon(service.pending[command["id"]].set_result,receipt)
+        service.commands = SimpleNamespace(put_nowait=submit)
+        monkeypatch.setattr("viewer.server.worker_request",worker_request)
+        if timing=="slow_address_lookup":
+            def slow_addresses():
+                model.now = 131.
+                return ["127.0.0.1"]
+            monkeypatch.setattr("viewer.bridge.runtime.local_addresses",slow_addresses)
+            service.worker.output_generation_floor = service.generation
+        elif timing=="expired_at_enqueue":
+            original = service.prepare_authorization
+            async def prepare(outputs):
+                await original(outputs)
+                model.now = 130.
+            service.prepare_authorization = prepare
+        await service.publish_boot_cards()
+        await service.publish_boot_cards()
+        assert not service.publish_intent and not service.pending
+        assert len(model.listeners)==1
+        if timing in ("slow_address_lookup","expired_at_enqueue"):
+            assert not model.calls and not service.bridge.cards
+            assert any("未投递" in event[1] for event in model.events)
+            if timing=="slow_address_lookup":
+                assert service.generation==7
+        else:
+            assert model.calls==[("bridge_setup",129.9)]
+        if timing=="late_ack":
+            assert list(service.bridge.cards)==["legacy"] and model.listeners[0].serving
+        else:
+            assert not service.bridge.cards and model.listeners[0].closed and not model.listeners[0].serving
+        if timing=="late_unknown":
+            assert any("PDO 回执未知" in event[1] for event in model.events)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("cause", ["unknown", "config", "port", "delete", "mapping", "boot_option", "zero", "epoch", "count", "deadline"])
+def test_cold_start_never_replays_unknown_permanent_or_superseded_card(boot_service,cause):
+    service,model = boot_service
+    async def run():
+        temporary = ("rejected","等待通信连续正常 1 秒")
+        if cause == "port":
+            model.occupied.add(service.settings.data["bridge"]["cards"][0]["port"])
+        elif cause in ("unknown","config"):
+            model.results["bridge_setup","legacy"] = [("unknown",temporary[1]) if cause=="unknown" else ("rejected","映射无效")]
+        else:
+            model.results["bridge_setup","legacy"] = [temporary]
+        await service.publish_boot_cards()
+        assert "extended" in service.bridge.cards and "legacy" not in service.bridge.cards
+        if cause == "zero":
+            service.critical_zero()
+            service.manual_lock = False  # A later explicit unlock cannot resurrect boot work.
+        elif cause == "epoch":
+            service.worker.current_scope=("run","bus","new")
+        elif cause == "delete":
+            service.settings.data["bridge"]["cards"].pop(0)
+        elif cause == "mapping":
+            service.settings.data["bridge"]["cards"][0]["ao_writable"][0] = False
+        elif cause == "boot_option":
+            service.settings.data["bridge"]["cards"][0]["start_on_boot"] = False
+        elif cause == "count":
+            model.results["bridge_add","legacy"] = [temporary] * 10
+        elif cause == "deadline":
+            service.status["ready"] = False
+            model.now = 130.
+        for _ in range(12):
+            await service.publish_boot_cards()
+            model.now += 2
+        assert not service.publish_intent and list(service.bridge.cards)==["extended"]
+        assert model.calls.count(("bridge_add","legacy")) == (7 if cause=="count" else 0)
+        assert model.calls.count(("bridge_setup","legacy")) == (0 if cause=="port" else 1)
+        assert not service.bridge.cards["extended"].authorized
+        if cause != "zero":
+            assert any(len(e)>2 and e[2]=="error" and "legacy" in e[1] for e in model.events)
+    asyncio.run(run())
 
 
 def authority():
@@ -452,6 +663,7 @@ def test_tcp_session_task_does_not_inherit_listener_creation_authority():
     ("FAULT",[],"failed","链路超时"),
 ])
 def test_connect_operation_uses_native_state_and_scan_evidence(monkeypatch,connection,issues,outcome,message):
+    from viewer.server import BootCard
     async def scenario():
         service,_=http_service()
         service.connection_scope,service.connection_session = service.worker.current_scope,None
@@ -471,11 +683,18 @@ def test_connect_operation_uses_native_state_and_scan_evidence(monkeypatch,conne
                             reason="链路超时" if connection=="FAULT" else "",
                             topology={"issues":issues},ready=False,event_seq=5)
         service.bridge_request=request
-        await service.begin_connect("adapter")
+        service.publish_intent = {"card":BootCard({"id":"card"})}
+        service.boot_scope = None
+        await service.begin_connect("adapter",boot_cards=service.publish_intent)
         await service.operation_task
         assert actions==["disconnect","configure","connect"]
         assert service.status["connection"]==connection and not service.status["ready"]
         assert service.operation["state"]==outcome and message in service.operation["message"]
+        if connection=="OP":
+            assert list(service.publish_intent)==["card"] and service.boot_scope.scope==service.worker.current_scope
+            assert 29 < service.boot_scope.submit_before - time.monotonic() <= 30
+        else:
+            assert not service.publish_intent and service.boot_scope is None
         if issues:
             assert "重新扫描" in service.operation["message"] and service.status["topology"]["issues"]==issues
     asyncio.run(scenario())

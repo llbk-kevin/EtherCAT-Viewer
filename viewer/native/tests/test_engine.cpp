@@ -165,7 +165,7 @@ struct FakeBus final : BusDevice {
             result["status"] = "error";
             result["value"] = nullptr;
             result["error"] = "model ESC read failure";
-            result["esc_access_errors"] = json::array({esc_error("management",addr,size,*trace.al_read_wkc,port.now)});
+            result["access_errors"] = json::array({esc_error("management",addr,size,*trace.al_read_wkc,port.now)});
         }
         return result;
     }
@@ -499,7 +499,7 @@ void test_setup_access_evidence() {
     f.hw.scan_errors= json::array({esc_error("discovery",0x0110,2,-1,f.port.now)});
     f.hw.scan_fails=true;
     f.port.on_event=[&](const Frame& event) {
-        if (event.payload.at("details").contains("esc_access_errors"))
+        if (event.payload.at("details").contains("access_errors"))
             expect(!f.hw.closes.empty() && f.hw.closes.back(),"setup diagnostic was published before protected close");
     };
     auto scan=f.make("scan",{{"interface","adapter"}});
@@ -510,18 +510,35 @@ void test_setup_access_evidence() {
     for(auto field:{"args","action","deadline_ns","write_generation"}) query.erase(field);
     f.send({FrameKind::query,query});
     auto response=f.result(f.serial);
-    const auto& report=response.at("result");
+    const auto& report=response.at("setup_evidence");
     expect(response.at("ok")==false && report.at("setup_operation")=="scan" &&
-           report.at("esc_access_errors")==f.hw.scan_errors &&
+           report.at("access_errors")==f.hw.scan_errors &&
            report.at("connection_epoch")==f.port.scope.connection_epoch &&
            query.at("connection_epoch")!=report.at("connection_epoch"),
            "failed scan lost register evidence in the queryable ledger or attributed it to the old epoch");
     f.port.on_event={};
-    f.hw.scan_fails=false; f.hw.scan_errors=arr;
+    f.hw.scan_fails=false;
+    const auto review=f.make("scan",{{"interface","adapter"}});
+    f.send(review);
+    expect(f.result(f.serial).at("ok")==true &&
+           f.result(f.serial).at("result").at("connection")=="REVIEW" &&
+           f.result(f.serial).at("setup_evidence").at("access_errors")==f.hw.scan_errors &&
+           !f.result(f.serial).at("result").contains("access_errors"),
+           "review receipt lost its own access failures or copied them to recurring status");
+    f.hw.scan_errors=arr;
     f.send(f.make("scan",{{"interface","adapter"}}));
     expect(f.result(f.serial).at("ok")==true &&
-           !f.result(f.serial).at("result").contains("esc_access_errors"),
+           !f.result(f.serial).contains("setup_evidence"),
            "successful scan inherited rejected scan evidence");
+
+    Fixture direct;
+    direct.send(direct.make("configure",{{"config",configuration()}}));
+    direct.hw.raw.at(0).at("issues").push_back("model scan failure");
+    direct.hw.scan_errors=json::array({esc_error("discovery",0x0012,2,0,direct.port.now)});
+    direct.send(direct.make("connect",{{"interface","adapter"}}));
+    expect(direct.result(direct.serial).at("result").at("connection")=="REVIEW" &&
+           direct.result(direct.serial).at("setup_evidence").at("access_errors")==direct.hw.scan_errors,
+           "direct connect handed off to review without the current discovery failure evidence");
 
     for (bool delayed : {false,true}) {
         Fixture connect;
@@ -537,8 +554,8 @@ void test_setup_access_evidence() {
             connect.tick();
         }
         const auto& denied=connect.result(connect.serial);
-        expect(denied.at("ok")==false && denied.at("result").at("setup_operation")=="configure" &&
-               denied.at("result").at("esc_access_errors")==connect.hw.configure_errors &&
+        expect(denied.at("ok")==false && denied.at("setup_evidence").at("setup_operation")=="configure" &&
+               denied.at("setup_evidence").at("access_errors")==connect.hw.configure_errors &&
                connect.hw.closes.size()==1 && connect.hw.closes.back(),
                "hardware configuration failure lost register evidence or skipped protection");
     }
@@ -551,12 +568,12 @@ void test_runtime_access_evidence() {
     auto status=f.engine.status();
     auto current=status.at("management_status").at("state");
     expect(status.at("connection")=="OP" && current.at("status")=="error" &&
-           current.at("esc_access_errors").at(0).at("raw_wkc")==0,
+           current.at("access_errors").at(0).at("raw_wkc")==0,
            "single management failure lost evidence or was treated as a link fault");
     f.hw.al_read_wkc.reset();
     f.tick(150);
     current=f.engine.status().at("management_status").at("state");
-    expect(current.at("status")=="ok" && !current.contains("esc_access_errors"),
+    expect(current.at("status")=="ok" && !current.contains("access_errors"),
            "successful management read inherited earlier register evidence");
 
     f.port.on_event=[&](const Frame& event) {
@@ -573,7 +590,7 @@ void test_runtime_access_evidence() {
     post.send(post.make("link_fault"));
     const auto& after=post.port.significant.back().payload.at("details");
     expect(after.at("access_stage")=="post_protection" &&
-           after.at("device_diagnostic").at("esc_access_errors").at(0).at("raw_wkc")==-1 &&
+           after.at("device_diagnostic").at("access_errors").at(0).at("raw_wkc")==-1 &&
            post.hw.drives.back()==-0.5,"post-protection register access lost the separate raw result");
 }
 } // namespace

@@ -2,6 +2,7 @@ import asyncio
 from collections import deque, OrderedDict
 from contextlib import asynccontextmanager
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import datetime
 import csv
 import io
@@ -45,6 +46,11 @@ STATUS_MAX_BYTES = 32 * HELLO_MAX_BYTES
 _worker_scope_fields = ("run_id", "bus_id", "connection_epoch")
 _ui_sample_scope_fields = (*_worker_scope_fields, "session")
 _UI_TELEMETRY_TIMEOUT = 1.0
+_BOOT_RETRY_DELAYS = (.25, .5, 1, 2, 4)
+_BOOT_ATTEMPTS = 8
+_BOOT_WINDOW = 30
+# These native guards run before control.command changes any card or output.
+_BOOT_ADMISSION_ERRORS = {"等待通信连续正常 1 秒", "等待输出看门狗回读确认", "已有控制命令正在等待回执"}
 _web_device_actions = frozenset({"arm", "lock_channel", "set_output", "wave", "stop_wave",
                                  "encoder_preset", "zero", "disconnect"})
 _web_actions = _web_device_actions | {
@@ -63,6 +69,19 @@ class Command(BaseModel):
     action: str
     args: dict = Field(default_factory=dict)
     sequence: int = Field(default=0,ge=0,strict=True)
+
+
+class BootAdmissionDeferred(ValueError):
+    pass
+
+
+@dataclass
+class BootCard:
+    config: dict
+    listening: bool = False
+    attempts: int = 0
+    retry_at: float = 0
+    last_rejection: str = ""
 
 
 def connect_outcome(service, result):
@@ -141,7 +160,8 @@ class Service:
         self.bridge.fault_callback = self.source_fault
         self.bridge.authorization_guard = self.can_authorize
         self.operation,self.operation_task = None,None
-        self.publish_intent = False
+        self.publish_intent = {}
+        self.boot_scope = None
         self.manual_lock = False
         self.nic = {}
         self.last_nic = 0
@@ -163,6 +183,8 @@ class Service:
                 raise RuntimeError("旧通信进程仍在运行，禁止重建相同网卡所有者")
             previous.join(.25)
         self.run_id = uuid.uuid4().hex
+        self.publish_intent = {}
+        self.boot_scope = None
         self.command_seq = 0
         self.emergency_seq = 0
         self.status.update(run_id=self.run_id,connection_epoch=self.run_id)
@@ -195,7 +217,7 @@ class Service:
                 if critical:
                     self.task_health.fail(name,error)
                     self.service_error = f"关键任务 {name} 失去进展：{error}"
-                    self.publish_intent = False
+                    self.publish_intent = {}
                     self.manual_lock = True
                     self.heartbeat()
                 self.journal.log("runtime",f"后台任务 {name} 异常","error",reason=str(error))
@@ -204,7 +226,7 @@ class Service:
 
     def critical_zero(self):
         self.manual_lock = True
-        self.publish_intent = False
+        self.publish_intent = {}
         # 保持当前代次直到原生端观察紧急屏障。新代次仅由后续明确授权产生。
         self.emergency_seq = self.worker.emergency()
         self.heartbeat()
@@ -222,6 +244,7 @@ class Service:
                 intent.check(self)
             if self.service_error or not self.task_health.healthy() or (outputs and self.journal.persistence_error):
                 raise ValueError("管理服务或关键日志异常，不能新增输出授权")
+            intent.check_submission(time.monotonic())
             floor = self.worker.output_generation_floor
             self.generation = max(self.generation,floor+1)
             self.heartbeat()
@@ -239,6 +262,13 @@ class Service:
         if not answer["ok"]:
             if answer.get("outcome")=="unknown":
                 raise HTTPException(504,dict(message=answer.get("error"),outcome="unknown",receipt=answer))
+            if (action in ("bridge_setup", "bridge_add", "bridge_authorize") and answer.get("outcome") == "rejected"
+                    and answer.get("error") in _BOOT_ADMISSION_ERRORS
+                    and (answer.get("run_id"), self.settings.data["id"], answer.get("connection_epoch")) == self.worker.current_scope):
+                check_write(self)
+                raise BootAdmissionDeferred(answer["error"])
+            if answer.get("setup_evidence"):
+                raise HTTPException(409,dict(message=answer["error"],receipt=answer))
             raise ValueError(answer["error"])
         check_write(self)
         return answer.get("result")
@@ -369,6 +399,10 @@ class Service:
                 operation.update(state="failed",message=str(exc))
                 raise
             except Exception as exc:
+                detail = exc.detail if isinstance(exc,HTTPException) and isinstance(exc.detail,dict) else {}
+                receipt = detail.get("receipt")
+                setup_failed = isinstance(receipt,dict) and receipt.get("setup_evidence")
+                message = detail["message"] if setup_failed else str(exc)
                 if touched_worker:
                     try:
                         check_write(self)
@@ -384,8 +418,10 @@ class Service:
                         await asyncio.to_thread(set_login,before["startup"]["login"])
                     except Exception as rollback:
                         self.journal.log("control","登录启动项回退无法确认","error",reason=str(rollback))
-                operation.update(state="failed",message=str(exc))
-                self.journal.log("control","参数应用失败","error",paths=operation["paths"],reason=str(exc))
+                operation.update(state="failed",message=message)
+                self.journal.log("control","参数应用失败","error",paths=operation["paths"],reason=message)
+                if setup_failed:
+                    raise HTTPException(exc.status_code,dict(detail,paths=operation["paths"])) from exc
                 raise SettingError(str(exc),operation["paths"]) from exc
 
     async def save_config(self,data,revision):
@@ -538,7 +574,7 @@ class Service:
                     events=[{k:e[k] for k in ("id","time_ms","time","category","severity","message")} for e in self.journal.list()[-30:]],
                     task_health=self.task_health.snapshot())
 
-    async def begin_connect(self,interface,recover=False):
+    async def begin_connect(self,interface,recover=False,*,boot_cards=None):
         if self.operation_task and not self.operation_task.done():
             raise ValueError("接口操作正在进行，请等待完成")
         if self.status.get("connection") == "OP" and self.status.get("interface") == interface:
@@ -565,8 +601,18 @@ class Service:
                     result = await self.bridge_request("connect",dict(interface=interface))
                     state,message = connect_outcome(self,result)
                     self.operation.update(state=state,message=message)
+                    if boot_cards and self.publish_intent is boot_cards and not self.manual_lock:
+                        if state == "done":
+                            check_write(self)
+                            self.boot_scope = WriteIntent.capture(self, submit_before=time.monotonic() + _BOOT_WINDOW)
+                        else:
+                            boot_cards.clear()
             except Exception as exc:
-                self.operation.update(state="failed",message=str(getattr(exc,"detail",None) or str(exc) or type(exc).__name__))
+                if boot_cards is not None:
+                    boot_cards.clear()
+                detail = getattr(exc,"detail",None)
+                message = detail.get("message") if isinstance(detail,dict) else detail
+                self.operation.update(state="failed",message=str(message or str(exc) or type(exc).__name__))
         self.operation_task = self.spawn_task(run(),"connect-operation")
 
     def consume_source(self):
@@ -600,6 +646,55 @@ class Service:
                 self.bridge.fault("通信进程原始数据过期")
             await asyncio.sleep(.005)
 
+    async def publish_boot_cards(self):
+        pending = self.publish_intent
+        if not pending or self.boot_scope is None:
+            return
+        for ident, card in tuple(pending.items()):
+            if self.publish_intent is not pending or self.manual_lock or self.stopping:
+                return
+            if pending.get(ident) is not card:
+                continue
+            try:
+                async with self.config_lock:
+                    if self.publish_intent is not pending or pending.get(ident) is not card:
+                        continue
+                    with bind_write(self.boot_scope):
+                        check_write(self)
+                        current = next((c for c in self.settings.data["bridge"]["cards"] if c["id"] == ident), None)
+                        if current != card.config:
+                            raise ValueError("卡配置已改变，原冷启动请求已取消")
+                        now = time.monotonic()
+                        if now >= self.boot_scope.submit_before or card.attempts >= _BOOT_ATTEMPTS:
+                            raise ValueError(f"冷启动等待已结束（共 {card.attempts} 次尝试）：{card.last_rejection or '通信尚未就绪'}")
+                        if now < card.retry_at or not self.status.get("ready") or self.bridge.suspended:
+                            continue
+                        card.attempts += 1
+                        if card.listening:
+                            await self.bridge.authorize(ident)
+                        else:
+                            await self.bridge.start(self.status, ident)
+                            card.listening = True
+                            if card.config.get("authorize_on_boot"):
+                                continue
+            except BootAdmissionDeferred as exc:
+                if self.publish_intent is not pending or pending.get(ident) is not card:
+                    continue
+                if not card.last_rejection:
+                    self.journal.log("connection", f"虚拟卡 {ident} 冷启动等待准入：{exc}", "warning")
+                card.last_rejection = str(exc)
+                delay = _BOOT_RETRY_DELAYS[min(card.attempts - 1, len(_BOOT_RETRY_DELAYS) - 1)]
+                card.retry_at = time.monotonic() + delay
+                continue
+            except (ValueError, OSError, HTTPException) as exc:
+                self.bridge.last_error = str(exc)
+                phase = "授权" if card.listening else "监听"
+                self.journal.log("connection", f"虚拟卡 {ident} 冷启动{phase}失败：{exc}", "error")
+            else:
+                if card.last_rejection:
+                    self.journal.log("connection", f"虚拟卡 {ident} 冷启动已恢复")
+            pending.pop(ident, None)
+
     async def supervise(self):
         self.task_health.wait("supervise","初始化通信进程",20)
         self.heartbeat()
@@ -607,8 +702,9 @@ class Service:
         if self.settings.data["startup"]["auto_connect"] and not self.settings.error and not self.manual_lock:
             interface = self.settings.data["hardware"]["interface"]
             if interface:
-                self.publish_intent = [c["id"] for c in self.settings.data["bridge"]["cards"] if c["enabled"] and c.get("start_on_boot")]
-                await self.begin_connect(interface)
+                self.publish_intent = {c["id"]: BootCard(deepcopy(c)) for c in self.settings.data["bridge"]["cards"]
+                                       if c["enabled"] and c.get("start_on_boot")}
+                await self.begin_connect(interface, boot_cards=self.publish_intent)
         retry_at = 0
         while True:
             self.task_health.progress("supervise")
@@ -641,27 +737,12 @@ class Service:
                     if self.bridge.suspended:
                         with bind_write(WriteIntent.capture(self)):
                             await self.bridge.resume(self.status)
-                    elif self.publish_intent:
-                        selected,self.publish_intent = list(self.publish_intent),False
-                        generation = self.generation
-                        startup_intent = WriteIntent.capture(self)
-                        for ident in selected:
-                            if self.manual_lock or generation != self.generation:
-                                break
-                            source = next((c for c in self.settings.data["bridge"]["cards"] if c["id"]==ident),None)
-                            try:
-                                with bind_write(startup_intent):
-                                    check_write(self)
-                                    await self.bridge.start(self.status,ident)
-                                    if source and source.get("authorize_on_boot") and not self.manual_lock:
-                                        await self.bridge.authorize(ident)
-                            except (ValueError,OSError,HTTPException) as exc:
-                                self.bridge.last_error = str(exc)
-                                self.journal.log("connection",f"虚拟卡 {ident} 冷启动失败：{exc}","error")
                 except (ValueError,OSError,HTTPException) as exc:
-                    self.publish_intent = False
                     self.bridge.last_error = str(exc)
                     self.journal.log("connection",f"桥接自动恢复失败：{exc}","error")
+            if self.publish_intent:
+                self.task_health.wait("supervise","执行逐卡冷启动",30)
+                await self.publish_boot_cards()
             if self.status.get("connection") == "OP" and self.status.get("topology",{}).get("confirmed") and self.settings.data["topology"]["fingerprint"] != self.status["fingerprint"]:
                 async with self.config_lock:
                     config = deepcopy(self.settings.data)
@@ -888,6 +969,10 @@ async def worker_request(service,action,args,generation=0):
     retain = False
     try:
         emergency_seq = service.emergency_seq
+        # Admission ends at enqueue. A receipt for a command submitted on time
+        # remains meaningful after that deadline.
+        if intent is not None:
+            intent.check_submission(time.monotonic())
         service.commands.put_nowait(dict(id=ident,action=action,args=args,owner=generation,
                                          run_id=service.run_id,bus_id=service.settings.data["id"],
                                          connection_epoch=epoch,command_id=sequence,write_generation=generation,
@@ -1123,10 +1208,18 @@ async def execute_command(command:Command,request:Request):
             service.manual_lock = False
         elif action == "bridge_stop":
             if args.get("card"):
+                cancelled_boot = service.publish_intent.pop(args["card"],None)
+            else:
+                cancelled_boot = service.publish_intent
+                service.publish_intent = {}
+            if cancelled_boot:
+                # A just-registered listener must be visible to this explicit stop.
+                async with service.config_lock:
+                    check_write(service)
+            if args.get("card"):
                 extra["card_stop"] = await service.bridge.stop_card(args["card"])
             else:
                 extra["card_stops"] = await service.bridge.stop()
-                service.publish_intent = False
         elif action in ("record_start","record_stop"):
             if action=="record_start" and service.status.get("connection")!="OP":
                 raise ValueError("请先连接实机")

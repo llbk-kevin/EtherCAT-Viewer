@@ -1,9 +1,11 @@
 from queue import Empty, Queue
 from collections import OrderedDict
 from pathlib import Path
+import asyncio
 import sys
 from threading import Event
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -308,6 +310,119 @@ def test_query_does_not_consume_full_native_ledger_and_delivers_both_waiters(tmp
         assert query["id"] == "http-258" and query["result"] == {"state": "final", "response": original}
         assert len(transport.ledger) == 256 and key in transport.ledger
         assert transport.queries == [key, key] and [command.action for command in transport.sent] == ["web_presence"]
+    finally:
+        runtime.stop()
+        runtime.join(2)
+
+
+def test_query_preserves_scan_evidence_without_mixing_it_into_status(tmp_path):
+    runtime, transport, _ = setup_runtime(tmp_path)
+    try:
+        epoch = runtime.current_scope[2]
+        identity = transport.scope_dict()
+        evidence = dict(identity, setup_operation="scan", access_errors=[
+            dict(operation="SDO read", position=2, index=0x1A02, sub=7, raw_wkc=0),
+        ])
+        transport.ledger[epoch, 1] = dict(ok=True, outcome="completed", error=None, setup_evidence=evidence,
+                                         result=dict(identity, connection="REVIEW", event_seq=2))
+        runtime.submit(request(runtime, "command_result", 2, command_id=1, connection_epoch=epoch))
+        answer = runtime.results.get(timeout=1)
+        assert answer["result"]["state"] == "final"
+        response = answer["result"]["response"]
+        assert response["setup_evidence"] == evidence
+        assert response["result"]["connection"] == runtime.view.status()["connection"] == "REVIEW"
+        for snapshot in (response["result"], runtime.view.status()):
+            assert "setup_evidence" not in snapshot and "access_errors" not in snapshot
+    finally:
+        runtime.stop()
+        runtime.join(2)
+
+
+@pytest.mark.parametrize("rejected", [False, True])
+def test_http_scan_ledger_keeps_native_setup_receipt(tmp_path, monkeypatch, rejected):
+    from fastapi import HTTPException, Request
+    from viewer.buses import BusManager
+    from viewer.requests import RequestLedger
+    from viewer.server import Command, Service, command_result, commands
+
+    runtime, transport, _ = setup_runtime(tmp_path)
+    original_send = transport.send_command
+
+    def scan_reply(command, timeout):
+        if command.action != "scan":
+            return original_send(command, timeout)
+        scope = transport.current_scope[:2] + ("scanned-epoch",)
+        identity = transport.scope_dict(scope)
+        transport.callback(identity)
+        transport.current_scope = scope
+        evidence = dict(identity, setup_operation="scan", access_errors=[
+            dict(operation="SDO read", position=2, index=0x1A02, sub=7, raw_wkc=0),
+        ])
+        snapshot = None if rejected else dict(identity, connection="REVIEW", event_seq=2, session=0)
+        body = dict(ok=not rejected, outcome="rejected" if rejected else "completed",
+                    error="object access failed" if rejected else None, result=snapshot, setup_evidence=evidence)
+        key = command.connection_epoch, command.command_id
+        transport.ledger[key] = body
+        transport.inbound.put((FrameKind.RESULT, dict(identity, connection_epoch=key[0],
+                                                      command_id=key[1], state="final", result=body)))
+
+    def attach_worker(service):
+        service.worker = runtime
+        service.run_id = runtime.run_id
+        service.command_seq = 0
+        for name in ("commands", "events", "telemetry", "source", "results"):
+            setattr(service, name, getattr(runtime, name))
+
+    monkeypatch.setattr(transport, "send_command", scan_reply)
+    monkeypatch.setattr(Service, "start_worker", attach_worker)
+    monkeypatch.setattr("viewer.buses.check_adapter", lambda _: None)
+
+    async def scenario():
+        manager = BusManager.__new__(BusManager)
+        manager.http_requests = RequestLedger()
+        manager.lock = asyncio.Lock()
+        manager.known_sessions = {"page"}
+        settings = SimpleNamespace(data=bus_defaults(runtime.bus_id, "测试"), error=None)
+        journal = SimpleNamespace(error="", persistence_error="", log=lambda *a, **kw: None, list=lambda: [])
+        service = Service(settings=settings, journal=journal, hub=manager)
+        manager.runtimes = {runtime.bus_id: service}
+        service.clients = {"page": asyncio.Queue(maxsize=2)}
+        service.controller = "page"
+        incoming = Request(dict(type="http", query_string=b"bus_id=test-bus",
+                                app=SimpleNamespace(state=SimpleNamespace(service=manager)),
+                                headers=[(b"host", b"localhost"), (b"origin", b"http://localhost"),
+                                         (b"x-viewer-session", b"page")]))
+        old_scope = runtime.current_scope
+        scan = Command(id="scan-id", sequence=1, action="scan",
+                       args=dict(bus_id=runtime.bus_id, connection_epoch=old_scope[2], interface="adapter"))
+        pump = asyncio.create_task(service.pump())
+        try:
+            if rejected:
+                with pytest.raises(HTTPException) as found:
+                    await asyncio.wait_for(commands(scan, incoming), 2)
+                assert found.value.status_code == 409
+                receipt = found.value.detail["receipt"]
+                lookup = await command_result(scan.id, incoming)
+                assert lookup == dict(state="failed", error=found.value.detail)
+                assert receipt["outcome"] == "rejected"
+            else:
+                answer = await asyncio.wait_for(commands(scan, incoming), 2)
+                receipt = answer["receipt"]
+                assert await command_result(scan.id, incoming) == dict(state="complete", response=answer)
+                assert answer["result"]["connection"] == "REVIEW"
+                assert "setup_evidence" not in answer["result"] and "access_errors" not in answer["result"]
+            assert receipt["connection_epoch"] == old_scope[2]
+            evidence = receipt["setup_evidence"]
+            assert evidence["connection_epoch"] == "scanned-epoch"
+            assert evidence["access_errors"][0]["raw_wkc"] == 0
+            for snapshot in (service.status, runtime.view.status()):
+                assert "setup_evidence" not in snapshot and "access_errors" not in snapshot
+        finally:
+            pump.cancel()
+            await asyncio.gather(pump, return_exceptions=True)
+
+    try:
+        asyncio.run(scenario())
     finally:
         runtime.stop()
         runtime.join(2)

@@ -42,7 +42,8 @@ public:
     virtual void cancel_counters(const std::string& reason) = 0;
     virtual json counter_status() const = 0;
     virtual json describe() const = 0;
-    // Discovery/configuration may include best-effort or recovery accesses.
+    // Discovery/configuration may include best-effort or recovery register
+    // and object dictionary accesses.
     // Only the hardware owner drains these after the operation or cleanup.
     virtual json take_setup_access_errors() { return json::array(); }
     virtual json management_read(int position, int address, int sub, int size,
