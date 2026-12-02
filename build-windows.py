@@ -11,6 +11,7 @@ import sys
 import tempfile
 
 from viewer import __version__
+from viewer.native.build import patch_inputs
 from viewer.native.paths import ATOMIC_NAME, BUNDLE_DIR, CORE_NAME
 
 
@@ -51,8 +52,11 @@ def write_json(path, value):
 
 def source_hashes(root):
     native = root / BUNDLE_DIR
+    patches = sorted(path for path in (native / "patches").glob("*") if path.is_file())
+    tests = sorted(path for path in (native / "tests").glob("*") if path.suffix in {".c", ".cpp", ".py"})
     inputs = [native / "CMakeLists.txt", native / "build.py", native / "dependencies.json",
-              *sorted((native / "src").glob("*.cpp")), *sorted((native / "include").glob("*.hpp"))]
+              *sorted((native / "src").glob("*.cpp")), *sorted((native / "include").glob("*.hpp")),
+              *patches, *tests]
     return {source.relative_to(root).as_posix(): file_hash(source) for source in inputs}
 
 
@@ -93,6 +97,13 @@ def stage_native(root, native, stage, sources):
         "licenses/nlohmann-json-LICENSE.MIT": lock["json_license"]["sha256"],
         f"{BUNDLE_DIR}/dependencies.json": sources[f"{BUNDLE_DIR}/dependencies.json"],
     }
+    for name, digest in patch_inputs(lock["soem"]).items():
+        relative = f"{BUNDLE_DIR}/patches/{name}"
+        if sources.get(relative) != digest:
+            raise ValueError(f"SOEM 补丁源文件与依赖锁定 SHA-256 不符：{relative}")
+        bundled = f"licenses/SOEM/patches/{name}"
+        files[bundled] = root / relative
+        expected[bundled] = digest
     records = {}
     for name, source in files.items():
         if not source.is_file():

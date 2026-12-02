@@ -19,7 +19,25 @@
     "pysoem_commit": "8c39bd37b3f1bfa17ba4275151f087b3ef81002c",
     "soem_gitlink": "f8cb60b05f74e2329e2153640948bb2cef882449",
     "license": "GPL-2.0 with SOEM linking exception",
-    "local_patches": []
+    "local_patches": [
+      {
+        "file": "soem-win32-pdo-trace.patch",
+        "sha256": "9ad4467e1dc8db9e1a55e975af337c833ac59957589f06e9db3adc9767d517c0",
+        "headers": {
+          "soem_pdo_trace.h": "ff6d78b215826b1081514bb5246db23a1909768838eb32676c529d65812f92e4"
+        },
+        "files": {
+          "soem/oshw/win32/nicdrv.c": {
+            "before_sha256": "7f8a201fb7ac4553eea59bfa80d2f519b8936baa81a0a408c689ef4e93585a5a",
+            "after_sha256": "7a5e4122e8f6a60bce332b8ab9dc37b02bc307e8edc133880148d3f3e0d1b0c7"
+          },
+          "soem/oshw/win32/nicdrv.h": {
+            "before_sha256": "dba08f2d233bde2a891c235a054d5748f0a97d883a24ee61aebc1e0e65457d46",
+            "after_sha256": "9a6e63683c8b053d09ee576281535b299119592494f8b8fa64e3e77469ef2975"
+          }
+        }
+      }
+    ]
   },
   "json": {
     "version": "3.11.3",

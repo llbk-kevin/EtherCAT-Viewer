@@ -23,6 +23,18 @@
 namespace viewer {
 namespace {
 constexpr int startup_sdo_timeout = 700000;
+// The sole hardware owner binds a fresh step record only for its ordinary
+// process-data calls. No pointer escapes into subsequent protection/management.
+class PortTraceBinding {
+    ecx_portt* bound_;
+public:
+    PortTraceBinding(ecx_portt& port, soem_pdo_trace_t* record) noexcept : bound_(record ? &port : nullptr) {
+        if (bound_) bound_->pdo_trace=record;
+    }
+    ~PortTraceBinding() { if (bound_) bound_->pdo_trace=nullptr; }
+    PortTraceBinding(const PortTraceBinding&)=delete;
+    PortTraceBinding& operator=(const PortTraceBinding&)=delete;
+};
 void check(bool ok, const std::string& message) {
     if (!ok) throw std::runtime_error(message);
 }
@@ -536,7 +548,8 @@ struct Hardware::Impl {
     std::pair<WatchdogState,uint64_t> watchdog_limit() const;
     json watchdog_readback() const;
     void configure(const json& config, const std::vector<double>& zero_drive, const std::vector<double>& fail_drive);
-    const CycleData& exchange(const std::vector<double>& drive, TraceExchange* trace = nullptr);
+    const CycleData& exchange(const std::vector<double>& drive, TraceExchange* trace = nullptr,
+                              soem_pdo_trace_t* soem_trace = nullptr);
     bool close(bool safe);
 };
 
@@ -986,7 +999,8 @@ void Hardware::Impl::configure(const json& config, const std::vector<double>& ze
     throw std::runtime_error(state_error("OP"));
 }
 
-const CycleData& Hardware::Impl::exchange(const std::vector<double>& drive, TraceExchange* trace) {
+const CycleData& Hardware::Impl::exchange(const std::vector<double>& drive, TraceExchange* trace,
+                                          soem_pdo_trace_t* soem_trace) {
     owner_check();
     evidence = {};
     cycle.zero_ack = false;
@@ -999,20 +1013,23 @@ const CycleData& Hardware::Impl::exchange(const std::vector<double>& drive, Trac
         if (mod.type.kind == ModuleKind::ao) mod.codec->write_voltage(output,drive.data()+mod.first_channel);
         if (mod.type.kind == ModuleKind::counter) mod.codec->write_counter(output,now);
     }
-    const auto send_started = monotonic_ns();
-    if (trace) { trace->send_begin_ns=send_started; trace->phases|=send_entered; }
-    const int sent=ecx_send_processdata(&m.ctx);
-    if (trace) {
-        trace->send_end_ns=monotonic_ns(); trace->send_result=sent; trace->phases|=send_returned;
-    }
-    if (sent<=0) throw std::runtime_error("SOEM did not submit PDO process data");
-    evidence.send_ns = cycle.send_ns = send_started;
-    if (trace) { trace->receive_begin_ns=monotonic_ns(); trace->phases|=receive_entered; }
-    cycle.wkc = ecx_receive_processdata(&m.ctx,receive_us);
-    evidence.wkc = cycle.wkc;
-    evidence.receive_ns = cycle.receive_ns = monotonic_ns();
-    if (trace) {
-        trace->receive_end_ns=cycle.receive_ns; trace->wkc=cycle.wkc; trace->phases|=receive_returned;
+    {
+        PortTraceBinding binding(m.port,soem_trace);
+        const auto send_started = monotonic_ns();
+        if (trace) { trace->send_begin_ns=send_started; trace->phases|=send_entered; }
+        const int sent=ecx_send_processdata(&m.ctx);
+        if (trace) {
+            trace->send_end_ns=monotonic_ns(); trace->send_result=sent; trace->phases|=send_returned;
+        }
+        if (sent<=0) throw std::runtime_error("SOEM did not submit PDO process data");
+        evidence.send_ns = cycle.send_ns = send_started;
+        if (trace) { trace->receive_begin_ns=monotonic_ns(); trace->phases|=receive_entered; }
+        cycle.wkc = ecx_receive_processdata(&m.ctx,receive_us);
+        evidence.wkc = cycle.wkc;
+        evidence.receive_ns = cycle.receive_ns = monotonic_ns();
+        if (trace) {
+            trace->receive_end_ns=cycle.receive_ns; trace->wkc=cycle.wkc; trace->phases|=receive_returned;
+        }
     }
     cycle.dc_time_ns = m.dc_time;
     const bool ack = cycle.wkc == cycle.expected_wkc;
@@ -1067,8 +1084,8 @@ void Hardware::configure(const json& config, const std::vector<double>& zero_dri
     try { impl_->configure(config,zero_drive,bus_failure_drive); }
     catch (...) { impl_->close(true); throw; }
 }
-const CycleData& Hardware::exchange(const std::vector<double>& drive, TraceExchange* trace) {
-    return impl_->exchange(drive,trace);
+const CycleData& Hardware::exchange(const std::vector<double>& drive, TraceExchange* trace, soem_pdo_trace_t* soem_trace) {
+    return impl_->exchange(drive,trace,soem_trace);
 }
 ExchangeEvidence Hardware::failed_exchange() const noexcept {
     if (impl_->owner != std::this_thread::get_id()) return {};

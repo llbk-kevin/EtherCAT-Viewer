@@ -1,0 +1,4 @@
+# 补丁和绑定头按原始字节校验，检出时统一使用 LF。
+# 补丁上下文中的空行必须带单空格，不能按代码行尾空白删除。
+*.patch text eol=lf whitespace=-blank-at-eol
+*.h text eol=lf

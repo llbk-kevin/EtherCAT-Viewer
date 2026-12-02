@@ -111,7 +111,7 @@ int wmain(int argc, wchar_t* argv[]) {
             const std::wstring key = argv[i];
             if ((key != L"--token" && key != L"--run-id" && key != L"--bus-id" &&
                  key != L"--parent-pid" && key != L"--shutdown-log" && key != L"--timing-trace" &&
-                 key != L"--trace-capacity" && key != L"--spin-tail-us") || i+1 == argc ||
+                 key != L"--trace-capacity" && key != L"--spin-tail-us" && key != L"--soem-trace") || i+1 == argc ||
                 !args.emplace(key,argv[i+1]).second) throw std::invalid_argument("invalid native core arguments");
         }
         const auto run = utf8(args.at(L"--run-id")), bus_id = utf8(args.at(L"--bus-id"));
@@ -132,7 +132,9 @@ int wmain(int argc, wchar_t* argv[]) {
             capacity=std::stoull(value);
         }
         std::unique_ptr<TimingTrace> trace;
-        if (args.count(L"--timing-trace")) trace=std::make_unique<TimingTrace>(args.at(L"--timing-trace"),capacity,scope);
+        const bool timing=args.count(L"--timing-trace")!=0;
+        const bool soem=args.count(L"--soem-trace") && parse_soem_trace(args.at(L"--soem-trace"),timing);
+        if (timing) trace=std::make_unique<TimingTrace>(args.at(L"--timing-trace"),capacity,scope,soem);
         constexpr uint32_t slots = 1024, slot_bytes = 32768;
         IpcEndpoint ipc(args.at(L"--token"),{scope,slots,slot_bytes},uint32_t(pid));
         Port port(ipc);
@@ -156,10 +158,10 @@ int wmain(int argc, wchar_t* argv[]) {
             try {
                 ipc.start();
                 for (;;) {
-                    auto* row=trace ? trace->begin_step() : nullptr;
-                    const auto next=engine.step(row);
+                    const auto slot=trace ? trace->begin_step() : TraceSlot{};
+                    const auto next=engine.step(slot.step,slot.soem);
                     if (!next) break;
-                    wait_until(timer.value,next,row,spin_tail_us,engine);
+                    wait_until(timer.value,next,slot.step,spin_tail_us,engine);
                 }
             } catch (...) {
                 run_error=std::current_exception();

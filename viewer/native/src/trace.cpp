@@ -44,25 +44,46 @@ uint32_t parse_spin_tail_us(std::wstring_view value) {
     }
     return result;
 }
+bool parse_soem_trace(std::wstring_view value, bool timing_trace) {
+    if (value==L"0") return false;
+    if (value!=L"1") throw std::invalid_argument("--soem-trace requires 0 or 1");
+    if (!timing_trace) throw std::invalid_argument("--soem-trace 1 requires --timing-trace");
+    return true;
+}
 
-TimingTrace::TimingTrace(const fs::path& target, size_t capacity, Scope scope)
-    : target_(new_trace_path(target)), initial_(std::move(scope)), rows_(checked_capacity(capacity)) {
+TimingTrace::TimingTrace(const fs::path& target, size_t capacity, Scope scope, bool soem_trace)
+    : target_(new_trace_path(target)), initial_(std::move(scope)) {
+    capacity=checked_capacity(capacity);
+    if (soem_trace) {
+        LARGE_INTEGER hz;
+        if (!QueryPerformanceFrequency(&hz) || hz.QuadPart<=0) throw std::runtime_error("missing SOEM trace QPC frequency");
+        qpc_hz_=static_cast<uint64_t>(hz.QuadPart);
+        soem_rows_.resize(capacity);
+    } else rows_.resize(capacity);
     // Touch every committed page before an adapter can be opened.
     SYSTEM_INFO system{}; GetSystemInfo(&system);
-    auto* pages=reinterpret_cast<volatile unsigned char*>(rows_.data());
-    const auto size=rows_.size()*sizeof(TraceStep);
+    void* data=soem_trace ? static_cast<void*>(soem_rows_.data()) : static_cast<void*>(rows_.data());
+    auto* pages=static_cast<volatile unsigned char*>(data);
+    const auto size=capacity*(soem_trace ? sizeof(SoemTraceStep) : sizeof(TraceStep));
     for (size_t i=0;i<size;i+=system.dwPageSize) pages[i]=0;
     pages[size-1]=0;
 }
-TraceStep* TimingTrace::begin_step() noexcept {
-    if (used_==rows_.size()) { ++dropped_; return nullptr; }
-    auto& row=rows_[used_++];
-    row.step_id=used_;
-    return &row;
+TraceSlot TimingTrace::begin_step() noexcept {
+    if (used_==rows_.size()+soem_rows_.size()) { ++dropped_; return {}; }
+    TraceSlot slot;
+    if (soem_rows_.empty()) slot.step=&rows_[used_];
+    else {
+        slot.step=&soem_rows_[used_].step;
+        slot.soem=&soem_rows_[used_].soem;
+    }
+    slot.step->step_id=++used_;
+    return slot;
 }
 void TimingTrace::write(bool high_resolution_timer, const json& shutdown_record, int exit_code, uint32_t spin_tail_us) const {
     TraceHeader header;
-    header.capacity=rows_.size(); header.rows=used_; header.dropped_steps=dropped_;
+    const bool with_soem=!soem_rows_.empty();
+    if (with_soem) { header.version=2; header.row_bytes=sizeof(SoemTraceStep); }
+    header.capacity=rows_.size()+soem_rows_.size(); header.rows=used_; header.dropped_steps=dropped_;
     header.first_dropped_step=dropped_ ? used_+1 : 0;
     json metadata={
         {"run_id",initial_.run_id},{"bus_id",initial_.bus_id},{"initial_epoch",initial_.connection_epoch},
@@ -81,6 +102,27 @@ void TimingTrace::write(bool high_resolution_timer, const json& shutdown_record,
             "hybrid_wait","early_timer","spin_only","spin_entered","spin_completed","wait_priority_abort","timer_before_tail"}},
         {"exchange_phase_bits",{"send_entered","send_returned","receive_entered","receive_returned"}}
     };
+    if (with_soem) {
+        metadata["row_struct"]="<32s32s32s21QII4QiiII4Q10IiHH16i16B";
+        auto& fields=metadata.at("fields");
+        for (auto name : {"last_match_qpc","last_wait_begin_qpc","last_wait_end_qpc","max_timeout_elapsed_qpc",
+                          "flags","tx_count","rx_zero","rx_negative","rx_positive","rx_wrong_index","rx_wrong_ethertype",
+                          "rx_bad_length","rx_wrong_cmd","rx_pcap_errors","rx_last_negative","rx_match","rx_timeout"})
+            fields.push_back(std::string("soem_")+name);
+        for (auto prefix : {"soem_tx_result_","soem_tx_index_"})
+            for (unsigned i=0;i<SOEM_PDO_TRACE_TX_CAPACITY;++i) fields.push_back(prefix+std::to_string(i));
+        metadata["soem_trace"]={
+            {"offset",offsetof(SoemTraceStep,soem)},{"size",sizeof(soem_pdo_trace_t)},{"format","<4Q10IiHH16i16B"},
+            {"qpc_frequency_hz",qpc_hz_},{"clock","raw_QPC_ticks"},
+            {"flags",{{"active",SOEM_PDO_TRACE_ACTIVE},{"tx_overflow",SOEM_PDO_TRACE_TX_OVERFLOW},
+                      {"last_match_buffered",SOEM_PDO_TRACE_LAST_MATCH_BUFFERED},{"rx_truncated",SOEM_PDO_TRACE_RX_TRUNCATED},
+                      {"rx_length_mismatch",SOEM_PDO_TRACE_RX_LENGTH_MISMATCH},{"rx_bad_envelope",SOEM_PDO_TRACE_RX_BAD_ENVELOPE}}},
+            {"validity","ACTIVE clear means no observation. QPC zero means no timestamp. Counts describe this ordinary PDO handle only."},
+            {"send_result","Base send_result is the outer SOEM return; only the recorded pcap_sendpacket returns describe raw submission. Neither confirms a wire or terminal result."},
+            {"tx_slots","Only indices below min(tx_count,16) are valid; TX_OVERFLOW means later sends have no individual result."},
+            {"rx_counts","rx_zero, rx_negative and rx_positive count pcap_next_ex returns by sign. rx_last_negative is defined only with rx_negative>0. rx_pcap_errors counts PCAP_ERROR (-1)."}
+        };
+    }
     const auto text=metadata.dump();
     if (text.size()>UINT32_MAX) throw std::runtime_error("timing trace header too large");
     header.metadata_bytes=static_cast<uint32_t>(text.size());
@@ -89,7 +131,9 @@ void TimingTrace::write(bool high_resolution_timer, const json& shutdown_record,
         throw std::system_error(GetLastError(),std::system_category(),"creating new timing trace");
     if (GetFileType(file.handle)!=FILE_TYPE_DISK) throw std::runtime_error("timing trace requires a regular file");
     file.put(&header,sizeof(header)); file.put(text.data(),text.size());
-    file.put(rows_.data(),used_*sizeof(TraceStep)); file.put("DONE",4);
+    if (with_soem) file.put(soem_rows_.data(),used_*sizeof(SoemTraceStep));
+    else file.put(rows_.data(),used_*sizeof(TraceStep));
+    file.put("DONE",4);
     if (!FlushFileBuffers(file.handle)) throw std::system_error(GetLastError(),std::system_category(),"flushing timing trace");
 }
 } // namespace viewer

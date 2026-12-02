@@ -195,6 +195,7 @@ struct SdoReply {
 using SdoKey = std::tuple<uint16_t,uint16_t,uint8_t>;
 struct SimBus {
     bool opened = false, request_op = false, corrupt_mapping = false, corrupt_readback = false;
+    ecx_portt* port=nullptr;
     int wkc = 2, reads = 0, receives = 0, expected_receive_us = 420, ao_count = 1;
     bool fail_watchdog_read = false;
     bool reject_send = false, fail_receive = false;
@@ -236,7 +237,7 @@ json config_for(json rows) {
 }
 
 extern "C" {
-int ecx_init(ecx_contextt*, const char*) { sim.opened = true; return 1; }
+int ecx_init(ecx_contextt* ctx, const char*) { sim.port=ctx->port; sim.opened = true; return 1; }
 void ecx_close(ecx_contextt*) { sim.opened = false; }
 int ecx_config_init(ecx_contextt* ctx,uint8) {
     *ctx->slavecount = 1 + sim.ao_count;
@@ -265,7 +266,8 @@ int ecx_writestate(ecx_contextt* ctx,uint16) {
     return *ctx->slavecount;
 }
 uint16 ecx_statecheck(ecx_contextt*,uint16,uint16,int) { return sim.state; }
-int ecx_FPRD(ecx_portt*,uint16 pos,uint16 addr,uint16 size,void* data,int) {
+int ecx_FPRD(ecx_portt* port,uint16 pos,uint16 addr,uint16 size,void* data,int) {
+    expect(!port->pdo_trace,"fixed register read inherited ordinary PDO tracing");
     ++sim.reads;
     if (const auto reply = sim.read_wkc.find({pos,addr}); reply != sim.read_wkc.end())
         return reply->second;
@@ -350,11 +352,17 @@ boolean ecx_configdc(ecx_contextt*) { return TRUE; }
 void ecx_dcsync01(ecx_contextt*,uint16,boolean,uint32,uint32,int32) {}
 void ecx_dcsync0(ecx_contextt*,uint16,boolean,uint32,int32) {}
 int ecx_send_processdata(ecx_contextt* ctx) {
+    if (auto* raw=ctx->port->pdo_trace) {
+        raw->flags|=SOEM_PDO_TRACE_ACTIVE;
+        ++raw->tx_count;
+        raw->tx_result[0]=-1; // Independent of this model's outer SOEM return.
+    }
     if (sim.reject_send) return 0;
     std::memcpy(sim.last_frame.data(),ctx->slavelist[2].outputs,8);
     return 1;
 }
-int ecx_receive_processdata(ecx_contextt*,int timeout) {
+int ecx_receive_processdata(ecx_contextt* ctx,int timeout) {
+    if (auto* raw=ctx->port->pdo_trace) ++raw->rx_zero;
     if (sim.fail_receive) throw std::runtime_error("test receive fault");
     expect(timeout == sim.expected_receive_us,"lost configured receive timeout");
     ++sim.receives;
@@ -409,18 +417,21 @@ void hardware_tests() {
            sim.reads == before, "out-of-budget SDO accessed device");
     expect(hw.management_read(2,0x0814,-1,1,now,now+100000000)["value"] == json::array({0x44}),
            "single ESC access");
-    TraceExchange completed{};
-    const auto& first = hw.exchange({1,2,3,4},&completed);
+    TraceExchange completed{}; soem_pdo_trace_t ordinary{};
+    const auto& first = hw.exchange({1,2,3,4},&completed,&ordinary);
     expect(first.wkc == 2 && !first.zero_ack && first.receive_ns >= first.send_ns, "PDO receipt");
     expect(completed.phases==(send_entered|send_returned|receive_entered|receive_returned) &&
            completed.send_begin_ns==first.send_ns && completed.receive_end_ns==first.receive_ns &&
            completed.send_begin_ns<=completed.send_end_ns && completed.send_end_ns<=completed.receive_begin_ns &&
-           completed.receive_begin_ns<=completed.receive_end_ns && completed.wkc==2 && completed.send_result==1,
+           completed.receive_begin_ns<=completed.receive_end_ns && completed.wkc==2 && completed.send_result==1 &&
+           !sim.port->pdo_trace && ordinary.flags==SOEM_PDO_TRACE_ACTIVE && ordinary.tx_count==1 &&
+           ordinary.tx_result[0]==-1 && ordinary.rx_zero==1,
            "trace did not bracket the real SOEM call sites");
     sim.fail_receive = true;
-    TraceExchange receive_fault{};
-    rejects([&] { hw.exchange(zeros,&receive_fault); });
-    expect(receive_fault.phases==(send_entered|send_returned|receive_entered) && receive_fault.receive_end_ns==0,
+    TraceExchange receive_fault{}; soem_pdo_trace_t partial{};
+    rejects([&] { hw.exchange(zeros,&receive_fault,&partial); });
+    expect(receive_fault.phases==(send_entered|send_returned|receive_entered) && receive_fault.receive_end_ns==0 &&
+           !sim.port->pdo_trace && partial.tx_count==1 && partial.rx_zero==1 && ordinary.tx_count==1,
            "throwing SOEM receive fabricated a return");
     auto evidence = hw.failed_exchange();
     expect(evidence.send_ns > 0 && evidence.receive_ns == 0 && !evidence.wkc,
@@ -430,9 +441,10 @@ void hardware_tests() {
     evidence = hw.failed_exchange();
     expect(!evidence.send_ns && !evidence.receive_ns && !evidence.wkc,"validation failure inherited send evidence");
     sim.reject_send = true;
-    TraceExchange send_fault{};
-    rejects([&] { hw.exchange(zeros,&send_fault); });
-    expect(send_fault.phases==(send_entered|send_returned) && send_fault.send_result==0 && send_fault.receive_begin_ns==0,
+    TraceExchange send_fault{}; soem_pdo_trace_t send_only{};
+    rejects([&] { hw.exchange(zeros,&send_fault,&send_only); });
+    expect(send_fault.phases==(send_entered|send_returned) && send_fault.send_result==0 && send_fault.receive_begin_ns==0 &&
+           !sim.port->pdo_trace && send_only.tx_count==1 && send_only.rx_zero==0,
            "rejected send fabricated a receive");
     sim.reject_send = false;
     expect(!hw.failed_exchange().send_ns && !hw.failed_exchange().wkc,"rejected send reported an on-wire exchange");
@@ -447,7 +459,8 @@ void hardware_tests() {
     expect(hw.exchange(zeros).zero_ack && hw.management_read(2,0x1c32,1,2,now,now+100000000,true)["value"] == 1,
            "zero receipt/maintenance");
     hw.exchange({1,2,3,4});
-    expect(hw.close() && sim.last_frame[0] == dac_raw(-.5) && sim.last_frame[1] == 0 &&
+    expect(hw.close() && ordinary.tx_count==1 && partial.tx_count==1 && send_only.tx_count==1 &&
+           sim.last_frame[0] == dac_raw(-.5) && sim.last_frame[1] == 0 &&
            sim.state == EC_STATE_INIT && !sim.opened, "physical-zero exit sequence");
 }
 

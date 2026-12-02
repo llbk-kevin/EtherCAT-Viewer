@@ -138,11 +138,17 @@ struct FakeBus final : BusDevice {
         setup_errors = arr;
         return result;
     }
-    const CycleData& exchange(const std::vector<double>& drive, TraceExchange* times=nullptr) override {
+    const CycleData& exchange(const std::vector<double>& drive, TraceExchange* times=nullptr,
+                              soem_pdo_trace_t* raw=nullptr) override {
         failed={};
         trace.drives.push_back(drive.at(0)); int wkc = 3;
         if (!trace.replies.empty()) { wkc = trace.replies.front(); trace.replies.pop_front(); }
         if (wkc == -999) throw std::runtime_error("model exchange error");
+        if (raw) {
+            raw->flags|=SOEM_PDO_TRACE_ACTIVE;
+            ++raw->tx_count;
+            raw->tx_result[0]=wkc==-998 ? -1 : 0;
+        }
         cycle.send_ns = std::max(port.now,trace.last_send+20); trace.last_send=cycle.send_ns;
         if (times) {
             times->send_begin_ns=cycle.send_ns; times->send_end_ns=cycle.send_ns+2; times->send_result=1;
@@ -758,10 +764,11 @@ void test_trace_phase_boundaries() {
     f.port.throw_on_offer=false; f.engine.shutdown("engine_error");
 
     Fixture bad; bad.open(); bad.port.now+=ms; bad.hw.replies={-998,3};
-    TraceStep lost{};
-    bad.engine.step(&lost);
+    TraceStep lost{}; soem_pdo_trace_t raw{};
+    bad.engine.step(&lost,&raw);
     expect((lost.phases&ordinary_exchange_error) && (lost.exchange.phases&receive_entered) &&
-           !(lost.exchange.phases&receive_returned) && lost.exchange.wkc==0 && bad.port.latest.safety_wkc==3,
+           !(lost.exchange.phases&receive_returned) && lost.exchange.wkc==0 && bad.port.latest.safety_wkc==3 &&
+           raw.flags==SOEM_PDO_TRACE_ACTIVE && raw.tx_count==1 && raw.tx_result[0]==-1,
            "later protective transfer overwrote a failed ordinary exchange");
 }
 
@@ -769,11 +776,11 @@ void test_trace_file_and_limits() {
     namespace fs=std::filesystem;
     auto folder=fs::temp_directory_path()/(L"EtherCAT 时序 "+std::to_wstring(monotonic_ns()));
     expect(fs::create_directory(folder),"test trace directory already exists");
-    auto path=folder/L"模型 trace.ecvt", race=folder/L"existing result.ecvt";
+    auto path=folder/L"模型 trace.ecvt", race=folder/L"existing result.ecvt", v2=folder/L"句柄 trace.ecvt";
     struct Clean {
-        fs::path path,race,folder;
-        ~Clean(){ std::error_code ec; fs::remove(path,ec); fs::remove(race,ec); fs::remove(folder,ec); }
-    } clean{path,race,folder};
+        fs::path path,race,v2,folder;
+        ~Clean(){ std::error_code ec; fs::remove(path,ec); fs::remove(race,ec); fs::remove(v2,ec); fs::remove(folder,ec); }
+    } clean{path,race,v2,folder};
     const Scope scope{"运行","总线","首次连接"};
     Fixture off; off.open(); off.engine.shutdown("requested");
     expect(!fs::exists(path),"disabled trace wrote a file");
@@ -783,8 +790,9 @@ void test_trace_file_and_limits() {
         expect(rejected,"invalid trace capacity accepted");
     }
     TimingTrace trace(path,2,scope);
-    trace.begin_step()->phases=step_entered|step_threw|step_finished;
-    expect(trace.begin_step()->step_id==2 && !trace.begin_step() && !trace.begin_step(),"trace overran its fixed rows");
+    auto legacy=trace.begin_step(); expect(!legacy.soem,"legacy trace exposed a raw SOEM record");
+    legacy.step->phases=step_entered|step_threw|step_finished;
+    expect(trace.begin_step().step->step_id==2 && !trace.begin_step().step && !trace.begin_step().step,"trace overran its fixed rows");
     expect(!fs::exists(path),"trace wrote before explicit terminal export");
     json shutdown;
     bool device_destroyed=false;
@@ -818,7 +826,7 @@ void test_trace_file_and_limits() {
            metadata.at("shutdown").at("was_online")==true && metadata.at("shutdown").at("zero_requested")==true &&
            metadata.at("shutdown").at("zero_acknowledged").is_null() && metadata.at("shutdown").at("protection").is_null() &&
            metadata.at("shutdown").at("control_event_queued")==false &&
-           metadata.at("fields").size()==34 && metadata.at("spin_tail_us")==400 &&
+           !metadata.contains("soem_trace") && metadata.at("fields").size()==34 && metadata.at("spin_tail_us")==400 &&
            metadata.at("spin_priority_poll_ns")==spin_priority_poll_ns &&
            metadata.at("phase_bits").at(18)=="hybrid_wait" && metadata.at("phase_bits").at(24)=="timer_before_tail",
            "incomplete or ambiguous trace export");
@@ -830,6 +838,36 @@ void test_trace_file_and_limits() {
     rejected=false; try { competing.write(false,obj,0); } catch(const std::system_error&) { rejected=true; }
     std::ifstream old(race,std::ios::binary); std::string content; old>>content;
     expect(rejected && content=="previous","trace export overwrote a newly created file");
+
+    expect(parse_soem_trace(L"1",true) && !parse_soem_trace(L"0",false),"SOEM trace CLI rejected valid flags");
+    for (auto value : {L"1",L"",L"2",L"-1",L"01"}) {
+        rejected=false;
+        try { parse_soem_trace(value,std::wstring_view(value)!=L"1"); } catch(const std::invalid_argument&) { rejected=true; }
+        expect(rejected,"SOEM trace enabled without a timing file or accepted a malformed flag");
+    }
+    TimingTrace enhanced(v2,2,scope,true);
+    auto idle=enhanced.begin_step(), observed=enhanced.begin_step(), dropped=enhanced.begin_step();
+    expect(idle.soem && observed.soem && !idle.soem->flags && !observed.soem->tx_count &&
+           !dropped.step && !dropped.soem,"SOEM records were not fresh, bounded and paired with individual steps");
+    observed.step->cycle_seq=11; observed.step->exchange.send_result=1;
+    observed.soem->flags=SOEM_PDO_TRACE_ACTIVE|SOEM_PDO_TRACE_TX_OVERFLOW;
+    observed.soem->tx_count=17; observed.soem->tx_result[15]=-1; observed.soem->tx_index[15]=4;
+    enhanced.write(true,shutdown,0);
+    std::ifstream input2(v2,std::ios::binary); TraceHeader h2{};
+    input2.read(reinterpret_cast<char*>(&h2),sizeof(h2));
+    expect(h2.version==2 && h2.row_bytes==480 && h2.header_bytes==48 && h2.rows==2 &&
+           h2.dropped_steps==1 && h2.first_dropped_step==3,"raw SOEM trace did not identify its version/stride or loss");
+    std::string text2(h2.metadata_bytes,'\0'); input2.read(text2.data(),text2.size());
+    const auto meta=json::parse(text2);
+    std::array<SoemTraceStep,2> stored{}; input2.read(reinterpret_cast<char*>(stored.data()),sizeof(stored));
+    input2.read(footer,sizeof(footer));
+    expect(input2.good() && !std::memcmp(footer,"DONE",4) && input2.peek()==std::char_traits<char>::eof() &&
+           meta.at("row_struct")=="<32s32s32s21QII4QiiII4Q10IiHH16i16B" && meta.at("soem_trace").at("qpc_frequency_hz")>0 &&
+           meta.at("fields").at(34)=="soem_last_match_qpc" && meta.at("fields").back()=="soem_tx_index_15" &&
+           stored[0].step.step_id==1 && !stored[0].soem.flags && stored[1].step.cycle_seq==11 &&
+           stored[1].step.exchange.send_result==1 && stored[1].soem.flags==(SOEM_PDO_TRACE_ACTIVE|SOEM_PDO_TRACE_TX_OVERFLOW) &&
+           stored[1].soem.tx_count==17 && stored[1].soem.tx_result[15]==-1 && stored[1].soem.tx_index[15]==4,
+           "ECVT v2 lost layout, raw submission evidence or distinction between inactive and overflowed records");
 }
 
 void test_setup_access_evidence() {

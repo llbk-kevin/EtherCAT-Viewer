@@ -10,6 +10,8 @@ P0/P1 对照版本使用 MIT 许可的 PySOEM 1.1.13；其 Windows wheel 静态�
 
 原生内核仍从上述固定源码包构建 SOEM，源码中的子模块快照为 `f8cb60b05f74e2329e2153640948bb2cef882449`。下载校验、工具链及局部修复清单见 [原生依赖锁定文件](viewer/native/dependencies.json)。不使用 SOEM 2.0，也不以系统中另外安装的 SOEM 版本替换该快照。
 
+本项目在该固定版本的 Windows `nicdrv.c`、`nicdrv.h` 上应用[局部旁路诊断补丁](viewer/native/patches/soem-win32-pdo-trace.patch)，公共观测布局见 [C 绑定头](viewer/native/patches/soem_pdo_trace.h)。补丁观察普通 PDO 的 Npcap 调用及匹配结果，默认关闭，不修改收发算法和超时。原始归档哈希不变，补丁、绑定头及两个目标文件应用前后字节分别锁定；单文件构建将原始源码、补丁、绑定头和原许可证一并保存于运行资源的 `licenses/SOEM/`。这些资料对应包内 SOEM 组件，完整应用源码以本仓库对应提交为准。
+
 原生控制管道使用 nlohmann/json 3.11.3，遵循 MIT 许可证。[上游源码与发行](https://github.com/nlohmann/json/releases/tag/v3.11.3) · [完整许可](licenses/nlohmann-json-LICENSE.MIT)。构建脚本分别校验单头文件与许可文本的 SHA-256；它们用于低频控制消息，不在每个 PDO 周期构造 JSON 样本。
 
 ## 二、网页和打包依赖

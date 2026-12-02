@@ -1,10 +1,13 @@
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 from textwrap import dedent
 from types import SimpleNamespace
@@ -12,6 +15,7 @@ import unittest
 from unittest.mock import patch
 
 from viewer.native import paths
+from viewer.native import build as native_build
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -101,6 +105,59 @@ class Archive:
         return self.toc[name]
 
 
+class SoemPatchTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("git"), "The SOEM build applies its fixed patch with Git")
+    def test_soem_patch_verifies_original_diff_binding_and_result_bytes(self):
+        original, updated = b"same\nbefore\n", b"same\nafter\n"
+        member = "soem/oshw/win32/nicdrv.c"
+        diff = (f"diff --git a/{member} b/{member}\n--- a/{member}\n+++ b/{member}\n"
+                "@@ -1,2 +1,2 @@\n same\n-before\n+after\n").encode("ascii")
+        header = b"#define SOEM_PDO_TRACE 1\n"
+        tar = io.BytesIO()
+        with tarfile.open(fileobj=tar, mode="w:gz") as package:
+            item = tarfile.TarInfo(f"source/{member}")
+            item.size = len(original)
+            package.addfile(item, io.BytesIO(original))
+
+        def sha(data):
+            return hashlib.sha256(data).hexdigest()
+
+        with tempfile.TemporaryDirectory(prefix="SOEM 补丁") as temp:
+            patches = Path(temp)
+            (patches / "pdo.patch").write_bytes(diff)
+            (patches / "pdo.h").write_bytes(header)
+            locked = {"file": "pdo.patch", "sha256": sha(diff), "headers": {"pdo.h": sha(header)},
+                      "files": {member: {"before_sha256": sha(original), "after_sha256": sha(updated)}}}
+
+            def apply():
+                with tarfile.open(fileobj=io.BytesIO(tar.getvalue()), mode="r:gz") as package:
+                    return native_build.soem_patch_outputs(package, "source", {"local_patches": [locked]}, patches)
+
+            expected = {f"source/{member}": updated, "soem-patch-headers/pdo.h": header}
+            self.assertEqual(apply(), expected)
+            self.assertEqual(apply(), expected)
+            checkout = patches / "checkout"
+            git_env = {name: value for name, value in os.environ.items() if not name.upper().startswith("GIT_")}
+            subprocess.run(["git", "init", "--quiet", str(checkout)], check=True, env=git_env)
+            with patch.object(tempfile, "tempdir", str(checkout)):
+                self.assertEqual(apply(), expected)
+            for name, data in (("pdo.patch", diff), ("pdo.h", header)):
+                with self.subTest(name=name):
+                    (patches / name).write_bytes(data + b"tampered\n")
+                    with self.assertRaisesRegex(ValueError, "SHA-256"):
+                        apply()
+                    (patches / name).write_bytes(data)
+            for key, message in (("before_sha256", "应用前"), ("after_sha256", "应用后")):
+                with self.subTest(key=key), patch.dict(locked["files"][member], {key: sha(b"unexpected")}):
+                    with self.assertRaisesRegex(ValueError, message):
+                        apply()
+            extra = diff + (b"diff --git a/unlocked.c b/unlocked.c\nnew file mode 100644\n"
+                            b"--- /dev/null\n+++ b/unlocked.c\n@@ -0,0 +1 @@\n+extra\n")
+            (patches / "pdo.patch").write_bytes(extra)
+            with patch.dict(locked, {"sha256": sha(extra)}), self.assertRaisesRegex(ValueError, "修改的文件"):
+                apply()
+
+
 class NativePackageTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="内核 打包")
@@ -109,8 +166,13 @@ class NativePackageTests(unittest.TestCase):
         self.native = self.root / "build/native"
         self.stage = self.root / "stage"
         soem, license_text = b"snapshot", b"license\n"
+        soem_diff, soem_header = b"fixed SOEM patch\n", b"fixed SOEM binding\n"
         lock = {
-            "soem": {"file": "source.tar.gz", "sha256": hashlib.sha256(soem).hexdigest()},
+            "soem": {
+                "file": "source.tar.gz", "sha256": hashlib.sha256(soem).hexdigest(),
+                "local_patches": [{"file": "pdo.patch", "sha256": hashlib.sha256(soem_diff).hexdigest(),
+                                   "headers": {"pdo.h": hashlib.sha256(soem_header).hexdigest()}, "files": {}}],
+            },
             "json_license": {"sha256": hashlib.sha256(license_text).hexdigest()},
         }
         for name, data in {
@@ -119,6 +181,9 @@ class NativePackageTests(unittest.TestCase):
             "viewer/native/build.py": b"# build",
             "viewer/native/src/ipc.cpp": b"// ipc",
             "viewer/native/include/ipc.hpp": b"// abi",
+            "viewer/native/patches/pdo.patch": soem_diff,
+            "viewer/native/patches/pdo.h": soem_header,
+            "viewer/native/tests/test_soem_pdo_trace.c": b"// fake pcap",
             "build/native/Release/ethercat-core.exe": b"native executable",
             "build/native/Release/viewer-atomic.dll": b"atomic dll",
             "build/native/_deps/nlohmann/LICENSE.MIT": license_text,
@@ -141,10 +206,15 @@ class NativePackageTests(unittest.TestCase):
         self.assertEqual(expected["source_sha256"]["viewer/native/src/ipc.cpp"],
                          hashlib.sha256(b"// ipc").hexdigest())
         self.assertEqual(files["licenses/SOEM/source.tar.gz"], b"snapshot")
+        for name in ("pdo.patch", "pdo.h"):
+            self.assertEqual(expected["source_sha256"][f"viewer/native/patches/{name}"],
+                             hashlib.sha256(files[f"licenses/SOEM/patches/{name}"]).hexdigest())
+        self.assertIn("viewer/native/tests/test_soem_pdo_trace.c", expected["source_sha256"])
         self.assertIn("licenses/nlohmann-json-LICENSE.MIT", files)
         build.verify_embedded(Archive(files), expected)
         for key in (build.MANIFEST, "viewer/native/ethercat-core.exe", "viewer/native/viewer-atomic.dll",
-                    "licenses/GPL-2.0.txt", "licenses/nlohmann-json-LICENSE.MIT"):
+                    "licenses/GPL-2.0.txt", "licenses/nlohmann-json-LICENSE.MIT", "licenses/SOEM/patches/pdo.patch",
+                    "licenses/SOEM/patches/pdo.h"):
             with self.subTest(key=key):
                 with self.assertRaises(ValueError):
                     build.verify_embedded(Archive({k: v for k, v in files.items() if k != key}), expected)
@@ -175,6 +245,14 @@ class NativePackageTests(unittest.TestCase):
     def test_locked_license_mismatch_blocks_staging(self):
         (self.native / "_deps/nlohmann/LICENSE.MIT").write_bytes(b"unknown license")
         with self.assertRaisesRegex(ValueError, "哈希"):
+            self.contents()
+
+    def test_locked_soem_patch_change_blocks_staging(self):
+        (self.root / "viewer/native/patches/pdo.h").write_bytes(b"tampered binding")
+        with self.assertRaisesRegex(ValueError, "哈希"):
+            self.contents()
+        self.sources = build.source_hashes(self.root)
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
             self.contents()
 
     @unittest.skipUnless(sys.platform == "win32", "Windows package build lock")

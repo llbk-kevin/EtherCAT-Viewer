@@ -416,12 +416,12 @@ struct Engine::Impl : StatusFields {
     json safety_exchange(const char* kind, bool track = true);
     void handle(const Frame& f, uint64_t now);
     void execute(const Key&, const json& command, uint64_t now);
-    void cycle(uint64_t now, TraceStep* trace);
+    void cycle(uint64_t now, TraceStep* trace, soem_pdo_trace_t* soem_trace);
     void encode_channels(const CycleData* data, bool ok);
     void read_one(Read& job, uint64_t deadline, bool maintenance);
     void manage(uint64_t now);
     json maintenance(const json& args, uint64_t deadline);
-    uint64_t step(TraceStep* trace);
+    uint64_t step(TraceStep* trace, soem_pdo_trace_t* soem_trace);
 };
 
 json StatusSnapshot::render() const {
@@ -1202,7 +1202,7 @@ void Engine::Impl::encode_channels(const CycleData* data, bool ok) {
     }
 }
 
-void Engine::Impl::cycle(uint64_t now, TraceStep* trace) {
+void Engine::Impl::cycle(uint64_t now, TraceStep* trace, soem_pdo_trace_t* soem_trace) {
     last = {}; last.cycle_seq = ++seq; last.scheduled_seq = ++scheduled; last.missed_slots = missed;
     last.period_ns = period; last.planned_ns = next;
     if (trace) {
@@ -1224,7 +1224,7 @@ void Engine::Impl::cycle(uint64_t now, TraceStep* trace) {
     const CycleData* data = nullptr;
     std::string exception;
     try {
-        data = &bus->exchange(control.drives(),trace ? &trace->exchange : nullptr);
+        data = &bus->exchange(control.drives(),trace ? &trace->exchange : nullptr,soem_trace);
         last.wkc = data->wkc; last.flags |= sample_wkc_present;
         last.send_ns = data->send_ns; last.receive_ns = data->receive_ns;
         if (data->dc_enabled && data->wkc==expected) { last.flags |= sample_dc_present; last.dc_time_ns = data->dc_time_ns; }
@@ -1543,7 +1543,7 @@ void Engine::Impl::shutdown(std::string cause) {
     shutdown_data["control_event_queued"]=queued;
 }
 
-uint64_t Engine::Impl::step(TraceStep* trace) {
+uint64_t Engine::Impl::step(TraceStep* trace, soem_pdo_trace_t* soem_trace) {
     if (stopped) return 0;
     auto now = clock();
     if (trace) { trace->step_enter_ns=now; trace->phases|=step_entered; }
@@ -1606,7 +1606,7 @@ uint64_t Engine::Impl::step(TraceStep* trace) {
             observation.observe(2,now);
             good_since = 0;
         }
-        cycle(now,trace);
+        cycle(now,trace,soem_trace);
     }
     now = clock();
     if (interrupted()) return now;
@@ -1655,11 +1655,11 @@ Engine::Engine(Scope scope, EnginePort& port, size_t slot_bytes, DeviceFactory f
 Engine::~Engine() {
     if (!impl_->stopped) try { impl_->shutdown("engine_exit"); } catch (...) {}
 }
-uint64_t Engine::step(TraceStep* trace) {
-    if (!trace) return impl_->step(nullptr);
+uint64_t Engine::step(TraceStep* trace, soem_pdo_trace_t* soem_trace) {
+    if (!trace) return impl_->step(nullptr,nullptr);
     trace->entry_epoch=impl_->current_trace_epoch;
     try {
-        trace->next_wake_ns=impl_->step(trace);
+        trace->next_wake_ns=impl_->step(trace,soem_trace);
         trace->phases|=step_returned;
     } catch (...) {
         trace->end_epoch=impl_->current_trace_epoch; trace->step_exit_ns=impl_->clock();

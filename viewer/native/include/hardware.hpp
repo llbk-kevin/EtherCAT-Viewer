@@ -2,6 +2,7 @@
 
 #include "json.hpp"
 #include "module_codec.hpp"
+#include "soem_pdo_trace.h"
 #include <functional>
 #include <memory>
 #include <optional>
@@ -34,7 +35,8 @@ public:
     virtual ~BusDevice() = default;
     virtual json scan() = 0;
     virtual void configure(const json&, const std::vector<double>&, const std::vector<double>&) = 0;
-    virtual const CycleData& exchange(const std::vector<double>& drive, TraceExchange* trace = nullptr) = 0;
+    virtual const CycleData& exchange(const std::vector<double>& drive, TraceExchange* trace = nullptr,
+                                      soem_pdo_trace_t* soem_trace = nullptr) = 0;
     // On the owner thread, collect immediately after an exception and before
     // any subsequent exchange, including protection or close.
     virtual ExchangeEvidence failed_exchange() const noexcept { return {}; }
@@ -62,7 +64,8 @@ public:
     json scan() override;
     void configure(const json& bus_config, const std::vector<double>& zero_drive,
                    const std::vector<double>& bus_failure_drive) override;
-    const CycleData& exchange(const std::vector<double>& drive, TraceExchange* trace = nullptr) override;
+    const CycleData& exchange(const std::vector<double>& drive, TraceExchange* trace = nullptr,
+                              soem_pdo_trace_t* soem_trace = nullptr) override;
     ExchangeEvidence failed_exchange() const noexcept override;
     void set_timing(uint64_t period_ns, int receive_timeout_us) override;
     void request_counter(const std::string& channel_id, int64_t value) override;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ipc.hpp"
+#include "soem_pdo_trace.h"
 #include <filesystem>
 #include <stdexcept>
 #include <string_view>
@@ -41,6 +42,18 @@ struct TraceStep {
 static_assert(std::is_trivially_copyable_v<TraceStep> && sizeof(TraceExchange)==48 && sizeof(TraceStep)==320);
 static_assert(offsetof(TraceStep,step_id)==96 && offsetof(TraceStep,phases)==264 && offsetof(TraceStep,exchange)==272);
 
+struct SoemTraceStep {
+    TraceStep step;
+    soem_pdo_trace_t soem{};
+};
+static_assert(std::is_trivially_copyable_v<SoemTraceStep> && sizeof(SoemTraceStep)==480);
+static_assert(offsetof(SoemTraceStep,soem)==320);
+
+struct TraceSlot {
+    TraceStep* step=nullptr;
+    soem_pdo_trace_t* soem=nullptr;
+};
+
 struct TraceHeader {
     char magic[4]={'E','C','V','T'};
     uint16_t version=1, header_bytes=48;
@@ -52,14 +65,16 @@ static_assert(std::is_trivially_copyable_v<TraceHeader> && sizeof(TraceHeader)==
 class TimingTrace {
 public:
     static constexpr size_t default_capacity=65536, max_capacity=131072;
-    TimingTrace(const std::filesystem::path& target, size_t capacity, Scope initial_scope);
-    TraceStep* begin_step() noexcept;
+    TimingTrace(const std::filesystem::path& target, size_t capacity, Scope initial_scope, bool soem_trace=false);
+    TraceSlot begin_step() noexcept;
     // Called after zero/INIT, bounded control drain and pipe close.
     void write(bool high_resolution_timer, const json& shutdown_record, int exit_code, uint32_t spin_tail_us=0) const;
 private:
     std::filesystem::path target_;
     Scope initial_;
     std::vector<TraceStep> rows_;
+    std::vector<SoemTraceStep> soem_rows_;
+    uint64_t qpc_hz_=0;
     size_t used_=0;
     uint64_t dropped_=0;
 };
@@ -67,6 +82,7 @@ private:
 constexpr uint32_t max_spin_tail_us=900;
 constexpr uint64_t spin_priority_poll_ns=25'000;
 uint32_t parse_spin_tail_us(std::wstring_view value);
+bool parse_soem_trace(std::wstring_view value, bool timing_trace);
 
 // set_timer takes a negative relative due time in 100 ns units. A wait return
 // always timestamps the OS wait itself, including when a spin follows it.
