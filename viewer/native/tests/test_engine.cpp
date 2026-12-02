@@ -592,6 +592,124 @@ void test_partial_exchange_evidence() {
            "input parse failure changed observed ordinary or safety PDO evidence");
 }
 
+struct WaitModel {
+    uint64_t now=ms, wake=ms, advance=25'000, interrupt_at=UINT64_MAX, priority_cost=0;
+    int64_t due=0;
+    unsigned waits=0, polls=0, pauses=0;
+    bool arm_ok=true, wait_ok_result=true;
+    TraceStep row{};
+    void run(uint64_t target, uint32_t tail_us, bool tracing=true) {
+        wait_for_pdo_ns(target,tail_us,tracing ? &row : nullptr,[&]{return now;},
+            [&](int64_t relative){due=relative; return arm_ok;},
+            [&]{++waits; now=wake; return wait_ok_result;},
+            [&](uint64_t t){++polls; now+=priority_cost; return t>=interrupt_at;},
+            [&]{expect(++pauses<100,"unbounded spin in virtual time"); now+=advance;});
+    }
+};
+
+void test_hybrid_wait() {
+    expect(parse_spin_tail_us(L"0")==0 && parse_spin_tail_us(L"400")==400 && parse_spin_tail_us(L"900")==900,
+           "valid CLI spin tail rejected");
+    for (auto invalid : {L"",L"-1",L"+4",L"1.5",L" 4",L"901",L"42949672960"}) {
+        bool rejected=false;
+        try { parse_spin_tail_us(invalid); } catch (const std::invalid_argument&) { rejected=true; }
+        expect(rejected,"invalid CLI spin tail accepted");
+    }
+    const uint64_t target=2*ms;
+    WaitModel off; off.wake=target+100; off.run(target,0);
+    expect(off.due==-10'000 && off.waits==1 && off.polls==0 && off.pauses==0 &&
+           off.row.wait_return_ns==off.wake && !(off.row.phases&hybrid_wait),"zero changed the original timer wait");
+    WaitModel largest; largest.now=0; largest.wake=UINT64_MAX; largest.run(UINT64_MAX,0);
+    expect(largest.due==-184'467'440'737'095'517LL,"largest timer interval wrapped during rounding");
+    WaitModel exact; exact.now=0; exact.wake=UINT64_MAX-15; exact.run(exact.wake,0);
+    expect(exact.due==-184'467'440'737'095'516LL,"exact 100 ns multiple received an extra timer tick");
+    WaitModel early; early.wake=target-200'000; early.run(target,400);
+    expect(early.due==-6'000 && early.waits==1 && early.pauses==8 && early.now==target &&
+           early.row.wait_return_ns==early.wake && (early.row.phases&early_timer) &&
+           (early.row.phases&spin_completed) && !(early.row.phases&spin_only),"early timer and subsequent spin were conflated");
+    WaitModel direct; direct.now=target-400'000; direct.run(target,400);
+    expect(direct.waits==0 && direct.pauses==16 && !direct.row.wait_return_ns && (direct.row.phases&spin_only) &&
+           (direct.row.phases&spin_entered) && (direct.row.phases&spin_completed) &&
+           !(direct.row.phases&(wait_bypassed|wait_returned|early_timer)),"direct spin recorded a fictitious kernel wait");
+    WaitModel late; late.wake=target+1234; late.run(target,400);
+    expect(late.pauses==0 && late.row.wait_return_ns==late.wake && !(late.row.phases&spin_entered),
+           "an overdue wake intentionally spun");
+    WaitModel past; past.now=target; past.run(target,400);
+    expect(past.row.phases==(wait_checked|hybrid_wait|wait_bypassed) && !past.waits && !past.pauses,
+           "past target armed a timer or spun");
+    WaitModel crossed; crossed.now=target-100; crossed.priority_cost=200; crossed.run(target,400);
+    expect(crossed.now>target && crossed.polls==1 && !crossed.waits && !crossed.pauses &&
+           crossed.row.phases==(wait_checked|hybrid_wait|wait_bypassed),
+           "deadline crossed during the priority check did not record a bypass");
+    WaitModel too_early; too_early.wake=target-400'001; too_early.run(target,400);
+    expect(too_early.waits==1 && !too_early.pauses && (too_early.row.phases&timer_before_tail) &&
+           !(too_early.row.phases&spin_entered),"unexpectedly early timer wake exceeded the spin budget");
+    WaitModel before; before.interrupt_at=before.now; before.run(target,400);
+    expect(!before.waits && !before.pauses && (before.row.phases&wait_priority_abort),"urgent work slept before the timer");
+    WaitModel pending; pending.wake=target-200'000; pending.interrupt_at=pending.wake; pending.run(target,400);
+    expect(pending.waits==1 && !pending.pauses && (pending.row.phases&wait_priority_abort),"pending priority work entered spin");
+    WaitModel preempted; preempted.now=target-100'000; preempted.advance=3*ms; preempted.run(target,400,false);
+    expect(preempted.pauses==1 && preempted.now>target && preempted.polls==2,"overslept spin repeated an expired slot");
+    for (bool fail_arm : {false,true}) {
+        WaitModel failed; failed.arm_ok=!fail_arm; failed.wait_ok_result=false;
+        bool threw=false;
+        try { failed.run(target,400); } catch (const std::runtime_error&) { threw=true; }
+        expect(threw && !failed.pauses && !(failed.row.phases&spin_entered) &&
+               bool(failed.row.phases&wait_returned)==!fail_arm,"timer failure continued into a spin");
+    }
+}
+
+void test_hybrid_wait_owner_boundaries() {
+    Fixture idle;
+    expect(!idle.engine.is_pdo_deadline(idle.engine.step()),"offline health poll used hybrid wait");
+    idle.port.delay_rotated_hello=true;
+    idle.send(idle.make("configure",{{"config",configuration()}}));
+    idle.send(idle.make("connect",{{"interface","adapter"}}));
+    expect(!idle.engine.is_pdo_deadline(idle.engine.step()),"pending handshake used hybrid wait");
+
+    Fixture slower;
+    auto config=configuration(); config["hardware"]["period_ms"]=5; slower.open(config);
+    auto next=slower.engine.step();
+    unsigned polls=0, pdos=0;
+    for (int i=0;i<6;++i) {
+        const auto seq=slower.port.latest.cycle_seq;
+        const bool due=slower.engine.is_pdo_deadline(next);
+        slower.port.now=slower.port.heartbeat=next;
+        auto wake=slower.engine.step();
+        expect(due==(slower.port.latest.cycle_seq==seq+1),"health-only poll selected a PDO spin");
+        if (due) ++pdos; else ++polls;
+        next=wake;
+    }
+    expect(pdos && polls,"model did not exercise both health polls and PDO targets");
+
+    for (auto interrupt : {"zero","stop","parent","lease"}) {
+        Fixture f; f.open(); f.arm();
+        f.send(f.make("set_output",{{"channel_id","AO"},{"voltage",1}})); f.tick();
+        expect(f.hw.drives.back()==1,"priority test did not start from a nonzero output");
+        const auto target=f.engine.step(); const auto seq=f.port.latest.cycle_seq;
+        expect(f.engine.is_pdo_deadline(target),"1 ms PDO deadline missing");
+        f.port.now=target-250'000;
+        unsigned pauses=0; TraceStep row{};
+        wait_for_pdo_ns(target,400,&row,[&]{return f.port.now;},[](int64_t){return false;},[]{return false;},
+            [&](uint64_t now){return f.engine.wait_priority_requested(now);},[&]{
+                f.port.now+=5'000; ++pauses;
+                if (std::string_view(interrupt)=="zero") f.port.urgent=1;
+                else if (std::string_view(interrupt)=="stop") f.port.stop=true;
+                else if (std::string_view(interrupt)=="parent") f.port.alive=false;
+                else f.port.heartbeat=0;
+            });
+        expect(pauses==spin_priority_poll_ns/5000 && f.port.now<target && (row.phases&wait_priority_abort) &&
+               (row.phases&spin_entered) && !(row.phases&spin_completed) && !f.port.urgent_ack &&
+               f.port.latest.cycle_seq==seq,"spin delayed priority work, acknowledged it itself or sent an early PDO");
+        const auto wake=f.engine.step();
+        if (std::string_view(interrupt)=="zero")
+            expect(wake && f.port.urgent_ack==1 && f.hw.drives.back()==0 && f.port.latest.cycle_seq==seq+1,
+                   "engine did not perform the preempting zero");
+        else expect(!wake && !f.hw.closes.empty() && f.hw.closes.back() && f.engine.shutdown_record().at("zero_acknowledged")==true,
+                    "preempting shutdown did not release the bus");
+    }
+}
+
 void test_trace_phase_boundaries() {
     Fixture f;
     f.send(f.make("configure",{{"config",configuration()}}));
@@ -684,7 +802,7 @@ void test_trace_file_and_limits() {
         expect(!device_destroyed && !fs::exists(path),"trace was exported before device destruction");
     }
     expect(device_destroyed && !fs::exists(path),"device still owned when terminal export started");
-    trace.write(false,shutdown,1);
+    trace.write(false,shutdown,1,400);
     std::ifstream input(path,std::ios::binary);
     TraceHeader header{}; input.read(reinterpret_cast<char*>(&header),sizeof(header));
     expect(!std::memcmp(header.magic,"ECVT",4) && header.version==1 && header.header_bytes==48 && header.row_bytes==320 &&
@@ -700,7 +818,10 @@ void test_trace_file_and_limits() {
            metadata.at("shutdown").at("was_online")==true && metadata.at("shutdown").at("zero_requested")==true &&
            metadata.at("shutdown").at("zero_acknowledged").is_null() && metadata.at("shutdown").at("protection").is_null() &&
            metadata.at("shutdown").at("control_event_queued")==false &&
-           metadata.at("fields").size()==34,"incomplete or ambiguous trace export");
+           metadata.at("fields").size()==34 && metadata.at("spin_tail_us")==400 &&
+           metadata.at("spin_priority_poll_ns")==spin_priority_poll_ns &&
+           metadata.at("phase_bits").at(18)=="hybrid_wait" && metadata.at("phase_bits").at(24)=="timer_before_tail",
+           "incomplete or ambiguous trace export");
     input.close();
     bool rejected=false; try { TimingTrace duplicate(path,1,scope); } catch (const std::invalid_argument&) { rejected=true; }
     expect(rejected,"existing trace accepted at startup");
@@ -968,6 +1089,7 @@ int main(int argc, char* argv[]) {
         test_retry_preserves_unacknowledged_epoch();
         test_web_protection_replaces_a_pending_target();
         test_partial_exchange_evidence();
+        test_hybrid_wait(); test_hybrid_wait_owner_boundaries();
         test_trace_phase_boundaries(); test_trace_file_and_limits();
         test_setup_access_evidence(); test_runtime_access_evidence();
         test_fault_snapshot_order_and_receipts(); test_fault_snapshot_limits();

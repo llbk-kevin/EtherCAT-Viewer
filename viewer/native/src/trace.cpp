@@ -33,6 +33,18 @@ struct File {
 };
 }
 
+uint32_t parse_spin_tail_us(std::wstring_view value) {
+    const char* error="--spin-tail-us requires an unsigned integer from 0 through 900";
+    if (value.empty()) throw std::invalid_argument(error);
+    uint32_t result=0;
+    for (const auto digit : value) {
+        if (digit<L'0' || digit>L'9') throw std::invalid_argument(error);
+        result=result*10+static_cast<unsigned>(digit-L'0');
+        if (result>max_spin_tail_us) throw std::invalid_argument(error);
+    }
+    return result;
+}
+
 TimingTrace::TimingTrace(const fs::path& target, size_t capacity, Scope scope)
     : target_(new_trace_path(target)), initial_(std::move(scope)), rows_(checked_capacity(capacity)) {
     // Touch every committed page before an adapter can be opened.
@@ -48,13 +60,14 @@ TraceStep* TimingTrace::begin_step() noexcept {
     row.step_id=used_;
     return &row;
 }
-void TimingTrace::write(bool high_resolution_timer, const json& shutdown_record, int exit_code) const {
+void TimingTrace::write(bool high_resolution_timer, const json& shutdown_record, int exit_code, uint32_t spin_tail_us) const {
     TraceHeader header;
     header.capacity=rows_.size(); header.rows=used_; header.dropped_steps=dropped_;
     header.first_dropped_step=dropped_ ? used_+1 : 0;
     json metadata={
         {"run_id",initial_.run_id},{"bus_id",initial_.bus_id},{"initial_epoch",initial_.connection_epoch},
         {"clock","QPC_ns"},{"timer",high_resolution_timer?"high_resolution":"fallback"},
+        {"spin_tail_us",spin_tail_us},{"spin_priority_poll_ns",spin_priority_poll_ns},
         {"owner_thread_id",GetCurrentThreadId()},{"shutdown",shutdown_record},{"exit_code",exit_code},
         {"row_struct","<32s32s32s21QII4QiiII"},
         {"fields",{"entry_epoch","pdo_epoch","end_epoch","step_id","cycle_seq","scheduled_seq","period_ns",
@@ -64,7 +77,8 @@ void TimingTrace::write(bool high_resolution_timer, const json& shutdown_record,
             "send_begin_ns","send_end_ns","receive_begin_ns","receive_end_ns","send_result","wkc","exchange_phases","exchange_reserved"}},
         {"phase_bits",{"step_entered","schedule_checked","pdo_attempted","decode_finished","offer_returned","offer_published",
             "tail_checked","step_returned","step_threw","wait_checked","wait_bypassed","timer_set_entered",
-            "timer_set_returned","timer_set_ok","wait_returned","wait_ok","ordinary_exchange_error","step_finished"}},
+            "timer_set_returned","timer_set_ok","wait_returned","wait_ok","ordinary_exchange_error","step_finished",
+            "hybrid_wait","early_timer","spin_only","spin_entered","spin_completed","wait_priority_abort","timer_before_tail"}},
         {"exchange_phase_bits",{"send_entered","send_returned","receive_entered","receive_returned"}}
     };
     const auto text=metadata.dump();

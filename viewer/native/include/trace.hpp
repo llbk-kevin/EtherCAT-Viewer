@@ -3,6 +3,7 @@
 #include "ipc.hpp"
 #include <filesystem>
 #include <stdexcept>
+#include <string_view>
 #include <type_traits>
 
 namespace viewer {
@@ -14,7 +15,9 @@ enum TracePhase : uint32_t {
     offer_returned=1u<<4, offer_published=1u<<5, tail_checked=1u<<6, step_returned=1u<<7,
     step_threw=1u<<8, wait_checked=1u<<9, wait_bypassed=1u<<10, timer_set_entered=1u<<11,
     timer_set_returned=1u<<12, timer_set_ok=1u<<13, wait_returned=1u<<14, wait_ok=1u<<15,
-    ordinary_exchange_error=1u<<16, step_finished=1u<<17
+    ordinary_exchange_error=1u<<16, step_finished=1u<<17,
+    hybrid_wait=1u<<18, early_timer=1u<<19, spin_only=1u<<20, spin_entered=1u<<21,
+    spin_completed=1u<<22, wait_priority_abort=1u<<23, timer_before_tail=1u<<24
 };
 enum ExchangePhase : uint32_t {
     send_entered=1u<<0, send_returned=1u<<1, receive_entered=1u<<2, receive_returned=1u<<3
@@ -52,7 +55,7 @@ public:
     TimingTrace(const std::filesystem::path& target, size_t capacity, Scope initial_scope);
     TraceStep* begin_step() noexcept;
     // Called after zero/INIT, bounded control drain and pipe close.
-    void write(bool high_resolution_timer, const json& shutdown_record, int exit_code) const;
+    void write(bool high_resolution_timer, const json& shutdown_record, int exit_code, uint32_t spin_tail_us=0) const;
 private:
     std::filesystem::path target_;
     Scope initial_;
@@ -61,17 +64,15 @@ private:
     uint64_t dropped_=0;
 };
 
-// set_timer takes a negative relative due time in 100 ns units. The caller
-// supplies the real Win32 operations or deterministic substitutes for tests.
+constexpr uint32_t max_spin_tail_us=900;
+constexpr uint64_t spin_priority_poll_ns=25'000;
+uint32_t parse_spin_tail_us(std::wstring_view value);
+
+// set_timer takes a negative relative due time in 100 ns units. A wait return
+// always timestamps the OS wait itself, including when a spin follows it.
 template<class Clock, class SetTimer, class Wait>
-void wait_until_ns(uint64_t target, TraceStep* row, Clock clock, SetTimer set_timer, Wait wait) {
-    const auto now=clock();
-    if (row) { row->wait_checked_ns=now; row->phases|=wait_checked; }
-    if (target<=now) {
-        if (row) row->phases|=wait_bypassed;
-        return;
-    }
-    const auto due=-static_cast<int64_t>((target-now+99)/100);
+void timer_wait_ns(uint64_t remaining, TraceStep* row, Clock& clock, SetTimer& set_timer, Wait& wait) {
+    const auto due=-static_cast<int64_t>(remaining/100+(remaining%100!=0));
     if (row) { row->timer_set_begin_ns=clock(); row->phases|=timer_set_entered; }
     const bool armed=set_timer(due);
     if (row) {
@@ -85,6 +86,66 @@ void wait_until_ns(uint64_t target, TraceStep* row, Clock clock, SetTimer set_ti
         if (woke) row->phases|=wait_ok;
     }
     if (!woke) throw std::runtime_error("scheduler timer wait failed");
+}
+
+template<class Clock, class SetTimer, class Wait>
+void wait_until_ns(uint64_t target, TraceStep* row, Clock clock, SetTimer set_timer, Wait wait) {
+    const auto now=clock();
+    if (row) { row->wait_checked_ns=now; row->phases|=wait_checked; }
+    if (target<=now) {
+        if (row) row->phases|=wait_bypassed;
+        return;
+    }
+    timer_wait_ns(target-now,row,clock,set_timer,wait);
+}
+
+template<class Clock, class SetTimer, class Wait, class Priority, class Pause>
+void wait_for_pdo_ns(uint64_t target, uint32_t tail_us, TraceStep* row, Clock clock, SetTimer set_timer,
+                     Wait wait, Priority priority, Pause pause) {
+    if (!tail_us) return wait_until_ns(target,row,clock,set_timer,wait);
+    if (tail_us>max_spin_tail_us) throw std::invalid_argument("spin tail exceeds 900 microseconds");
+    const uint64_t tail_ns=uint64_t(tail_us)*1000;
+    auto now=clock();
+    if (row) { row->wait_checked_ns=now; row->phases|=wait_checked|hybrid_wait; }
+    if (target<=now) {
+        if (row) row->phases|=wait_bypassed;
+        return;
+    }
+    auto interrupted=[&]() {
+        if (!priority(now)) return false;
+        if (row) row->phases|=wait_priority_abort;
+        return true;
+    };
+    if (interrupted()) return;
+    now=clock();
+    if (now>=target) {
+        if (row) row->phases|=wait_bypassed;
+        return;
+    }
+    if (target-now>tail_ns) {
+        if (row) row->phases|=early_timer;
+        timer_wait_ns(target-now-tail_ns,row,clock,set_timer,wait);
+        now=clock();
+        if (interrupted() || now>=target) return;
+        if (target-now>tail_ns) {
+            // An unexpectedly early timer signal cannot extend the busy-wait
+            // budget. The owner will recalculate the still-pending deadline.
+            if (row) row->phases|=timer_before_tail;
+            return;
+        }
+    } else if (row) row->phases|=spin_only;
+
+    if (row) row->phases|=spin_entered;
+    auto checked=now;
+    while (now<target) {
+        pause();
+        now=clock();
+        if (now>=target || now-checked>=spin_priority_poll_ns) {
+            if (interrupted()) return;
+            checked=now;
+        }
+    }
+    if (row) row->phases|=spin_completed;
 }
 
 } // namespace viewer

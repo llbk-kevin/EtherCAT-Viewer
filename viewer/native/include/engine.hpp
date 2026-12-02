@@ -45,6 +45,8 @@ public:
     // Complete due protection, at most one PDO, one command and one budgeted
     // management access. Returns the next wake time, or zero after cleanup.
     uint64_t step(TraceStep* trace = nullptr);
+    bool is_pdo_deadline(uint64_t wake_ns) const;
+    bool wait_priority_requested(uint64_t now_ns) const;
     void shutdown(const std::string& reason);
     json status() const;
     json shutdown_record() const;

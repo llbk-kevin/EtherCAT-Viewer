@@ -314,9 +314,8 @@ struct Engine::Impl : StatusFields {
         if (handshook && !lease_ok(now)) return "service_lease_lost";
         return nullptr;
     }
-    bool interrupted() const {
-        return stop_reason(clock()) || port.emergency_generation() != emergency;
-    }
+    bool interrupted(uint64_t now) const { return stop_reason(now) || port.emergency_generation() != emergency; }
+    bool interrupted() const { return interrupted(clock()); }
     bool command_expired() const {
         return active_deadline && (clock()>=active_deadline || port.write_generation()!=active_generation);
     }
@@ -1671,6 +1670,12 @@ uint64_t Engine::step(TraceStep* trace) {
     return trace->next_wake_ns;
 }
 void Engine::shutdown(const std::string& reason) { impl_->shutdown(reason); }
+bool Engine::is_pdo_deadline(uint64_t wake_ns) const {
+    return !impl_->stopped && impl_->online() && wake_ns==impl_->next;
+}
+bool Engine::wait_priority_requested(uint64_t now_ns) const {
+    return impl_->interrupted(now_ns);
+}
 json Engine::status() const { return impl_->status(); }
 json Engine::shutdown_record() const {
     const auto& state = *impl_;

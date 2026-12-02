@@ -86,11 +86,16 @@ void append_shutdown(const fs::path& path, json record) {
         written != line.size() || !FlushFileBuffers(file.value)) throw std::runtime_error("writing shutdown log failed");
 }
 
-void wait_until(HANDLE timer, uint64_t when, TraceStep* trace) {
-    wait_until_ns(when,trace,monotonic_ns,[timer](int64_t relative_due) {
+void wait_until(HANDLE timer, uint64_t when, TraceStep* trace, uint32_t spin_tail_us, const Engine& engine) {
+    auto arm=[timer](int64_t relative_due) {
         LARGE_INTEGER due; due.QuadPart=relative_due;
         return SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE)!=FALSE;
-    },[timer]{return WaitForSingleObject(timer,INFINITE)==WAIT_OBJECT_0;});
+    };
+    auto wait=[timer]{return WaitForSingleObject(timer,INFINITE)==WAIT_OBJECT_0;};
+    if (spin_tail_us && engine.is_pdo_deadline(when)) {
+        wait_for_pdo_ns(when,spin_tail_us,trace,monotonic_ns,arm,wait,
+            [&engine](uint64_t now){return engine.wait_priority_requested(now);},[]{YieldProcessor();});
+    } else wait_until_ns(when,trace,monotonic_ns,arm,wait);
 }
 } // namespace
 
@@ -106,7 +111,7 @@ int wmain(int argc, wchar_t* argv[]) {
             const std::wstring key = argv[i];
             if ((key != L"--token" && key != L"--run-id" && key != L"--bus-id" &&
                  key != L"--parent-pid" && key != L"--shutdown-log" && key != L"--timing-trace" &&
-                 key != L"--trace-capacity") || i+1 == argc ||
+                 key != L"--trace-capacity" && key != L"--spin-tail-us") || i+1 == argc ||
                 !args.emplace(key,argv[i+1]).second) throw std::invalid_argument("invalid native core arguments");
         }
         const auto run = utf8(args.at(L"--run-id")), bus_id = utf8(args.at(L"--bus-id"));
@@ -118,6 +123,7 @@ int wmain(int argc, wchar_t* argv[]) {
         fs::path log;
         if (args.count(L"--shutdown-log")) log = log_path(args.at(L"--shutdown-log"));
         const Scope scope{run,bus_id,run};
+        const uint32_t spin_tail_us=args.count(L"--spin-tail-us") ? parse_spin_tail_us(args.at(L"--spin-tail-us")) : 0;
         size_t capacity=TimingTrace::default_capacity;
         if (args.count(L"--trace-capacity")) {
             const auto& value=args.at(L"--trace-capacity");
@@ -153,7 +159,7 @@ int wmain(int argc, wchar_t* argv[]) {
                     auto* row=trace ? trace->begin_step() : nullptr;
                     const auto next=engine.step(row);
                     if (!next) break;
-                    wait_until(timer.value,next,row);
+                    wait_until(timer.value,next,row,spin_tail_us,engine);
                 }
             } catch (...) {
                 run_error=std::current_exception();
@@ -189,7 +195,7 @@ int wmain(int argc, wchar_t* argv[]) {
             record["ipc_error"]=ipc.io_error(); record["ipc_disconnected"]=ipc.disconnected();
             if (!log.empty()) try { append_shutdown(log,record); }
             catch (const std::exception& e) { std::cerr<<"ethercat-core: "<<e.what()<<"\n"; code=1; }
-            if (trace) trace->write(high_resolution,record,code);
+            if (trace) trace->write(high_resolution,record,code,spin_tail_us);
         }
         return code;
     } catch (const std::exception& e) {
