@@ -1,12 +1,13 @@
 """管理服务接入原生进程后的清零、租约与尾批职责。"""
 import asyncio
+import time
 from collections import OrderedDict
 from queue import Queue
 from types import SimpleNamespace
 
 import pytest
 
-from viewer.server import Service
+from viewer.server import Service, connect_outcome
 from viewer.supervision import TaskHealth
 
 
@@ -86,6 +87,120 @@ def test_status_only_and_retired_source_packets_do_not_fake_current_sample_progr
     obj.source.put(packet('new',[{'seq':2}]))
     assert obj.consume_source()
     assert seen[-1][1][0]['consumed_ns']>0
+
+
+@pytest.fixture
+def ui_telemetry_service(tmp_path, monkeypatch):
+    from viewer.settings import bus_defaults
+
+    def fake_start(self):
+        self.worker = SimpleNamespace(current_scope=("run","bus","old"),is_alive=lambda:True)
+        self.events,self.results,self.source,self.telemetry = Queue(),Queue(),Queue(),Queue()
+
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr("viewer.server.time",SimpleNamespace(monotonic=lambda:clock.now,perf_counter_ns=time.perf_counter_ns))
+    monkeypatch.setattr(Service,"start_worker",fake_start)
+    monkeypatch.setattr("viewer.server.data_root",lambda:tmp_path)
+    settings = SimpleNamespace(data=bus_defaults("bus"),error=None)
+    journal = SimpleNamespace(log=lambda *args,**kwargs:None,list=lambda:[],error=None,persistence_error=None)
+    service = Service(settings,journal)
+    return service,clock
+
+
+def ui_packet(epoch, event_seq, *, connection="OP", session=1, sequence=0, with_sample=False):
+    identity = dict(run_id="run",bus_id="bus",connection_epoch=epoch,session=session)
+    state = dict(identity,connection=connection,period_ms=10,devices=[],zero="unknown",ready=bool(sequence),
+                 event_seq=event_seq,cycle_seq=sequence,wkc=10 if sequence else None,expected_wkc=10,
+                 channels={"ai":[],"ao":[],"typed":[]})
+    rows = [dict(identity,seq=sequence,cycle_seq=sequence,mode="LIVE",period_ms=10,time_ns=time.perf_counter_ns(),
+                 wkc=10,expected_wkc=10,raw=[],ai=[],valid=[],flags=[],ao=[],ao_valid=True,interval_ms=10,
+                 roundtrip_ms=.25)] if with_sample else []
+    return dict(status=state,samples=rows)
+
+
+@pytest.mark.parametrize("connecting_packet",[False,True])
+def test_first_op_receipt_waits_for_current_ui_samples_even_when_bridge_is_live(ui_telemetry_service,connecting_packet):
+    service,clock = ui_telemetry_service
+    service.telemetry.put(ui_packet("old",12,session=0,sequence=40,with_sample=True))
+    service.consume_worker_updates()
+    assert [sample["seq"] for sample in service.recent] == [40]
+    assert service.timing_summary["update_hz"] == 100
+    service.worker.current_scope = ("run","bus","new")
+    if connecting_packet:
+        service.telemetry.put(ui_packet("new",18,connection="CONNECTING",session=0))
+        service.consume_worker_updates()
+    clock.now += 2
+    op = ui_packet("new",20)
+    service.operation = dict(state=connect_outcome(service,op["status"])[0])
+    service.source.put(ui_packet("new",21,sequence=5,with_sample=True))
+    assert service.consume_source()
+    service.consume_worker_updates()
+
+    assert service.operation["state"] == "done"
+    assert service.status["connection"] == "OP" and service.status["cycle_seq"] == 0
+    assert service.status["wkc"] is None and not service.status["ready"] and not service.recent
+    assert service.timing_summary["update_hz"] is None
+    source = service.bridge.status()["source"]
+    assert source["live"] and source["cycle_seq"] == 5 and source["wkc"] == 10
+
+    clock.now = 102.75
+    service.telemetry.put(ui_packet("new",19,connection="CONNECTING",session=0))
+    service.telemetry.put(ui_packet("old",100,session=0,sequence=99,with_sample=True))
+    assert connect_outcome(service,ui_packet("old",101)["status"])[0] == "failed"
+    assert connect_outcome(service,op["status"])[0] == "done"
+    service.consume_worker_updates()
+    assert service.status["connection"] == "OP" and not service.recent
+
+    clock.now = 102.95
+    service.telemetry.put(ui_packet("new",22))
+    service.consume_worker_updates()
+    assert service.status["connection"] == "OP"
+
+    clock.now = 103.01
+    service.source.put(ui_packet("new",23,sequence=85,with_sample=True))
+    assert service.consume_source() and service.bridge.status()["source"]["live"]
+    service.consume_worker_updates()
+    assert service.status["connection"] == "STALE" and service.status["cycle_seq"] == 0
+
+
+def test_only_an_advancing_ui_pdo_extends_the_op_telemetry_deadline(ui_telemetry_service):
+    from viewer.buses import BusManager
+    from viewer.requests import update_worker_status
+
+    service,clock = ui_telemetry_service
+    service.worker.current_scope = ("run","bus","new")
+    service.telemetry.put(ui_packet("new",10))  # Automatic connection has no foreground connect receipt.
+    service.consume_worker_updates()
+    clock.now = 100.75
+    service.telemetry.put(ui_packet("new",11,sequence=13,with_sample=True))
+    service.consume_worker_updates()
+    clock.now = 101.25
+    service.consume_worker_updates()
+    assert service.status["connection"] == "OP" and service.status["cycle_seq"] == 13
+
+    clock.now = 101.5
+    duplicate = ui_packet("new",12,sequence=13,with_sample=True)
+    duplicate["samples"].extend(ui_packet("old",12,sequence=999,with_sample=True)["samples"])
+    duplicate["samples"].extend(ui_packet("new",12,session=0,sequence=1000,with_sample=True)["samples"])
+    service.telemetry.put(duplicate)
+    service.consume_worker_updates()
+    clock.now = 101.76
+    service.operation = dict(state="running")
+    hub = BusManager.__new__(BusManager)
+    hub.runtimes = {"bus":service}
+    service.hub = hub
+    assert service.status_for("")["connection"] == "STALE"
+
+    update_worker_status(service,ui_packet("new",12,sequence=13)["status"])
+    assert service.status["connection"] == "STALE"
+    snapshot = service.status_for("")
+    assert snapshot["connection"] == "STALE" and not snapshot["ready"] and snapshot["wkc"] is None
+    assert snapshot["buses"][0]["connection"] == "STALE" and snapshot["buses"][0]["wkc"] is None
+    assert snapshot["operation"]["state"] == "running"
+
+    service.telemetry.put(ui_packet("new",13,sequence=14,with_sample=True))
+    service.consume_worker_updates()
+    assert service.status["connection"] == "OP" and service.status["cycle_seq"] == 14
 
 
 def http_service():
@@ -339,6 +454,8 @@ def test_tcp_session_task_does_not_inherit_listener_creation_authority():
 def test_connect_operation_uses_native_state_and_scan_evidence(monkeypatch,connection,issues,outcome,message):
     async def scenario():
         service,_=http_service()
+        service.connection_scope,service.connection_session = service.worker.current_scope,None
+        service.op_telemetry_scope = None
         service.operation_task=None
         service.bridge=SimpleNamespace(active=False)
         service.status.update(connection="DISCONNECTED")
@@ -367,7 +484,6 @@ def test_connect_operation_uses_native_state_and_scan_evidence(monkeypatch,conne
 @pytest.mark.parametrize("finish",["new_samples","complete","missing","unknown","worker_exit","same_fault","same_disconnect"])
 def test_recording_flushes_retired_tail_even_if_new_scope_never_produces_samples(tmp_path,monkeypatch,finish):
     import csv
-    import time
     from viewer.settings import bus_defaults
     def fake_start(self):
         self.worker=SimpleNamespace(current_scope=("run","bus","old"),is_alive=lambda:True)

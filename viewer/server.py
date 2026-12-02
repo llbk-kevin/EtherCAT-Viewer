@@ -42,6 +42,9 @@ STATIC = Path(__file__).resolve().parent/"static"
 HELLO_MAX_BYTES = 1024 * 1024
 HELLO_MAX_SAMPLES = 128
 STATUS_MAX_BYTES = 32 * HELLO_MAX_BYTES
+_worker_scope_fields = ("run_id", "bus_id", "connection_epoch")
+_ui_sample_scope_fields = (*_worker_scope_fields, "session")
+_UI_TELEMETRY_TIMEOUT = 1.0
 _web_device_actions = frozenset({"arm", "lock_channel", "set_output", "wave", "stop_wave",
                                  "encoder_preset", "zero", "disconnect"})
 _web_actions = _web_device_actions | {
@@ -65,10 +68,11 @@ class Command(BaseModel):
 def connect_outcome(service, result):
     status = result or {}
     if status.get("connection_epoch") is not None:
-        update_worker_status(service,status)
-        if tuple(status.get(key) for key in ("run_id","bus_id","connection_epoch")) != service.worker.current_scope:
+        if tuple(status.get(key) for key in _worker_scope_fields) != service.worker.current_scope:
             return "failed","连接操作的回执已过期，请核对当前总线状态。"
+        update_worker_status(service,status)
         status = service.status
+        service._observe_op_telemetry(time.monotonic())
     state = status.get("connection")
     if state == "OP":
         return "done","已进入 OP，等待通信稳定"
@@ -112,6 +116,8 @@ class Service:
         self.timing_summary = self.timing.summarize()
         self.last_summary = self.connection_session = self.last_update = 0
         self.connection_scope = None
+        self.op_telemetry_scope = None
+        self.last_ui_cycle = 0
         self.last_broadcast = 0
         self.last_full_broadcast = 0
         self.last_page_scope = None
@@ -480,7 +486,43 @@ class Service:
                            output_confirmation=confirmation,reason=reason,zero="输出状态无法确认",
                            output_owners=["locked"]*len(self.status.get("output_owners",[])))
 
+    def _select_telemetry_scope(self, scope, session):
+        if (scope,session) == (self.connection_scope,self.connection_session):
+            return False
+        self.connection_scope, self.connection_session = scope, session
+        self.recent.clear()
+        self.timing = TimingWindow()
+        self.timing_summary = self.timing.summarize()
+        self.last_summary = 0
+        return True
+
+    def _observe_op_telemetry(self, now, samples=()):
+        if self.status.get("connection") != "OP":
+            return
+        identity = tuple(self.status.get(key) for key in _ui_sample_scope_fields)
+        if identity[:3] != self.worker.current_scope:
+            return
+        if identity != self.op_telemetry_scope:
+            # 首个 OP 回执开启一次等待期。之后只有本代网页样本能续期。
+            self._select_telemetry_scope(identity[:3],identity[3])
+            self.op_telemetry_scope = identity
+            self.last_update, self.last_ui_cycle = now, 0
+        latest = max((sample.get("cycle_seq",sample.get("seq",0)) for sample in samples
+                      if tuple(sample.get(key) for key in _ui_sample_scope_fields) == identity), default=0)
+        if latest > self.last_ui_cycle:
+            self.last_ui_cycle, self.last_update = latest, now
+
+    def check_ui_telemetry_timeout(self, now=None):
+        identity = getattr(self,"op_telemetry_scope",None)
+        if (self.status.get("connection")=="OP" and identity is not None
+                and tuple(self.status.get(key) for key in _ui_sample_scope_fields)==identity
+                and identity[:3]==self.worker.current_scope
+                and (time.monotonic() if now is None else now)-self.last_update > _UI_TELEMETRY_TIMEOUT):
+            self.status["connection"] = "STALE"
+            self.invalidate_worker_state("等待通信进程更新")
+
     def status_for(self,token,*,incremental=False):
+        self.check_ui_telemetry_timeout()
         config = self.settings.data
         record_state = self.recording_status() if hasattr(self,"csv_writer") else "idle"
         snapshot = dict(self.status,bus_id=config.get("id"),bus_name=config.get("name"),app_version=__version__,controller=self.controller==token,controller_busy=bool(self.controller),
@@ -674,32 +716,28 @@ class Service:
             except Empty:
                 break
         collected, current, alarm_batches = [], [], []
-        current_batches = False
+        now = time.monotonic()
         recording_drain = None
         for packet in batches:
-            packet_scope = tuple(packet["status"].get(key) for key in ("run_id","bus_id","connection_epoch"))
+            state = packet["status"]
+            packet_scope = tuple(state.get(key) for key in _worker_scope_fields)
             if self.recording and packet_scope == self.recording_scope and "retired_scope_drained" in packet:
                 recording_drain = packet["retired_scope_drained"]
             retired = packet.get("retired") or packet_scope!=self.worker.current_scope
             if not retired:
-                current_batches = True
-                self.status = packet["status"]
-                if packet_scope != self.connection_scope or self.status["session"] != self.connection_session:
-                    self.connection_session = self.status["session"]
-                    self.connection_scope = packet_scope
-                    self.recent.clear()
+                current_scope = tuple(self.status.get(key) for key in _worker_scope_fields)
+                if packet_scope != current_scope or (state.get("event_seq",0),state.get("cycle_seq",0)) >= (
+                        self.status.get("event_seq",0),self.status.get("cycle_seq",0)):
+                    self.status = state
+                if self._select_telemetry_scope(packet_scope,self.status["session"]):
                     current.clear()
-                    self.timing = TimingWindow()
-                    self.last_summary = 0
                 current.extend(packet["samples"])
+                self._observe_op_telemetry(now,packet["samples"])
             for sample in packet["samples"]:
                 sample["telemetry_published_ns"] = packet.get("published_ns",sample.get("published_ns"))
                 sample["published_ns"] = sample["telemetry_published_ns"]
             collected.extend(packet["samples"])
             alarm_batches.append((packet_scope,packet["status"].get("channels",{}),packet["samples"]))
-        now = time.monotonic()
-        if current_batches:
-            self.last_update = now
         if collected:
             consumed_ns = time.perf_counter_ns()
             for sample in collected:
@@ -753,9 +791,8 @@ class Service:
         if not self.worker.is_alive() and not self.stopping:
             self.status["connection"]="FAULT"
             self.invalidate_worker_state("EtherCAT 工作进程已退出")
-        elif self.status["connection"]=="OP" and self.last_update and now-self.last_update > 1 and not (self.operation and self.operation["state"]=="running"):
-            self.status["connection"]="STALE"
-            self.invalidate_worker_state("等待通信进程更新")
+        else:
+            self.check_ui_telemetry_timeout(now)
         self.console.update(self.status)
         if self.fault_clips.ready and (self.clip_task is None or self.clip_task.done()):
             self.clip_task = self.spawn_task(asyncio.to_thread(self.fault_clips.advance),"fault-fragments")

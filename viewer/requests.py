@@ -96,6 +96,10 @@ def update_worker_status(service, result):
                         service.status.get("event_seq",0),service.status.get("cycle_seq",0)):
                     return
             service.status.update(result)
+            # 回执携带的状态快照不能延长网页遥测的期限。
+            check_telemetry = getattr(service,"check_ui_telemetry_timeout",None)
+            if check_telemetry is not None:
+                check_telemetry()
 
 
 class RequestLedger:
