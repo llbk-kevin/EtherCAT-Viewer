@@ -582,6 +582,40 @@ def test_same_scope_terminal_status_waits_for_last_pdo_watermark(tmp_path, termi
     assert runtime._read_and_stage(telemetry) == 0 and runtime.telemetry.empty()
 
 
+def test_status_only_publishes_new_capture_and_late_config_applies_once(tmp_path):
+    runtime = NativeRuntime("test-run", bus_defaults("test-bus"), executable=tmp_path/"unused.exe")
+    scope = runtime.current_scope
+    identity = dict(run_id=scope[0],bus_id=scope[1],connection_epoch=scope[2])
+    runtime._before_hello_ack(identity)
+    base = dict(identity,connection="DISCONNECTED",session=0,event_seq=4,cycle_seq=0)
+    first = dict(base,status_revision=10,period_ms=10)
+    runtime._handle_message(FrameKind.EVENT,dict(name="status",details=first))
+    runtime._flush_telemetry(OrderedDict())
+    assert runtime.telemetry.get_nowait()["status"]["status_revision"] == 10
+    assert runtime.source.get_nowait()["status"]["status_revision"] == 10
+
+    later = dict(base,status_revision=13,period_ms=2)
+    runtime._handle_message(FrameKind.EVENT,dict(name="status",details=later))
+    runtime._flush_telemetry(OrderedDict())
+    empty = runtime.telemetry.get_nowait()
+    assert empty["status"]["status_revision"] == 13 and not empty["samples"]
+    assert runtime.source.get_nowait()["status"]["status_revision"] == 13
+
+    applied = bus_defaults("test-bus")
+    applied["hardware"]["period_ms"] = 2
+    config_receipt = dict(base,status_revision=12,period_ms=2)
+    request = dict(action="runtime_config",args={"config":applied})
+    assert runtime._normalise_response(dict(ok=True,result=config_receipt),request)["result"]["status_revision"] == 12
+    assert runtime.view.config["hardware"]["period_ms"] == 2
+
+    old_config = bus_defaults("test-bus")
+    duplicate_config = dict(action="runtime_config",args={"config":old_config})
+    runtime._normalise_response(dict(ok=True,result=config_receipt),duplicate_config)
+    runtime._normalise_response(dict(ok=True,result=dict(base,status_revision=11)),duplicate_config)
+    assert runtime.view.config["hardware"]["period_ms"] == 2
+    assert runtime.view.status()["status_revision"] == 13
+
+
 @pytest.mark.parametrize("orderly, expected", [(True, "complete"), (False, "unknown")])
 def test_terminal_worker_marks_current_scope_without_a_following_epoch(tmp_path, orderly, expected):
     runtime, transport, _ = setup_runtime(tmp_path)

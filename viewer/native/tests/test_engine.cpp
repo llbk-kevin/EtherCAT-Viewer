@@ -46,6 +46,8 @@ struct FakePort final : EnginePort {
     unsigned notifications = 0;
     std::deque<Frame> commands;
     std::vector<Frame> results, significant;
+    bool hold_status = false;
+    StatusTask delayed_status;
     std::function<void(const Frame&)> on_event;
     SampleHeader latest{};
     SampleAo last_ao{};
@@ -73,6 +75,13 @@ struct FakePort final : EnginePort {
         return true;
     }
     void change_scope(Scope s) override { scope = std::move(s); if(delay_rotated_hello) hello=false; }
+    bool send_status(StatusTask task, StatusStamp) override {
+        if (!hold_status) return send(task());
+        if (delayed_status) return false;
+        delayed_status=std::move(task);
+        return true;
+    }
+    uint64_t status_build_failures() const override { return 0; }
     bool offer(uint64_t seq,const void* p,size_t n) override {
         expect(n >= sizeof latest,"short sample");
         const auto* data=static_cast<const uint8_t*>(p); last_wire.assign(data,data+n);
@@ -252,6 +261,72 @@ void test_startup_reason_follows_readiness() {
     protected_bus.tick(1010);
     state=protected_bus.engine.status();
     expect(state.at("ready")==true && state.at("reason")=="人工清零已请求","readiness erased an independent protection reason");
+}
+
+void test_frozen_status_survives_reconfiguration_and_shutdown() {
+    StatusTask held;
+    json captured;
+    uint64_t same_cycle_revision=0;
+    {
+        Fixture f;
+        f.open(); f.arm();
+        auto cfg=configuration();
+        cfg["revision"]=19; cfg["name"]="captured configuration";
+        f.send(f.make("runtime_config",{{"config",cfg}}));
+        f.send(f.make("set_output",{{"channel_id","AO"},{"voltage",1}})); f.tick();
+        f.send(f.make("wave",{{"channel_id","AO"},{"shape","sine"},{"frequency",1},{"peak",0.5}})); f.tick();
+        f.send(f.make("bridge_setup",{{"cards",json::array({json{{"id","read-only-card"},{"outputs",arr}}})}})); f.tick();
+        f.port.hold_status=true;
+        for (unsigned i=0;i<60 && !f.port.delayed_status;++i) f.tick();
+        expect(bool(f.port.delayed_status),"periodic status did not enqueue a writer job");
+        captured=f.engine.status();
+        cfg["name"]="newer capture at same clock and PDO"; cfg["revision"]=20;
+        auto update=f.make("runtime_config",{{"config",cfg}});
+        f.send(update);
+        const auto& updated=f.result(f.serial).at("result");
+        same_cycle_revision=updated.at("status_revision");
+        expect(updated.at("cycle_seq")==captured.at("cycle_seq") &&
+               updated.at("status_captured_ns")==captured.at("status_captured_ns") &&
+               same_cycle_revision>captured.at("status_revision").get<uint64_t>(),
+               "two synchronous captures at the same cycle/clock lost ordering");
+        auto query=update.payload;
+        for(auto k:{"write_generation","deadline_ns","action","args"}) query.erase(k);
+        f.send({FrameKind::query,query});
+        expect(f.result(f.serial).at("result").at("status_revision")==same_cycle_revision,
+               "query replay updated the original captured state revision");
+        f.tick(110);
+        const auto backlog=f.engine.status();
+        expect(backlog.at("status_enqueue_drops")>=2 &&
+               backlog.at("last_status_drop_epoch")==captured.at("connection_epoch") &&
+               backlog.at("last_status_drop_event_seq")>captured.at("event_seq") &&
+               backlog.at("last_status_drop_cycle_seq")>captured.at("cycle_seq"),"missing status loss watermark");
+        f.send(f.make("zero")); auto zero_id=f.serial; f.tick();
+        expect(f.result(zero_id).at("ok")==true && f.hw.drives.back()==0,"status backlog blocked protective receipt");
+        f.send(f.make("disconnect"));
+        cfg["name"]="changed"; cfg["revision"]=20;
+        f.send(f.make("configure",{{"config",cfg}})); f.send(f.make("scan",{{"interface","adapter"}}));
+        expect(f.engine.status().at("connection_epoch")!=captured.at("connection_epoch"),"model did not rotate");
+        held=std::move(f.port.delayed_status);
+    }
+    // All Engine, Control, device and transport objects have now been destroyed.
+    auto event=held();
+    expect(event.kind==FrameKind::event && event.payload.at("name")=="status" &&
+           event.payload.at("connection_epoch")==captured.at("connection_epoch") &&
+           event.payload.at("event_seq")==captured.at("event_seq"),"deferred status changed original event identity");
+    auto actual=event.payload.at("details");
+    expect(actual.at("status_revision").get<uint64_t>()<same_cycle_revision &&
+           actual.at("status_revision").get<uint64_t>()<captured.at("status_revision").get<uint64_t>() &&
+           actual.at("event_seq").get<uint64_t>()+1==event.payload.at("event_seq"),
+           "delayed publication can supersede a later synchronous capture");
+    expect(actual.at("status_config_revision")==19 && actual.at("bus_name")=="captured configuration" &&
+           actual.at("bridge_cards").contains("read-only-card") && actual.at("wave_tasks").contains("0") &&
+           actual.contains("status_owner_capture_ns") && actual.contains("status_queue_wait_ns") &&
+           actual.contains("status_assembly_ns"),"missing frozen control state or timing");
+    for (const auto key : {"synchronous_status_cost_ns","status_owner_capture_ns","status_queue_wait_ns",
+                           "status_assembly_ns","status_assembled_ns","status_cost_ns","event_seq","status_revision"}) {
+        actual.erase(key); captured.erase(key);
+    }
+    expect(actual==captured,"deferred state differs from the full status at the captured PDO");
 }
 
 void test_fault_and_recovery() {
@@ -599,6 +674,7 @@ int main(int argc, char* argv[]) {
     try {
         if (argc==2 && std::string_view(argv[1])=="--wire-fixture") { wire_fixture(); return 0; }
         test_startup_reason_follows_readiness();
+        test_frozen_status_survives_reconfiguration_and_shutdown();
         test_fault_and_recovery(); test_ledger_and_priority(); test_lease_counter_and_exit();
         test_review_and_maintenance(); test_scheduler_and_link_intent();
         test_epoch_barrier_and_watchdog_gap(); test_priority_controls_and_maintenance_failure();

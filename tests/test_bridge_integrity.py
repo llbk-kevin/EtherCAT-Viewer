@@ -67,6 +67,53 @@ def sample(seq, stamp, voltage=.5, **fields):
                             dict(id="temp", value=None, valid=False)]), **fields)
 
 
+@pytest.mark.parametrize("changed_field,new_value",[("connection_epoch","next-epoch"),("session",2)])
+def test_bridge_waits_for_new_source_scope_and_does_not_fill_from_old_ai(changed_field,new_value):
+    actions = []
+
+    async def request(action,args):
+        actions.append(action)
+
+    bridge, (session, _) = bridge_with_cards(request=request)
+    session.card.authorized = session.card.ever_authorized = True
+    old = dict(bridge.source_status,session=1,status_revision=10,wkc=3,expected_wkc=3,cycle_seq=2)
+    new = dict(old,status_revision=11,wkc=None,cycle_seq=0,**{changed_field:new_value})
+    session.start_stream([0],100_000)
+    start = session.stream_started_ns + 1000
+    previous_rows = [sample(1,start,9),sample(2,start + 10_000_000,9)]
+    bridge.feed(old,previous_rows)
+    assert bridge.status()["source"]["live"] and bridge.native_hz == 100
+    assert session.block and session.pending_data
+
+    bridge.feed(new,[])
+    status = bridge.status()
+    assert not status["source"]["live"] and status["source"]["age_ms"] is None
+    assert not bridge.latest_sample and not bridge.last_source_ns and not bridge.samples and bridge.native_hz is None
+    assert bridge.suspended and not session.card.authorized and not session.card.ever_authorized
+    assert session.sampler is None and not session.block and not session.pending_data and not actions
+
+    bridge.feed(old,previous_rows)
+    bridge.feed(dict(old,connection_epoch="unseen-epoch",status_revision=9),[])
+    bridge.feed(new,previous_rows)
+    assert bridge.source_status is new and not bridge.status()["source"]["live"]
+    assert not bridge.latest_sample and session.queue.empty()
+
+    first = sample(1,start + 20_000_000,**{changed_field:new_value})
+    new = dict(new,wkc=3,cycle_seq=1)
+    bridge.feed(new,[first])
+    assert bridge.status()["source"]["live"] and bridge.latest_sample is first and len(bridge.samples) == 1
+    assert bridge.suspended and not session.card.authorized and not actions
+
+    asyncio.run(bridge.resume(new))
+    assert actions == ["bridge_setup"] and not session.card.authorized
+    session.start_stream([0],100_000)
+    start = max(first["time_ns"],session.stream_started_ns) + 1000
+    bridge.feed(new,[sample(2,start,**{changed_field:new_value})])
+    assert not session.block and not session.pending_data
+    bridge.feed(dict(new,cycle_seq=3),[sample(3,start + 10_000_000,**{changed_field:new_value})])
+    assert bytes(session.block) == protocol.legacy_adc(1,struct.pack("<720h",*([1638]*720)))
+
+
 def test_source_gap_policy_defaults_for_existing_legacy_cards_and_accepts_strict():
     data = preset(catalog(), "topology", "legacy", "line")
     card = data["cards"][0]

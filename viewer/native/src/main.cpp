@@ -45,6 +45,10 @@ struct Port final : EnginePort {
     uint64_t write_generation() const override { return ipc.write_generation(); }
     std::optional<Frame> receive() override { return ipc.try_receive(); }
     bool send(Frame frame) override { return ipc.try_send(std::move(frame)); }
+    bool send_status(StatusTask task, StatusStamp stamp) override {
+        return ipc.try_send_status(std::move(task),std::move(stamp));
+    }
+    uint64_t status_build_failures() const override { return ipc.status_build_failures(); }
     void change_scope(Scope s) override { ipc.change_scope(std::move(s)); }
     bool offer(uint64_t n,const void* data,size_t len) override { return ipc.offer(n,data,len); }
     void notify_samples() override { ipc.notify_samples(); }
@@ -136,13 +140,16 @@ int wmain(int argc, wchar_t* argv[]) {
             std::cerr << "ethercat-core: " << e.what() << "\n"; code = 1;
         }
         const bool received = ipc.flush_for(100);
+        ipc.close();
         if (!log.empty()) {
             auto record=engine.shutdown_record();
+            record["status_build_failures"]=ipc.status_build_failures();
+            record["status_transport"]=ipc.terminal_status_delivery();
             record["control_delivery"]=received && record.value("control_event_queued",false) ? "received" : "unknown";
             record["ipc_error"]=ipc.io_error(); record["ipc_disconnected"]=ipc.disconnected();
             append_shutdown(log,std::move(record));
         }
-        ipc.close(); return code;
+        return code;
     } catch (const std::exception& e) {
         std::cerr << "ethercat-core: " << e.what() << "\n"; return 1;
     }

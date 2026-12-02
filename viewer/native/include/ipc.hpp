@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -26,6 +27,12 @@ enum class FrameKind : uint16_t { hello = 1, command, result, query, event };
 struct Frame {
     FrameKind kind;
     json payload;
+};
+// Owns the frozen values needed to construct one complete status EVENT.
+using StatusTask = std::function<Frame()>;
+struct StatusStamp {
+    Scope scope;
+    uint64_t revision = 0, event_seq = 0, cycle_seq = 0, captured_ns = 0;
 };
 
 constexpr size_t frame_header_bytes = 12;
@@ -70,6 +77,10 @@ public:
     bool stop_requested() const;
     std::optional<Frame> try_receive();
     bool try_send(Frame frame);
+    bool try_send_status(StatusTask task, StatusStamp stamp);
+    uint64_t status_build_failures() const;
+    // Final delivery evidence after close() has joined the pipe writer.
+    json terminal_status_delivery() const;
     // Teardown only. True when all accepted RESULT/EVENT frames have completed
     // WriteFile and the manager has counted their receipt. Durable storage is separate.
     bool flush_for(uint32_t milliseconds);

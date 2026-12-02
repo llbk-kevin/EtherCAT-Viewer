@@ -329,6 +329,99 @@ def ui_packet(epoch, event_seq, *, connection="OP", session=1, sequence=0, with_
     return dict(status=state,samples=rows)
 
 
+def test_late_status_and_same_revision_receipts_do_not_rewind_live_ui(ui_telemetry_service):
+    from viewer.requests import update_worker_status
+
+    service,clock = ui_telemetry_service
+    service.worker.current_scope = ("run","bus","new")
+    initial = ui_packet("new",83,sequence=100,with_sample=True)
+    initial["status"].update(status_revision=10,output_owners=["web"],targets=[1])
+    service.telemetry.put(initial)
+    service.consume_worker_updates()
+    assert service.last_update == 100
+
+    clock.now = 100.5
+    reply = dict(initial["status"],status_revision=11,cycle_seq=110,output_owners=["locked"],targets=[0])
+    update_worker_status(service,reply)
+    assert service.last_update == 100 and service.status["cycle_seq"] == 110
+    update_worker_status(service,dict(reply,cycle_seq=100,wkc=None,targets=[1]))
+    update_worker_status(service,dict(reply,output_owners=["web"],targets=[1]))
+    update_worker_status(service,dict(reply,session=0,status_revision=12,targets=[1]))
+    assert service.status["cycle_seq"] == 110 and service.status["wkc"] == 10
+    assert service.status["targets"] == [0] and service.status["output_owners"] == ["locked"]
+
+    earlier = ui_packet("new",83,sequence=101,with_sample=True)
+    earlier["status"].update(status_revision=10,output_owners=["web"],targets=[1])
+    service.telemetry.put(earlier)
+    service.consume_worker_updates()
+    assert service.status["targets"] == [0] and service.status["cycle_seq"] == 110
+    assert service.last_update == 100.5 and service.recent[-1]["cycle_seq"] == 101
+
+    clock.now = 101.2
+    service.telemetry.put(dict(status=dict(reply,status_revision=13),samples=earlier["samples"]))
+    service.consume_worker_updates()
+    assert service.status["status_revision"] == 13 and service.last_update == 100.5
+    clock.now = 101.51
+    service.consume_worker_updates()
+    assert service.status["connection"] == "STALE"
+    update_worker_status(service,dict(reply,status_revision=13))
+    assert service.status["connection"] == "STALE"
+
+    advancing = ui_packet("new",84,sequence=111,with_sample=True)
+    service.telemetry.put(dict(status=dict(reply,status_revision=13),samples=advancing["samples"]))
+    service.consume_worker_updates()
+    assert service.status["connection"] == "OP" and service.last_ui_cycle == 111
+
+
+def test_consuming_queued_source_rechecks_native_terminal_capture(ui_telemetry_service):
+    from viewer.native.service_runtime import NativeRuntime
+
+    service,_ = ui_telemetry_service
+    runtime = NativeRuntime("run",service.settings.data)
+    service.worker, service.source = runtime, runtime.source
+    old = ui_packet("run",83,sequence=100,with_sample=True)
+    old["status"].update(status_revision=10,health="NORMAL",hardware_details=[],
+                         output_confirmation={"state":"acknowledged"})
+    runtime.view.adopt_status(old["status"])
+    pdo = ui_packet("run",83,sequence=110,with_sample=True)["samples"][0]
+    pdo.update(health="NORMAL",scheduled_seq=110,missed_slots=0,output_confirmation={"state":"acknowledged"},
+               ordinary_output_confirmation={},last_exchange_confirmation={},safety_receipt=None)
+    runtime._publish_source(runtime.current_scope,[pdo])
+    assert service.consume_source() and service.bridge.status()["source"]["cycle_seq"] == 110
+    runtime._publish_source(runtime.current_scope,[])
+    assert not service.consume_source() and service.bridge.status()["source"]["cycle_seq"] == 110
+
+    runtime._publish_source(runtime.current_scope,old["samples"])
+
+    terminal = dict(old["status"],status_revision=11,cycle_seq=111,connection="FAULT",ready=False,wkc=None,
+                    output_confirmation={"state":"unknown"})
+    runtime.view.adopt_status(terminal)
+    assert service.consume_source()
+    observed = service.bridge.status()["source"]
+    assert observed["connection"] == "FAULT" and observed["cycle_seq"] == 111
+    assert not observed["live"] and observed["wkc"] is None and not observed["ready"]
+    assert service.status["connection"] == "DISCONNECTED" and service.last_update == 0
+
+
+def test_restarting_the_worker_does_not_relabel_the_old_status_watermark(tmp_path, monkeypatch):
+    from viewer.native.service_runtime import NativeRuntime
+    from viewer.requests import update_worker_status
+    from viewer.settings import bus_defaults
+
+    monkeypatch.setattr(NativeRuntime,"start",lambda _worker:None)
+    monkeypatch.setattr("viewer.server.data_root",lambda:tmp_path)
+    settings = SimpleNamespace(data=bus_defaults("bus"))
+    service = Service(settings,SimpleNamespace(log=lambda *args,**kwargs:None))
+    old_run = service.worker.current_scope[0]
+    service.status.update(session=5,status_revision=500,cycle_seq=50)
+    service.start_worker()
+    run,bus,epoch = service.worker.current_scope
+    assert old_run != run and service.status.get("status_revision") is None
+    update_worker_status(service,dict(run_id=run,bus_id=bus,connection_epoch=epoch,session=0,status_revision=1,
+                                      connection="DISCONNECTED",cycle_seq=0))
+    assert service.status["status_revision"] == 1 and service.status["session"] == 0
+
+
 @pytest.mark.parametrize("connecting_packet",[False,True])
 def test_first_op_receipt_waits_for_current_ui_samples_even_when_bridge_is_live(ui_telemetry_service,connecting_packet):
     service,clock = ui_telemetry_service

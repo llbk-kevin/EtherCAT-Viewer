@@ -1,4 +1,5 @@
 #include "ipc.hpp"
+#include <variant>
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -397,10 +398,10 @@ private:
 };
 
 // One producer and one consumer per queue. Frame movement never waits for a pipe operation.
-template<size_t Capacity>
+template<size_t Capacity, class Item = Frame>
 class FrameQueue {
 public:
-    bool push(Frame&& frame) {
+    bool push(Item&& frame) {
         const size_t index = write_.load(std::memory_order_relaxed);
         const size_t next = (index + 1) % slots_.size();
         if (next == read_.load(std::memory_order_acquire)) return false;
@@ -408,7 +409,7 @@ public:
         write_.store(next, std::memory_order_release);
         return true;
     }
-    std::optional<Frame> pop() {
+    std::optional<Item> pop() {
         const size_t index = read_.load(std::memory_order_relaxed);
         if (index == write_.load(std::memory_order_acquire)) return {};
         auto result = std::move(slots_[index]);
@@ -417,7 +418,7 @@ public:
         return result;
     }
 private:
-    std::array<std::optional<Frame>, Capacity + 1> slots_;
+    std::array<std::optional<Item>, Capacity + 1> slots_;
     alignas(64) std::atomic<size_t> write_{0};
     alignas(64) std::atomic<size_t> read_{0};
 };
@@ -467,6 +468,10 @@ bool transfer(HANDLE pipe, HANDLE stop, HANDLE done, bool write, uint8_t* bytes,
 } // namespace
 
 struct IpcEndpoint::Impl {
+    struct PendingStatus {
+        StatusTask task;
+        std::shared_ptr<const StatusStamp> stamp;
+    };
     const std::wstring token, base;
     const uint32_t parent_pid;
     Handle parent;
@@ -477,7 +482,15 @@ struct IpcEndpoint::Impl {
     FrameQueue<8> incoming;
     FrameQueue<32> replies;
     FrameQueue<16> critical_events;
-    FrameQueue<16> events;
+    FrameQueue<16,std::variant<Frame,PendingStatus>> events;
+    std::atomic<bool> status_outstanding{false};
+    std::atomic<uint64_t> status_failures{0};
+    std::atomic<uint64_t> last_status_wire{0};
+    uint64_t accepted_statuses = 0; // Owner only.
+    std::shared_ptr<const StatusStamp> last_status_accepted;
+    // Writer-only state. The terminal report reads it after close/join.
+    uint64_t statuses_started = 0, statuses_assembled = 0, status_writes_started = 0, status_writes_completed = 0;
+    std::shared_ptr<const StatusStamp> last_status_failed, last_status_written;
     uint64_t accepted_frames = 0;  // Only the communication executor enqueues and flushes.
     std::atomic<uint64_t> written_frames{0};
     std::atomic<bool> is_ready{false}, broken{false}, closing{false};
@@ -581,8 +594,11 @@ struct IpcEndpoint::Impl {
         Handle done(CreateEventW(nullptr, TRUE, FALSE, nullptr), "CreateEventW(write)");
         if (!wait(connected)) return;
         bool last_was_reply = false;
+        std::optional<std::vector<uint8_t>> status_bytes;
+        std::shared_ptr<const StatusStamp> assembling_status;
         while (WaitForSingleObject(stop, 0) == WAIT_TIMEOUT) {
             std::optional<Frame> next;
+            bool writing_status = false;
             {
                 std::lock_guard<std::mutex> lock(handshake);
                 if (!sent_hello && sent_revision != revision) {
@@ -597,17 +613,47 @@ struct IpcEndpoint::Impl {
                 if (last_was_reply) next = critical_events.pop();
                 if (!next) next = replies.pop();
                 if (!next && !last_was_reply) next = critical_events.pop();
-                if (!next) next = events.pop();
+                if (!next && status_bytes) writing_status = true;
+                else if (!next) {
+                    if (auto item = events.pop()) {
+                        if (auto* pending = std::get_if<PendingStatus>(&*item)) {
+                            ++statuses_started;
+                            assembling_status=std::move(pending->stamp);
+                            try {
+                                status_bytes = encode_frame(pending->task());
+                                ++statuses_assembled;
+                            }
+                            catch (const std::exception&) {
+                                last_status_failed=std::move(assembling_status);
+                                status_failures.fetch_add(1,std::memory_order_release);
+                                status_outstanding.store(false,std::memory_order_release);
+                                SetEvent(flushed);
+                            }
+                            // A RESULT, fault or new HELLO may have arrived while rendering.
+                            // Recheck priority before beginning the non-preemptible pipe write.
+                            continue;
+                        }
+                        next = std::move(std::get<Frame>(*item));
+                    }
+                }
                 if (next) last_was_reply = next->kind == FrameKind::result;
             }
-            if (!next) {
+            if (!next && !writing_status) {
                 if (!wait(outgoing)) return;
                 continue;
             }
-            auto bytes = encode_frame(*next);
+            auto bytes = writing_status ? std::move(*status_bytes) : encode_frame(*next);
+            if (writing_status) ++status_writes_started;
             if (!transfer(pipe, stop, done, true, bytes.data(), bytes.size())) return;
-            if (next->kind != FrameKind::hello) {
-                written_frames.fetch_add(1, std::memory_order_release);
+            if (writing_status || next->kind != FrameKind::hello) {
+                const auto ordinal=written_frames.fetch_add(1, std::memory_order_release)+1;
+                if (writing_status) {
+                    ++status_writes_completed;
+                    last_status_written=std::move(assembling_status);
+                    last_status_wire.store(ordinal,std::memory_order_release);
+                    status_bytes.reset();
+                    status_outstanding.store(false,std::memory_order_release);
+                }
                 SetEvent(flushed);
             }
         }
@@ -630,17 +676,20 @@ struct IpcEndpoint::Impl {
         const uint64_t deadline = GetTickCount64() + milliseconds;
         HANDLE handles[] = {stop, parent, flushed};
         for (;;) {
-            const bool all_written = written_frames.load(std::memory_order_acquire) == accepted_frames;
-            if (all_written && control.load(control_offset::received_frames) == accepted_frames) return true;
+            const auto expected = accepted_frames - status_failures.load(std::memory_order_acquire);
+            const bool all_written = written_frames.load(std::memory_order_acquire) == expected;
+            if (all_written && control.load(control_offset::received_frames) == expected) return true;
             const auto now = GetTickCount64();
             if (now >= deadline) return false;
             // A manager receipt updates the control page without a per-frame kernel event.
             const auto limit = all_written ? 2u : INFINITE - 1u;
             const auto wait_ms = static_cast<DWORD>(std::min<uint64_t>(deadline - now, limit));
             const auto result = WaitForMultipleObjects(3, handles, FALSE, wait_ms);
-            if (result != WAIT_TIMEOUT && result != WAIT_OBJECT_0 + 2)
-                return written_frames.load(std::memory_order_acquire) == accepted_frames &&
-                       control.load(control_offset::received_frames) == accepted_frames;
+            if (result != WAIT_TIMEOUT && result != WAIT_OBJECT_0 + 2) {
+                const auto final_count = accepted_frames - status_failures.load(std::memory_order_acquire);
+                return written_frames.load(std::memory_order_acquire) == final_count &&
+                       control.load(control_offset::received_frames) == final_count;
+            }
         }
     }
     void change_scope(Scope scope) {
@@ -688,14 +737,58 @@ bool IpcEndpoint::try_send(Frame frame) {
         added = impl_->replies.push(std::move(frame));
     } else {
         const auto& name = frame.payload.at("name");
-        auto& lane = name == "diagnostic" || name == "shutdown" ? impl_->critical_events : impl_->events;
-        added = lane.push(std::move(frame));
+        added = name == "diagnostic" || name == "shutdown" ? impl_->critical_events.push(std::move(frame))
+                                                          : impl_->events.push(std::move(frame));
     }
     if (added) {
         ++impl_->accepted_frames;
         SetEvent(impl_->outgoing);
     }
     return added;
+}
+bool IpcEndpoint::try_send_status(StatusTask task, StatusStamp stamp) {
+    if (impl_->broken.load() || impl_->status_outstanding.load(std::memory_order_acquire) ||
+        impl_->control.load(control_offset::received_frames) < impl_->last_status_wire.load(std::memory_order_acquire))
+        return false;
+    auto key=std::make_shared<const StatusStamp>(std::move(stamp));
+    impl_->status_outstanding.store(true,std::memory_order_release);
+    if (!impl_->events.push(Impl::PendingStatus{std::move(task),key})) {
+        impl_->status_outstanding.store(false,std::memory_order_release);
+        return false;
+    }
+    ++impl_->accepted_statuses;
+    impl_->last_status_accepted=std::move(key);
+    ++impl_->accepted_frames;
+    SetEvent(impl_->outgoing);
+    return true;
+}
+uint64_t IpcEndpoint::status_build_failures() const { return impl_->status_failures.load(std::memory_order_acquire); }
+json IpcEndpoint::terminal_status_delivery() const {
+    require(impl_->closing.load() && !impl_->writer.joinable(), "writer_must_be_joined");
+    const auto stamp = [](const std::shared_ptr<const StatusStamp>& s) -> json {
+        if (!s) return nullptr;
+        auto p=scope_json(s->scope);
+        p.update(json{{"status_revision",s->revision},{"event_seq",s->event_seq},
+                      {"cycle_seq",s->cycle_seq},{"captured_ns",s->captured_ns}});
+        return p;
+    };
+    const auto watermark=impl_->control.load(control_offset::received_frames);
+    const auto ordinal=impl_->last_status_wire.load();
+    // Admission permits at most one written STATUS not covered by the peer's watermark.
+    // A partially written frame has unknown remote delivery and is counted separately.
+    const bool valid_watermark=watermark<=impl_->written_frames.load();
+    const uint64_t unconfirmed=ordinal>watermark ? 1 : 0;
+    return {{"accepted",impl_->accepted_statuses},{"assembly_started",impl_->statuses_started},
+            {"assembled",impl_->statuses_assembled},{"assembly_or_encoding_failed",impl_->status_failures.load()},
+            {"write_started",impl_->status_writes_started},{"written",impl_->status_writes_completed},
+            {"queued_unassembled",impl_->accepted_statuses-impl_->statuses_started},
+            {"assembled_waiting_to_write",impl_->statuses_assembled-impl_->status_writes_started},
+            {"incomplete_write_delivery_unknown",impl_->status_writes_started-impl_->status_writes_completed},
+            {"written_peer_unconfirmed",valid_watermark ? json(unconfirmed) : json(nullptr)},
+            {"peer_confirmed",valid_watermark ? json(impl_->status_writes_completed-unconfirmed) : json(nullptr)},
+            {"peer_received_frames",watermark},{"last_status_wire_ordinal",ordinal},
+            {"last_accepted",stamp(impl_->last_status_accepted)},{"last_written",stamp(impl_->last_status_written)},
+            {"last_build_failure",stamp(impl_->last_status_failed)}};
 }
 bool IpcEndpoint::flush_for(uint32_t milliseconds) { return impl_->flush_for(milliseconds); }
 bool IpcEndpoint::offer(uint64_t seq, const void* data, size_t size) { return impl_->ring->offer(seq, data, size); }

@@ -1,5 +1,6 @@
 #include "ipc.hpp"
 #include <windows.h>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <iostream>
@@ -61,15 +62,26 @@ int peer(const std::wstring& token, uint32_t pid) {
     Scope scope{"实测", "总线", "old"};
     IpcEndpoint endpoint(token, {scope, 2, 64, 1}, pid);
     endpoint.start();
+    bool audited_slow_status=false;
     uint64_t next = 1;
     auto until = monotonic_ns() + 20000000000ull;
     while (monotonic_ns() < until) {
-        if (!endpoint.parent_alive() || endpoint.stop_requested()) return 0;
+        if (!endpoint.parent_alive() || endpoint.stop_requested()) {
+            endpoint.close();
+            if(audited_slow_status) {
+                auto stats=endpoint.terminal_status_delivery();
+                check(stats.at("accepted")==1 && stats.at("written")==1 &&
+                      stats.at("written_peer_unconfirmed")==1 && stats.at("peer_confirmed")==0 &&
+                      stats.at("last_written").at("status_revision")==17,"unacknowledged status not identified");
+            }
+            return 0;
+        }
         if (endpoint.disconnected()) return 5;
         if (auto frame = endpoint.try_receive()) {
             auto& p = frame->payload;
             const auto& action = p.at("action");
             json result;
+            std::shared_ptr<std::atomic<bool>> release_status;
             if (action == "produce") {
                 uint64_t last = p["args"]["count"];
                 for (uint64_t i = 0; i < last; ++i, ++next) endpoint.offer(next, &next, sizeof next);
@@ -91,6 +103,25 @@ int peer(const std::wstring& token, uint32_t pid) {
                     {"event_seq", 1}, {"cycle_seq", nullptr}, {"occurred_ns", monotonic_ns()},
                     {"name", "load"}, {"details", {{"text", std::string(64000, 'x')}}}};
                 size_t accepted = 0;
+                if (action == "priorities") {
+                    auto started = std::make_shared<std::atomic<bool>>(false);
+                    release_status = std::make_shared<std::atomic<bool>>(false);
+                    auto snapshot = [event,started,release_status] {
+                        started->store(true);
+                        const auto cutoff=monotonic_ns()+1'000'000'000;
+                        while (!release_status->load() && monotonic_ns()<cutoff) std::this_thread::yield();
+                        check(release_status->load(),"priority test failed to release status renderer");
+                        return Frame{FrameKind::event,event};
+                    };
+                    check(endpoint.try_send_status(snapshot,{scope,17,1,1,monotonic_ns()}),
+                          "writer did not accept deferred status");
+                    audited_slow_status=true;
+                    const auto cutoff=monotonic_ns()+1'000'000'000;
+                    while (!started->load() && monotonic_ns()<cutoff) std::this_thread::yield();
+                    check(started->load() && !endpoint.try_send_status(std::move(snapshot),{scope,18,2,2,monotonic_ns()}),
+                          "unbounded deferred status");
+                    ++accepted; // The test client receives the first synthetic load event from the deferred task.
+                }
                 while (accepted < 200) {
                     event["event_seq"] = accepted + 1;
                     if (!endpoint.try_send({FrameKind::event, event})) break;
@@ -108,6 +139,12 @@ int peer(const std::wstring& token, uint32_t pid) {
                 endpoint.acknowledge_emergency(endpoint.emergency_generation());
                 result = {{"accepted", accepted}};
             } else if (action == "finish") {
+                check(endpoint.try_send_status([]() -> Frame { throw std::runtime_error("model render failure"); },
+                                               {scope,23,4,3,monotonic_ns()}),
+                      "failed to enqueue the status loss probe");
+                const auto cutoff=monotonic_ns()+1'000'000'000;
+                while (!endpoint.status_build_failures() && monotonic_ns()<cutoff) std::this_thread::yield();
+                check(endpoint.status_build_failures()==1 && !endpoint.disconnected(),"status failure closed control pipe");
                 result = {{"finished", true}};
             } else if (action == "partial") {
                 auto page = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -123,7 +160,16 @@ int peer(const std::wstring& token, uint32_t pid) {
                 {"connection_epoch", scope.connection_epoch}, {"command_id", p.at("command_id")},
                 {"state", "final"}, {"result", std::move(result)}};
             check(endpoint.try_send({FrameKind::result, std::move(payload)}), "result full");
-            if (action == "finish") return endpoint.flush_for(800) ? 0 : 11;
+            if (release_status) release_status->store(true);
+            if (action == "finish") {
+                const bool received=endpoint.flush_for(800);
+                endpoint.close();
+                auto stats=endpoint.terminal_status_delivery();
+                check(stats.at("accepted")==1 && stats.at("assembly_or_encoding_failed")==1 &&
+                      stats.at("written")==0 && stats.at("queued_unassembled")==0 &&
+                      stats.at("last_build_failure").at("status_revision")==23,"failed renderer lost terminal evidence");
+                return received ? 0 : 11;
+            }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
@@ -134,6 +180,18 @@ int wmain(int argc, wchar_t** argv) {
     try {
         if (argc == 4 && !std::wcscmp(argv[1], L"--peer")) return peer(argv[2], std::stoul(argv[3]));
         codec_tests();
+        {
+            Scope scope{"r","b","e"};
+            auto token=std::to_wstring(GetCurrentProcessId())+L"_pending";
+            IpcEndpoint buffered(token,{scope,2,64,1},GetCurrentProcessId());
+            check(buffered.try_send_status([]() -> Frame { throw std::logic_error("unstarted writer invoked"); },
+                                           {scope,7,8,9,10}),"could not queue isolated status");
+            buffered.close();
+            auto record=buffered.terminal_status_delivery();
+            check(record.at("accepted")==1 && record.at("queued_unassembled")==1 && record.at("written")==0 &&
+                  record.at("assembly_or_encoding_failed")==0 && record.at("last_accepted").at("cycle_seq")==9,
+                  "queued status lost its scope or was misclassified as delivered");
+        }
         const auto before = monotonic_ns();
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         check(monotonic_ns() > before, "clock");

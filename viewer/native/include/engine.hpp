@@ -23,6 +23,8 @@ public:
     virtual uint64_t write_generation() const = 0;
     virtual std::optional<Frame> receive() = 0;
     virtual bool send(Frame) = 0;
+    virtual bool send_status(StatusTask, StatusStamp) = 0;
+    virtual uint64_t status_build_failures() const = 0;
     virtual void change_scope(Scope) = 0;
     virtual bool offer(uint64_t seq, const void* data, size_t bytes) = 0;
     virtual void notify_samples() = 0;

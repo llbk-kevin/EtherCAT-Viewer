@@ -9,6 +9,8 @@ import json
 
 from fastapi import HTTPException
 
+from .contracts.state import status_order
+
 
 _write_context = ContextVar("viewer_write_context", default=None)
 # These HTTP operations are complete when the single native action completes.
@@ -97,10 +99,12 @@ def update_worker_status(service, result):
         scope = tuple(result.get(k) for k in keys)
         if scope == service.worker.current_scope:
             if scope == tuple(service.status.get(k) for k in keys):
-                if (result.get("event_seq",0),result.get("cycle_seq",0)) < (
-                        service.status.get("event_seq",0),service.status.get("cycle_seq",0)):
+                capture, known = status_order(result), status_order(service.status)
+                if capture < known or capture == known and capture[1]:
                     return
-            service.status.update(result)
+                service.status.update(result)
+            else:
+                service.status = dict(result)
             # 回执携带的状态快照不能延长网页遥测的期限。
             check_telemetry = getattr(service,"check_ui_telemetry_timeout",None)
             if check_telemetry is not None:

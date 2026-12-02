@@ -10,6 +10,7 @@ import time
 import uuid
 
 from ..console import console_message
+from ..contracts.state import status_order
 from ..generator import build_table
 from ..pdo import raw_voltage, volts
 from .config import empty_config, local_addresses, preset, validate_config
@@ -23,6 +24,12 @@ class UnsupportedCommand(ValueError):
 
 
 SOURCE_BATCH_MS = 5
+_SOURCE_EPOCH = ("run_id", "connection_epoch")
+_SOURCE_SESSION = (*_SOURCE_EPOCH, "session")
+
+
+def _different_source(left, right, fields):
+    return any(left.get(key) is not None and right.get(key) is not None and left[key] != right[key] for key in fields)
 
 
 class Card:
@@ -48,6 +55,7 @@ class Bridge:
         self.cards, self.servers = {}, []
         self.channels = {"ai": [], "ao": []}
         self.source_status = {}
+        self._retired_source_epochs = deque(maxlen=64)
         self.last_source_ns = 0
         self.latest_sample = {}
         self.active = self.stopping = False
@@ -119,7 +127,8 @@ class Bridge:
                     await self.request("bridge_add", {"definition": dict(id=c["id"],outputs=self.writable(c))})
             self.active, self.stopping, self.suspended = True,False,False
             self.seen_tcp = False
-            self.source_status = status
+            if self._adopt_source_status(dict(status)):
+                self.suspend()
             for c,server in pending:
                 self.cards[c["id"]] = Card(c)
                 self.server_cards[c["id"]] = server
@@ -321,13 +330,40 @@ class Bridge:
                 raise RuntimeError("虚拟卡配置存储尚未初始化")
             await self.persist_callback(self.config, updates=updates)
 
+    def _adopt_source_status(self, status):
+        previous = self.source_status
+        scope = tuple(status.get(key) for key in _SOURCE_EPOCH)
+        if scope in self._retired_source_epochs:
+            return None
+        changed_epoch = _different_source(previous, status, _SOURCE_EPOCH)
+        changed = changed_epoch or _different_source(previous, status, ("session",))
+        previous_order, incoming_order = status_order(previous), status_order(status)
+        older_session = status.get("session") is not None and incoming_order[0] < previous_order[0]
+        same_run = scope[0] is not None and scope[0] == previous.get("run_id")
+        older_capture = incoming_order[1] and previous_order[1] and (
+            not changed_epoch and incoming_order < previous_order
+            or changed_epoch and same_run and incoming_order[2] < previous_order[2])
+        if older_capture or not changed_epoch and older_session:
+            return None
+        if changed:
+            old_scope = tuple(previous.get(key) for key in _SOURCE_EPOCH)
+            if changed_epoch and all(key is not None for key in old_scope):
+                self._retired_source_epochs.append(old_scope)
+            self.latest_sample = {}
+            self.last_source_ns = 0
+            self.samples.clear()
+            self.native_hz = None
+        self.source_status = status
+        return changed
+
     def feed(self, status, samples):
         if status.get("bus_id", self.bus_id) != self.bus_id or any(
                 sample.get("bus_id", self.bus_id) != self.bus_id for sample in samples):
             raise ValueError("桥接数据源所属总线不匹配")
-        scope_changed = any(self.source_status.get(key) is not None and status.get(key) is not None
-                            and self.source_status[key] != status[key] for key in ("run_id", "connection_epoch"))
-        self.source_status = status
+        scope_changed = self._adopt_source_status(status)
+        if scope_changed is None:
+            return
+        samples = [sample for sample in samples if not _different_source(sample, status, _SOURCE_SESSION)]
         if samples:
             self.latest_sample = samples[-1]
         for sample in samples:

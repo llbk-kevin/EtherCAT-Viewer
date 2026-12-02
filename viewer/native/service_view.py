@@ -7,6 +7,7 @@ from threading import RLock
 from ..calibration import engineering_value
 from ..configuration import get_value
 from ..contracts import ContractError
+from ..contracts.state import status_order
 from ..pdo import FLAGS
 from ..topology import confirm, from_descriptors
 from .management import NativeManagementCache
@@ -29,6 +30,7 @@ _SOURCE_KEYS = (
     *_IDENTITY, "connection", "health", "ready", "control_mode", "period_ms", "expected_wkc", "wkc", "watchdog_ms",
     "errors", "missed", "source_drops", "reason", "last_error", "zero", "cycle_seq", "scheduled_seq", "missed_slots",
     "output_confirmation", "ordinary_output_confirmation", "last_exchange_confirmation", "safety_receipt", "ao", "session",
+    "status_revision", "status_captured_ns", "event_seq",
 )
 _MAX_SCOPES = 8
 _DISCOVERY_DEVICE_FIELDS = ("position", "slave_position", "id", "module_id", "station_id", "station_index",
@@ -157,6 +159,7 @@ class _ScopeState:
     config: dict
     status: dict
     sample_config: dict
+    config_status_order: tuple | None = None
     seen_online: bool = False
     review: dict | None = None
     review_devices: list = field(default_factory=list)
@@ -243,14 +246,22 @@ class NativeServiceView:
                     any(config["topology"].get(key) != value for key, value in checked.items())):
                 raise ValueError("待保存拓扑或网卡与本次发现结果不一致")
 
-    def adopt_status(self, status):
+    def adopt_status(self, status, *, config=None, confirmed_review=False):
         scope = scope_of(status)
         with self.lock:
             entry = self.scopes.get(scope)
             if entry is None:
                 raise ContractError("status_before_hello")
-            if status.get("event_seq", 0) < entry.status.get("event_seq", 0):
-                return self._discovery_status(entry, dict(status, typed=entry.typed), status)
+            capture = status_order(status)
+            config_capture = entry.config_status_order
+            if (config is not None and scope == self.current_scope
+                    and (config_capture is None or capture > config_capture or capture == config_capture and not capture[1])):
+                # 后到的配置回执仍需更新校准。普通状态事件不携带所应用的配置。
+                self.update_config(config, scope=scope, confirmed_review=confirmed_review)
+                entry.config_status_order = capture
+            previous = status_order(entry.status)
+            if capture < previous or capture == previous and capture[1]:
+                return self._discovery_status(entry, dict(status, typed=entry.typed), status, remember=False)
             # The C++ status event supplies the physical descriptions. Only REVIEW gets an unconfirmed catalogue.
             result = dict(entry.status, **status)
             self._discovery_status(entry, result, status)
@@ -274,21 +285,23 @@ class NativeServiceView:
             entry.status = result
             return self._status_for(entry)
 
-    def _discovery_status(self, entry, result, status):
+    def _discovery_status(self, entry, result, status, *, remember=True):
         descriptors = status.get("discovery", [])
         result.update(discovery=None, discovery_descriptors=descriptors)
         if status["connection"] != "REVIEW":
             return result
-        if entry.review is None and descriptors:
-            entry.review = from_descriptors(descriptors, self.bus_id, entry.config["topology"])
-            entry.review_devices = [_discovery_device(row) for row in entry.review["modules"]]
-        if entry.review is not None:
+        review, devices = entry.review, entry.review_devices
+        if review is None and descriptors:
+            review = from_descriptors(descriptors, self.bus_id, entry.config["topology"])
+            devices = [_discovery_device(row) for row in review["modules"]]
+            if remember:
+                entry.review, entry.review_devices = review, devices
+        if review is not None:
             if not entry.confirmed_review:
-                result.update(topology=entry.review, channels=entry.review["channels"],
-                              fingerprint=entry.review["fingerprint"])
-            topology = result.get("topology") or entry.review
-            result.update(devices=entry.review_devices,
-                          discovery=dict(topology, devices=entry.review_devices, can_confirm=not entry.review["issues"],
+                result.update(topology=review, channels=review["channels"], fingerprint=review["fingerprint"])
+            topology = result.get("topology") or review
+            result.update(devices=devices,
+                          discovery=dict(topology, devices=devices, can_confirm=not review["issues"],
                                          review_reason=result.get("reason")))
         return result
 
@@ -403,18 +416,29 @@ class NativeServiceView:
             state.seen_online = True
             catalog, profiles = state.channels, state.sample_config["channels"]
             session = state.status["session"]
-            if state.status["connection"] not in ("OP", "FAULT"):
+            if state.status["connection"] not in ("OP", "FAULT") and not state.status.get("cycle_seq"):
                 session += 1  # The first sample can precede the first 50 ms status event.
         rows = [sample_view(sample, catalog, profiles, session) for sample in native_samples]
         with self.lock:
             state.typed = rows[-1]["typed"]
         return rows
 
-    def source_status(self, scope, latest=None):
+    def source_status(self, scope, latest=None, *, previous=None):
         with self.lock:
+            if previous is not None and scope != self.current_scope:
+                return None
             entry = self.scopes[scope]
-            result = {key: entry.status.get(key) for key in _SOURCE_KEYS}
-        if latest:
+            status = entry.status
+            capture = status_order(status)
+            # 同周期快照可晚于环样本捕获，例如两次 PDO 间完成清零或授权变化。
+            newer_pdo = (latest and status["connection"] == "OP" and scope_of(latest) == scope
+                         and latest["session"] == status["session"] and latest["cycle_seq"] > (status.get("cycle_seq") or 0))
+            if (previous is not None and previous.get("_source_status_order") == capture
+                    and (not newer_pdo or latest["cycle_seq"] <= (previous.get("cycle_seq") or 0))):
+                return previous
+            result = {key: status.get(key) for key in _SOURCE_KEYS}
+        result["_source_status_order"] = capture
+        if newer_pdo:
             for key in ("health", "cycle_seq", "scheduled_seq", "missed_slots", "output_confirmation", "expected_wkc", "wkc", "session"):
                 result[key] = latest[key]
             result.update(ordinary_output_confirmation=latest["ordinary_output_confirmation"],

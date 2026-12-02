@@ -171,10 +171,62 @@ const char* receipt_name(SampleReceipt r) {
     default: return "unknown";
     }
 }
+using JsonRef = std::shared_ptr<const json>;
+JsonRef freeze(json value) { return std::make_shared<const json>(std::move(value)); }
+
+// Only these owned values and immutable revisions cross the owner/writer boundary.
+// The SOEM device, event queues, live Control, command ledger and clock stay in Impl.
+struct StatusFields {
+    Scope scope;
+    std::vector<double> last_request, last_ack_targets, effective_ack_targets, safety_targets;
+    Observation observation;
+    std::string connection = "DISCONNECTED", health = "NORMAL", intent = "manual_disconnect";
+    std::string reason, last_error, interface_name, zero_status = "等待连接";
+    uint64_t output_generation_floor = 0;
+    int expected = 0;
+    SampleReceipt safety = SampleReceipt::not_requested;
+    JsonRef config = freeze(nullptr), discovery = freeze(json::array()), hardware = freeze(json::object());
+    JsonRef watchdog_readback = freeze(nullptr), protection = freeze(nullptr);
+    std::map<std::string,JsonRef> management_status;
+    SampleHeader last;
+    bool desired = false, dc_enabled = false;
+    uint64_t period = 10 * ms, seq = 0, scheduled = 0, missed = 0, bad_since = 0;
+    uint64_t ack_seq = 0, effective_ack_seq = 0, safety_seq = 0, emergency = 0, retry_at = 0;
+    uint64_t event_seq = 0, lost_events = 0, lost_results = 0, lost_status = 0, drops = 0;
+    uint64_t errors = 0, connection_errors = 0, session = 0, bad = 0, status_cost = 0;
+    uint64_t last_status_drop_event = 0, last_status_drop_cycle = 0;
+    uint64_t status_capture_failures = 0;
+    std::string last_status_drop_epoch;
+    int64_t dc_error = 0;
+    explicit StatusFields(Scope s) : scope(std::move(s)) {}
+
+    json cycle_identity(uint64_t n) const {
+        if (!n) return nullptr;
+        auto v = identity(scope); v["cycle_seq"] = n; return v;
+    }
+    json confirmation(bool ordinary = false) const {
+        const bool latest_is_safety = !ordinary && safety_seq && seq == safety_seq;
+        uint64_t ack = ordinary ? ack_seq : effective_ack_seq;
+        return {{"requested",seq ? json(latest_is_safety ? safety_targets : last_request) : json(nullptr)},
+                {"attempt_cycle",cycle_identity(seq)},
+                {"last_ack",ack ? json(ordinary ? last_ack_targets : effective_ack_targets) : json(nullptr)},
+                {"last_ack_cycle",cycle_identity(ack)},{"state",receipt_name(latest_is_safety ? safety : last.output)},
+                {"safety_requested",!ordinary && safety_seq ? json(safety_targets) : json(nullptr)},
+                {"safety_cycle",cycle_identity(ordinary ? 0 : safety_seq)},
+                {"safety_state",receipt_name(ordinary ? SampleReceipt::not_requested : safety)}};
+    }
+};
+
+struct StatusSnapshot : StatusFields {
+    ControlSnapshot controls;
+    bool connected, is_ready;
+    uint64_t now, assembly_failures, revision;
+    json render() const;
+};
+
 } // namespace
 
-struct Engine::Impl {
-    Scope scope;
+struct Engine::Impl : StatusFields {
     EnginePort& port;
     const size_t payload_limit;
     DeviceFactory make_device;
@@ -185,8 +237,7 @@ struct Engine::Impl {
     Ledger retired{"retired-protection"};
     std::optional<Pending> pending;
     std::deque<Pending> protections;
-    json config = nullptr, discovery = json::array(), hardware = json::object();
-    json protection, shutdown_data, management_status = json::object();
+    json shutdown_data;
     std::vector<Read> reads;
     std::vector<ReadGroup> groups;
     size_t read_cursor = 0;
@@ -199,33 +250,25 @@ struct Engine::Impl {
     uint64_t min_watchdog = 0, watchdog_refreshed = 0;
     bool watchdog_known = true;
     std::vector<uint8_t> bytes;
-    SampleHeader last;
-    std::vector<double> last_request, last_ack_targets, effective_ack_targets, safety_targets;
-    Observation observation;
-    std::string connection = "DISCONNECTED", health = "NORMAL", intent = "manual_disconnect";
-    std::string reason, last_error, interface_name, zero_status = "等待连接";
-    bool stopped = false, handshook = false, desired = false, need_zero = false;
-    bool autoreconnect = true, dirty_samples = false, dc_enabled = false;
-    uint64_t birth, period = 10 * ms, next = 0, next_notify = 0, next_status = 0;
-    uint64_t seq = 0, scheduled = 0, missed = 0, bad_since = 0, good_since = 0, last_good = 0;
-    uint64_t last_send = 0, ack_seq = 0, effective_ack_seq = 0, safety_seq = 0, emergency = 0, retry_at = 0;
-    uint64_t output_generation_floor = 0;
+    bool stopped = false, handshook = false, need_zero = false;
+    bool autoreconnect = true, dirty_samples = false;
+    uint64_t birth, next = 0, next_notify = 0, next_status = 0;
+    uint64_t good_since = 0, last_good = 0;
+    uint64_t last_send = 0;
     uint64_t safety_send = 0, safety_receive = 0;
     int32_t safety_wkc = 0;
     bool safety_wkc_known = false;
-    uint64_t event_seq = 0, lost_events = 0, lost_results = 0, lost_status = 0, drops = 0;
     uint64_t scope_opened = 0;
     uint64_t active_deadline = 0, active_generation = 0;
     bool waiting_hello = false;
-    uint64_t errors = 0, connection_errors = 0, session = 0, bad = 0, next_management = 0;
-    uint64_t management_cost = 0, command_cost = 0, status_cost = 0, max_bad_time = 500 * ms;
+    mutable uint64_t status_revision = 0; // Single owner, globally increasing within this run.
+    uint64_t next_management = 0;
+    uint64_t management_cost = 0, command_cost = 0, max_bad_time = 500 * ms;
     unsigned max_bad = 10, retry_index = 0;
-    int expected = 0;
-    int64_t dc_integral = 0, dc_error = 0;
-    SampleReceipt safety = SampleReceipt::not_requested;
+    int64_t dc_integral = 0;
 
     Impl(Scope s, EnginePort& p, size_t slot, DeviceFactory factory, std::function<uint64_t()> timer)
-        : scope(std::move(s)), port(p), payload_limit(slot > slot_header_bytes ? slot-slot_header_bytes : 0),
+        : StatusFields(std::move(s)), port(p), payload_limit(slot > slot_header_bytes ? slot-slot_header_bytes : 0),
           make_device(std::move(factory)), clock(std::move(timer)), birth(clock()) {
         ledgers.push_back({scope.connection_epoch});
     }
@@ -261,21 +304,8 @@ struct Engine::Impl {
         }
         return true;
     }
-    json cycle_identity(uint64_t n) const {
-        if (!n) return nullptr;
-        auto v = identity(scope); v["cycle_seq"] = n; return v;
-    }
-    json confirmation(bool ordinary = false) const {
-        const bool latest_is_safety = !ordinary && safety_seq && seq == safety_seq;
-        uint64_t ack = ordinary ? ack_seq : effective_ack_seq;
-        return {{"requested",seq ? json(latest_is_safety ? safety_targets : last_request) : json(nullptr)},
-                {"attempt_cycle",cycle_identity(seq)},
-                {"last_ack",ack ? json(ordinary ? last_ack_targets : effective_ack_targets) : json(nullptr)},
-                {"last_ack_cycle",cycle_identity(ack)},{"state",receipt_name(latest_is_safety ? safety : last.output)},
-                {"safety_requested",!ordinary && safety_seq ? json(safety_targets) : json(nullptr)},
-                {"safety_cycle",cycle_identity(ordinary ? 0 : safety_seq)},
-                {"safety_state",receipt_name(ordinary ? SampleReceipt::not_requested : safety)}};
-    }
+    StatusSnapshot capture_status(uint64_t now) const;
+    void publish_status(uint64_t now);
     json status() const;
     Ledger* ledger(const std::string& epoch) {
         for (auto& l : ledgers) if (l.epoch == epoch) return &l;
@@ -335,11 +365,11 @@ struct Engine::Impl {
         seq = scheduled = missed = ack_seq = effective_ack_seq = safety_seq = last_send = last_good = good_since = bad_since = bad = 0;
         output_generation_floor = 0;
         safety_send=safety_receive=0; safety_wkc_known=false; safety_wkc=0;
-        observation = {}; last = {}; safety = SampleReceipt::not_requested; protection = nullptr;
+        observation = {}; last = {}; safety = SampleReceipt::not_requested; protection = freeze(nullptr);
         dc_error = dc_integral = 0;
         expected = 0; dc_enabled = false; management_cost = command_cost = 0;
         watchdogs.clear(); min_watchdog=watchdog_refreshed=0; watchdog_known=true;
-        management_status = json::object(); reads.clear(); groups.clear(); read_cursor = 0;
+        management_status.clear(); reads.clear(); groups.clear(); read_cursor = 0;
         next_status = 0;
     }
     void apply_config(const json& candidate, bool live);
@@ -364,35 +394,42 @@ struct Engine::Impl {
     uint64_t step();
 };
 
-json Engine::Impl::status() const {
-    auto out = control.snapshot();
+json StatusSnapshot::render() const {
+    auto out = controls.render();
     out.update(identity(scope));
-    const auto now = clock();
-    const bool is_ready = ready(now);
-    const json top = config.is_object() ? config.at("topology") : json::object();
+    const json top = config->is_object() ? config->at("topology") : json::object();
+    auto management = json::object();
+    for (const auto& [category, item] : management_status) management[category] = *item;
     out.update(json{{"mode","LIVE"},{"connection",connection},{"health",health},
         {"reason",is_ready && reason == waiting_for_zero_cycles ? "" : reason},
         {"last_error",last_error},{"zero",zero_status},{"ready",is_ready},{"cycle_seq",seq},{"session",session},
         {"scheduled_seq",scheduled},{"missed_slots",missed},{"missed",missed},{"period_ms",period/ms},
-        {"bus_name",config.is_object() ? config.value("name",std::string()) : ""},{"interface",interface_name},
+        {"bus_name",config->is_object() ? config->value("name",std::string()) : ""},{"interface",interface_name},
         {"topology",top},{"channels",top.value("channels",json::object())},{"fingerprint",top.value("fingerprint","")},
-        {"discovery",discovery},{"devices",hardware.value("devices",json::array())},
-        {"mapping",hardware.value("mapping",json::object())},{"hardware_details",hardware.value("hardware_details",json::array())},
-        {"watchdog_ms",hardware.value("watchdog",json(nullptr))},{"dc_enabled",dc_enabled},
-        {"watchdog_readback",hardware.value("watchdog_readback",json(nullptr))},
-        {"parameter_readback",{{"values",hardware.value("parameter_values",json::object())},{"connected",online()}}},
+        {"discovery",*discovery},{"devices",hardware->value("devices",json::array())},
+        {"mapping",hardware->value("mapping",json::object())},{"hardware_details",hardware->value("hardware_details",json::array())},
+        {"watchdog_ms",hardware->value("watchdog",json(nullptr))},{"dc_enabled",dc_enabled},
+        {"watchdog_readback",*watchdog_readback},
+        {"parameter_readback",{{"values",hardware->value("parameter_values",json::object())},{"connected",connected}}},
         {"expected_wkc",expected ? json(expected) : json(nullptr)},
         {"wkc",last.flags & sample_wkc_present ? json(last.wkc) : json(nullptr)},{"errors",errors},
-        {"event_seq",event_seq},{"lost_events",lost_events},{"lost_results",lost_results},{"dropped",lost_status},
+        {"event_seq",event_seq},{"lost_events",lost_events},{"lost_results",lost_results},
+        {"dropped",lost_status+assembly_failures+status_capture_failures},
         {"source_drops",drops},{"emergency_seq",emergency},{"output_generation_floor",output_generation_floor},
         {"recovery_intent",intent},{"desired_connected",desired},
         {"reconnect_at_ns",retry_at},{"connection_errors",connection_errors},{"recovery",observation.stats()},
         {"bad_count",bad},{"bad_duration_ms",bad ? double(now-bad_since)/ms : 0},
-        {"management_status",management_status},{"status_cost_ns",status_cost},
+        {"management_status",std::move(management)},{"status_cost_ns",status_cost},
+        {"status_captured_ns",now},{"status_revision",revision},{"status_enqueue_drops",lost_status},
+        {"status_build_failures",assembly_failures},
+        {"status_capture_failures",status_capture_failures},
+        {"last_status_drop_epoch",last_status_drop_epoch},{"last_status_drop_event_seq",last_status_drop_event},
+        {"last_status_drop_cycle_seq",last_status_drop_cycle},
+        {"status_config_revision",config->is_object() ? config->value("revision",json(nullptr)) : json(nullptr)},
         {"dc_error_ns",dc_enabled && seq ? json(dc_error) : json(nullptr)},
         {"output_confirmation",confirmation()},{"ordinary_output_confirmation",confirmation(true)},
-        {"last_protection",protection},{"safety_receipt",protection}});
-    if (!online()) {
+        {"last_protection",*protection},{"safety_receipt",*protection}});
+    if (!connected) {
         out["last_exchange_confirmation"] = out["output_confirmation"];
         auto& current = out["output_confirmation"]; current["state"] = "unknown";
         if (safety_seq && safety_seq == seq) {
@@ -402,6 +439,47 @@ json Engine::Impl::status() const {
         }
     }
     return out;
+}
+
+StatusSnapshot Engine::Impl::capture_status(uint64_t now) const {
+    return {*this,control.capture(),online(),ready(now),now,port.status_build_failures(),++status_revision};
+}
+
+json Engine::Impl::status() const {
+    const auto start = monotonic_ns();
+    auto result = capture_status(clock()).render();
+    result["synchronous_status_cost_ns"] = monotonic_ns()-start;
+    return result;
+}
+
+void Engine::Impl::publish_status(uint64_t now) {
+    const auto envelope_seq=++event_seq;
+    const auto start = monotonic_ns();
+    auto snapshot = capture_status(now);
+    // Preserve the existing status field: events observed before this publication.
+    snapshot.event_seq=envelope_seq-1;
+    StatusStamp stamp{scope,snapshot.revision,envelope_seq,seq,now};
+    const auto captured = monotonic_ns();
+    auto render = [snapshot=std::move(snapshot),start,captured,envelope_seq]() {
+        const auto assembling = monotonic_ns();
+        auto details = snapshot.render();
+        const auto assembled = monotonic_ns();
+        details["status_owner_capture_ns"] = captured-start;
+        details["status_queue_wait_ns"] = assembling-captured;
+        details["status_assembly_ns"] = assembled-assembling;
+        details["status_assembled_ns"] = assembled;
+        auto payload = identity(snapshot.scope);
+        payload.update(json{{"event_version",1},{"event_seq",envelope_seq},{"occurred_ns",snapshot.now},
+                            {"cycle_seq",nullptr},{"name","status"},{"details",std::move(details)}});
+        return Frame{FrameKind::event,std::move(payload)};
+    };
+    if (!port.send_status(std::move(render),std::move(stamp))) {
+        ++lost_status;
+        last_status_drop_epoch=scope.connection_epoch;
+        last_status_drop_event=event_seq;
+        last_status_drop_cycle=seq;
+    }
+    status_cost = monotonic_ns()-start;
 }
 
 void Engine::Impl::apply_config(const json& candidate, bool live) {
@@ -437,18 +515,18 @@ void Engine::Impl::apply_config(const json& candidate, bool live) {
     }
     json saved = candidate;
     if (live && online()) {
-        auto old_hw = config.at("hardware"), new_hw = settings;
+        auto old_hw = config->at("hardware"), new_hw = settings;
         for (auto key : {"period_ms","receive_timeout_us"}) { old_hw.erase(key); new_hw.erase(key); }
-        require(old_hw == new_hw && top == config.at("topology") && candidate.at("modules") == config.at("modules"),
+        require(old_hw == new_hw && top == config->at("topology") && candidate.at("modules") == config->at("modules"),
                 "硬件、模块或拓扑变化需要断开并重新核对");
         for (const auto& row : catalog.at("ao")) {
             auto id = row.at("id").get<std::string>();
             auto profile = [](const json& cfg,const std::string& ch) {
                 return cfg.at("channels").value(ch,json::object()).value("calibration",json(nullptr));
             };
-            require(profile(candidate,id) == profile(config,id),"输出校准变化需要断开并重连");
+            require(profile(candidate,id) == profile(*config,id),"输出校准变化需要断开并重连");
         }
-        require(candidate.at("faults").at("policies").at("bus") == config.at("faults").at("policies").at("bus"),
+        require(candidate.at("faults").at("policies").at("bus") == config->at("faults").at("policies").at("bus"),
                 "总线故障策略变化需要清零并重连");
         require(ao.empty() || (watchdog_known && min_watchdog>=uint64_t(duration)*ms+std::max<uint64_t>(50*ms,2*period_ns)),
                 "实测最短输出看门狗不足以覆盖新容错窗口");
@@ -467,7 +545,7 @@ void Engine::Impl::apply_config(const json& candidate, bool live) {
                 SampleTypedKind::counter : SampleTypedKind::temperature;
     }
     if (period_ns != period) { dc_integral = 0; next = clock()+period_ns; }
-    scaling = std::move(maps); config = std::move(saved); period = period_ns;
+    scaling = std::move(maps); config = freeze(std::move(saved)); period = period_ns;
     autoreconnect = reconnect; max_bad = unsigned(consecutive); max_bad_time = uint64_t(duration)*ms;
 }
 
@@ -481,7 +559,7 @@ void Engine::Impl::build_reads() {
         auto& g = groups[it->second];
         reads.push_back({p,address,sub,size,cat,std::move(field),std::move(path),it->second,g.count++});
     };
-    for (const auto& row : config.at("topology").at("modules")) {
+    for (const auto& row : config->at("topology").at("modules")) {
         int p = row.at("position");
         auto id = row.at("id").get<std::string>(), kind = row.at("kind").get<std::string>();
         auto prefix = std::to_string(p)+"/";
@@ -521,7 +599,7 @@ void Engine::Impl::build_reads() {
             if (kind == "temperature") add(p,"parameter","filter",0x8000,0x15,2,"modules/"+id+"/filter");
         }
     }
-    reachable.assign(config.at("topology").at("modules").size(),1);
+    reachable.assign(config->at("topology").at("modules").size(),1);
     next_management = now;
 }
 
@@ -542,8 +620,8 @@ void Engine::Impl::safe_close(bool safe, json* setup_errors) {
     if (setup_errors) *setup_errors = bus->take_setup_access_errors();
     bus.reset();
     if (safe && operated) {
-        protection = {{"kind","close_zero"},{"requested",std::vector<double>(ao.size(),0.0)},
-                      {"state",ok ? "acknowledged" : "unknown"},{"occurred_ns",clock()},{"error",error}};
+        protection = freeze({{"kind","close_zero"},{"requested",std::vector<double>(ao.size(),0.0)},
+                      {"state",ok ? "acknowledged" : "unknown"},{"occurred_ns",clock()},{"error",error}});
         zero_status = ok ? "零目标已收到 WKC 确认" : "输出状态无法确认";
         // Close uses unnumbered transfers. Its receipt belongs to lifecycle
         // evidence and cannot change the last numbered attempt or safety cycle.
@@ -568,14 +646,14 @@ json Engine::Impl::report_setup_access(const char* operation, const char* error)
 
 json Engine::Impl::scan(const std::string& interface) {
     require(!online(),"请先断开当前总线再扫描");
-    require(!config.is_null(),"请先配置总线");
+    require(!config->is_null(),"请先配置总线");
     desired = false; retry_at = 0; intent = "manual_scan";
     zero("重新扫描，撤销旧控制"); safe_close(true); rotate();
     interface_name = interface;
-    hardware = json::object(); discovery = json::array();
+    hardware = freeze(json::object()); watchdog_readback = freeze(nullptr); discovery = freeze(json::array());
     try {
         bus = make_device(interface,[this]{return interrupted() || command_expired();});
-        discovery = bus->scan();
+        discovery = freeze(bus->scan());
         require(!command_expired(),"扫描命令已过期或控制代次已撤销");
         connection = "REVIEW"; health = "NORMAL"; reason = "请核对发现的站组、模块和通道";
         zero_status = "扫描阶段，尚未进入输出运行";
@@ -598,23 +676,23 @@ void Engine::Impl::schedule_retry() {
 }
 
 json Engine::Impl::connect(const std::string& interface) {
-    require(!online() && !config.is_null(),"请先配置并断开当前总线");
+    require(!online() && !config->is_null(),"请先配置并断开当前总线");
     require(!bus || interface_name == interface,"所选网卡与本次扫描不一致");
-    auto selected = config.at("hardware").value("interface",std::string());
+    auto selected = config->at("hardware").value("interface",std::string());
     require(selected.empty() || selected == interface,"所选网卡与配置不一致");
     zero("连接代次更新"); rotate(); interface_name = interface;
     desired = true; intent = "connected"; retry_at = 0; connection = "CONNECTING"; health = "RECOVERING";
-    hardware = json::object(); zero_status = "输出状态无法确认";
+    hardware = freeze(json::object()); watchdog_readback = freeze(nullptr); zero_status = "输出状态无法确认";
     const char* operation = "scan";
     json scan_evidence;
     try {
         if (!bus) {
-            discovery = json::array(); bus = make_device(interface,[this]{return interrupted() || command_expired();});
-            discovery = bus->scan();
+            discovery = freeze(json::array()); bus = make_device(interface,[this]{return interrupted() || command_expired();});
+            discovery = freeze(bus->scan());
             require(!command_expired(),"连接命令已过期或控制代次已撤销");
             scan_evidence = report_setup_access(operation);
         }
-        if (!same_hardware(config.at("topology"),discovery)) {
+        if (!same_hardware(config->at("topology"),*discovery)) {
             connection = "REVIEW"; health = "NORMAL"; desired = false; reason = "拓扑需要人工核对，输出保持锁定";
             return scan_evidence;
         }
@@ -634,18 +712,19 @@ json Engine::Impl::connect(const std::string& interface) {
 }
 
 void Engine::Impl::enter_op() {
-    control.configure(config);
-    bus->configure(config,control.zero_drive(),control.bus_failure_drive());
+    control.configure(*config);
+    bus->configure(*config,control.zero_drive(),control.bus_failure_drive());
     require(!interrupted() && !command_expired(),"设备配置完成前命令已过期或收到保护请求");
-    hardware = bus->describe(); expected = hardware.at("expected_wkc");
+    hardware = freeze(bus->describe());
+    watchdog_readback = freeze(hardware->value("watchdog_readback",json(nullptr))); expected = hardware->at("expected_wkc");
     require(expected > 0,"设备返回无效期望 WKC");
-    const auto wd=hardware.value("watchdog_readback",json::object());
+    const auto& wd=*watchdog_readback;
     const auto now=clock();
     if (!ao.empty()) {
         require(wd.value("state","")=="enabled" && wd.contains("min_timeout_ns") &&
                 wd.at("min_timeout_ns").is_number_unsigned(),"不能确认所有输出的硬件看门狗");
         min_watchdog=wd.at("min_timeout_ns");
-        const auto& modules=config.at("topology").at("modules");
+        const auto& modules=config->at("topology").at("modules");
         const auto count=std::count_if(modules.begin(),modules.end(),[](const json& row){return row.at("kind")=="ao";});
         require(min_watchdog>=max_bad_time+std::max<uint64_t>(50*ms,2*period) && wd.at("modules").size()==count,
                 "输出看门狗目录不完整或回读值不足以覆盖容错窗口");
@@ -655,7 +734,7 @@ void Engine::Impl::enter_op() {
         }
         watchdog_refreshed=now;
     }
-    dc_enabled = hardware.value("dc_enabled",false);
+    dc_enabled = hardware->value("dc_enabled",false);
     build_reads();
     report_setup_access("configure");
     next = clock(); ++session; health = session == 1 ? "NORMAL" : "RECOVERING"; connection = "OP";
@@ -671,7 +750,7 @@ std::vector<size_t> Engine::Impl::affected_outputs(const std::string& action, co
                 for(const auto& i:entry.value().at("outputs")) indices.push_back(i.get<size_t>());
         }
     } else {
-        auto& catalog=config.at("topology").at("channels").at("ao");
+        auto& catalog=config->at("topology").at("channels").at("ao");
         for(size_t i=0;i<catalog.size();++i) {
             const auto& id=catalog[i].at("id");
             if ((args.contains("channel_id") && args.at("channel_id")==id) ||
@@ -791,8 +870,8 @@ void Engine::Impl::execute(const Key& key, const json& p, uint64_t now) {
             require(!bus || (action == "runtime_config" && online()),"硬件配置需要断开后应用");
             apply_config(args.at("config"),action == "runtime_config");
         } else if (action == "set_period") {
-            require(!config.is_null() && (!bus || online()),"请先完成总线配置");
-            auto cfg = config; cfg["hardware"]["period_ms"] = args.at("period_ms"); apply_config(cfg,online());
+            require(!config->is_null() && (!bus || online()),"请先完成总线配置");
+            auto cfg = *config; cfg["hardware"]["period_ms"] = args.at("period_ms"); apply_config(cfg,online());
         } else if (action == "scan") {
             scan_evidence = scan(args.at("interface"));
         } else if (action == "connect") {
@@ -802,11 +881,11 @@ void Engine::Impl::execute(const Key& key, const json& p, uint64_t now) {
             require(bus && connection == "REVIEW","请先扫描并核对物理拓扑");
             const auto& cfg = args.at("config");
             require(cfg.at("hardware").at("interface") == interface_name,"确认的网卡不匹配");
-            require(same_hardware(cfg.at("topology"),discovery),"确认的身份与本次扫描结果不匹配");
+            require(same_hardware(cfg.at("topology"),*discovery),"确认的身份与本次扫描结果不匹配");
             if (args.contains("fingerprint"))
                 require(args.at("fingerprint") == cfg.at("topology").at("fingerprint"),"确认的拓扑指纹不匹配");
             apply_config(cfg,false); reason = "拓扑已确认，可以建立零输出连接";
-            auto value = status(); value["bus_config"] = config;
+            auto value = status(); value["bus_config"] = *config;
             return finish(key,response("completed","",std::move(value)));
         } else if (action == "maintenance_read") {
             auto value = maintenance(args,deadline);
@@ -890,11 +969,11 @@ json Engine::Impl::safety_exchange(const char* kind, bool track) {
             std::copy(safety_targets.begin(),safety_targets.end(),effective_ack_targets.begin());
         }
     }
-    protection = {{"kind",kind},{"requested",control.targets()},{"state",receipt_name(state)},
+    protection = freeze({{"kind",kind},{"requested",control.targets()},{"state",receipt_name(state)},
                   {"wkc",present ? json(wkc) : json(nullptr)},{"expected_wkc",expected},{"error",error},
                   {"send_ns",send ? json(send) : json(nullptr)},{"return_ns",receive ? json(receive) : json(nullptr)},
-                  {"occurred_ns",clock()}};
-    return protection;
+                  {"occurred_ns",clock()}});
+    return *protection;
 }
 
 void Engine::Impl::fault(const std::string& message, const char* cause, uint64_t occurred, uint64_t anchor) {
@@ -1030,15 +1109,15 @@ void Engine::Impl::cycle(uint64_t now) {
         safety_send=last.send_ns; safety_receive=last.receive_ns; safety_wkc=last.wkc;
         safety_wkc_known=(last.flags & sample_wkc_present)!=0;
         std::copy(last_request.begin(),last_request.end(),safety_targets.begin());
-        protection = {{"kind",web_protection ? "web_policy" : "zero_request"},{"state",receipt_name(safety)},{"requested",last_request},
+        protection = freeze({{"kind",web_protection ? "web_policy" : "zero_request"},{"state",receipt_name(safety)},{"requested",last_request},
                       {"wkc",last.flags & sample_wkc_present ? json(last.wkc) : json(nullptr)},
-                      {"send_ns",last.send_ns},{"return_ns",last.receive_ns},{"occurred_ns",occurred}};
+                      {"send_ns",last.send_ns},{"return_ns",last.receive_ns},{"occurred_ns",occurred}});
         if(need_zero) need_zero = !output_ack;
     }
     if(replaces_pending) end_pending("rejected","网页失联保护已在发送前取代原控制目标",
-                                     {{"cycle",cycle_identity(seq)},{"safety_receipt",protection}});
+                                     {{"cycle",cycle_identity(seq)},{"safety_receipt",*protection}});
     if(web_protection) emit("diagnostic",{{"category","runtime"},{"severity","warning"},{"message","已执行网页失联策略"},
-                                          {"safety_receipt",protection}},occurred,seq);
+                                          {"safety_receipt",*protection}},occurred,seq);
     if (watchdog_gap) {
         ++errors; observation.observe(2,now);
         last.error=SampleError::link_lost;
@@ -1174,12 +1253,12 @@ void Engine::Impl::read_one(Read& job, uint64_t deadline, bool maintenance_mode)
     else if (state == "partial" || state == "needs_maintenance") g.due = timestamp;
     g.retry_after = state == "deferred" ? timestamp+100*ms : 0;
     const auto publish = [&] {
-        management_status[job.category] = r;
+        management_status[job.category] = freeze(r);
         emit("management",std::move(r),timestamp,seq);
     };
     if(r.contains("watchdog_readback")) {
         const auto& snapshot=r.at("watchdog_readback");
-        hardware["watchdog_readback"]=snapshot;
+        watchdog_readback=freeze(snapshot);
         const auto wd_state=snapshot.at("state").get<std::string>();
         watchdog_known=wd_state=="enabled" || wd_state=="no_outputs";
         if(wd_state=="enabled") min_watchdog=snapshot.at("min_timeout_ns");
@@ -1243,7 +1322,7 @@ json Engine::Impl::maintenance(const json& args, uint64_t deadline) {
     require(it != reads.end(),"没有与请求匹配的待维护读取");
     // The fixed SOEM mailbox send+receive reserve is 22 ms. Also cover a
     // second PDO timeout on each side and one complete scheduled period.
-    auto exchange_budget=uint64_t(config.at("hardware").value("receive_timeout_us",2000))*1000;
+    auto exchange_budget=uint64_t(config->at("hardware").value("receive_timeout_us",2000))*1000;
     auto needed=22*ms+2*exchange_budget+period;
     require(watchdog_known,"输出看门狗回读未知，无法核准维护窗口");
     for(const auto& wd:watchdogs)
@@ -1262,7 +1341,7 @@ json Engine::Impl::maintenance(const json& args, uint64_t deadline) {
         fault("退出维护时未确认零目标","maintenance_zero_failure",clock(),seq);
         throw std::runtime_error("维护完成后输出状态无法确认");
     }
-    auto readback = management_status.at(target);
+    auto readback = *management_status.at(target);
     emit("diagnostic",{{"category","connection"},{"severity","info"},{"message","零输出维护窗口已结束"},
                        {"maintenance",readback},{"before",before},{"after",after}},clock(),seq);
     return {{"target",target},{"readback",std::move(readback)},{"protection",after}};
@@ -1286,9 +1365,11 @@ void Engine::Impl::shutdown(const std::string& why) {
     if (dirty_samples) { port.notify_samples(); dirty_samples = false; }
     shutdown_data = identity(scope);
     shutdown_data.update(json{{"event","native_cleanup"},{"reason",why},{"session",session},{"cycle_seq",seq},
-        {"occurred_ns",clock()},{"was_online",was_online},{"protection",protection},{"zero",zero_status},
-        {"zero_requested",was_online},{"zero_acknowledged",was_online ? json(protection.at("state") == "acknowledged") : json(nullptr)},
-        {"source_drops",drops},{"lost_results",lost_results},{"lost_events",lost_events}});
+        {"occurred_ns",clock()},{"was_online",was_online},{"protection",*protection},{"zero",zero_status},
+        {"zero_requested",was_online},{"zero_acknowledged",was_online ? json(protection->at("state") == "acknowledged") : json(nullptr)},
+        {"source_drops",drops},{"lost_results",lost_results},{"lost_events",lost_events},
+        {"status_enqueue_drops",lost_status},{"status_capture_failures",status_capture_failures},
+        {"status_build_failures",port.status_build_failures()}});
     const bool queued=emit("shutdown",shutdown_data,clock());
     shutdown_data["control_event_queued"]=queued;
 }
@@ -1369,7 +1450,14 @@ uint64_t Engine::Impl::step() {
         port.notify_samples(); dirty_samples = false; next_notify = now+5*ms;
     }
     if (now >= next_status && port.ready()) {
-        emit("status",status(),now); status_cost = clock()-now; next_status = now+50*ms;
+        try { publish_status(now); }
+        catch (const std::exception&) {
+            ++status_capture_failures;
+            last_status_drop_event=event_seq;
+            last_status_drop_cycle=seq;
+            last_status_drop_epoch=scope.connection_epoch;
+        }
+        next_status = now+50*ms;
     }
     // After any overrun, advance past elapsed deadlines before sleeping.
     now = clock();

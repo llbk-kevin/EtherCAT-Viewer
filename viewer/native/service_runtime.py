@@ -9,6 +9,7 @@ from threading import Event, Lock, Thread
 import time
 
 from ..contracts import Command, ContractError, FrameKind
+from ..contracts.state import status_order
 from .service_view import NativeServiceView, diagnostic_event, scope_of
 from .transport import NativeTransport
 
@@ -440,10 +441,11 @@ class NativeRuntime:
         if result.get("ok") and isinstance(data, dict) and "connection" in data:
             scope = scope_of(data)
             action = request["action"] if request is not None else None
+            config = None
             if scope == self.current_scope and action in ("configure", "runtime_config", "confirm_topology"):
                 config = data.get("bus_config") if action == "confirm_topology" else request["args"]["config"]
-                self.view.update_config(config, scope=scope, confirmed_review=action == "confirm_topology")
-            processed["result"] = self._with_metrics(self.view.adopt_status(data))
+            processed["result"] = self._with_metrics(self.view.adopt_status(data, config=config,
+                                                                          confirmed_review=action == "confirm_topology"))
             self._publish_management_alerts(self.view.take_buffered_alerts())
         return processed
 
@@ -531,6 +533,12 @@ class NativeRuntime:
         packet = dict(status=self._with_metrics(state), samples=samples, published_ns=time.perf_counter_ns(), scope=scope)
         if not _offer(self.source, packet):
             self._metric("source_queue_drops", len(samples))
+
+    def refresh_source_status(self, scope, previous, latest):
+        state = self.view.source_status(scope, latest, previous=previous)
+        if state is None or scope != self.current_scope:
+            return None
+        return previous if state is previous else self._with_metrics(state)
 
     def _publish_telemetry(self, scope, samples):
         packet = dict(status=self._with_metrics(self.view.status(scope)), samples=samples,
@@ -651,7 +659,7 @@ class NativeRuntime:
         scope = self.current_scope
         rows = telemetry.pop(scope, [])
         state = self.view.status(scope)
-        watermark = scope, state.get("event_seq"), state.get("connection")
+        watermark = scope, status_order(state), state.get("connection")
         if rows or watermark != self._telemetry_watermark:
             self._publish_telemetry(scope, rows)
         if watermark != self._telemetry_watermark:

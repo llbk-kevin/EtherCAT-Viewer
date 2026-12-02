@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -15,6 +16,23 @@
 namespace viewer {
 
 enum class FaultSource { bus, web, tcp };
+
+struct CardLayout {
+    std::string id;
+    std::vector<std::size_t> outputs;
+};
+
+// Frozen presentation data, without tokens, waveform tables or live Control references.
+struct ControlSnapshot {
+    struct Card { std::shared_ptr<const CardLayout> layout; bool armed, claimed; };
+    struct Wave { std::size_t channel; const char* shape; double frequency; std::optional<double> peak; };
+    bool tcp = false;
+    std::vector<double> targets, confirmed;
+    std::vector<std::size_t> web_channels;
+    std::vector<Card> cards;
+    std::vector<Wave> waves;
+    json render() const;
+};
 
 // Called exclusively on the thread that owns Hardware. Core supplies command
 // admission, clock, connection readiness and the PDO result.
@@ -55,6 +73,7 @@ public:
     }
     bool stale_owner(std::uint64_t generation) const noexcept;
     json snapshot() const;
+    ControlSnapshot capture() const;
 
 private:
     enum class WaveKind { off, sine, triangle, square, table };
@@ -96,8 +115,8 @@ private:
         bool protected_zero = false;
     };
     struct Card {
-        std::string id, token;
-        std::vector<std::size_t> outputs;
+        std::shared_ptr<const CardLayout> layout;
+        std::string token;
         bool active = true, armed = false, claimed = false;
         bool pending_arm = false, pending_claim = false;
     };
