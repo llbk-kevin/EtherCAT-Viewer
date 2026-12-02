@@ -1,10 +1,9 @@
 import json
 import subprocess
-from types import SimpleNamespace
 
 import pytest
 
-from viewer import hardware
+from viewer import adapters, hardware
 
 GUID = "A17A58C3-BB4A-44ED-9C0E-745E859A85BE"
 OTHER_GUID = "49A6C1BC-3F92-4F71-BA50-46B1F981553A"
@@ -25,10 +24,9 @@ def test_adapter_listing_matches_npcap_and_windows_guid(monkeypatch):
         assert "Get-NetAdapter -Physical | Where-Object InterfaceType -eq 6" in argv[-1]
         return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(rows))
 
-    monkeypatch.setattr(hardware.subprocess, "run", run)
-    monkeypatch.setattr(hardware, "load_driver", lambda: SimpleNamespace(
-        find_adapters=lambda: [SimpleNamespace(name=INTERFACE.lower().encode())]))
-    result = hardware.adapters()
+    monkeypatch.setattr(adapters.subprocess, "run", run)
+    monkeypatch.setattr(adapters, "_capture_interfaces", lambda: [INTERFACE.lower()])
+    result = adapters.adapters()
     assert result["error"] is None
     first, second = result["items"]
     assert first["guid"] == GUID and first["interface"] == INTERFACE.lower()
@@ -43,15 +41,15 @@ def test_adapter_listing_matches_npcap_and_windows_guid(monkeypatch):
     (INTERFACE, [adapter(interface=None)], "Npcap 无法访问"),
 ])
 def test_connection_revalidates_selected_adapter(monkeypatch, interface, rows, message):
-    monkeypatch.setattr(hardware, "adapters", lambda: {"items": rows, "error": None})
+    monkeypatch.setattr(adapters, "adapters", lambda: {"items": rows, "error": None})
     with pytest.raises(ValueError, match=message):
-        hardware.check_adapter(interface)
+        adapters.check_adapter(interface)
 
 
 def test_connection_uses_current_npcap_identifier(monkeypatch):
     row = adapter(interface=INTERFACE.lower())
-    monkeypatch.setattr(hardware, "adapters", lambda: {"items": [row], "error": None})
-    assert hardware.check_adapter(INTERFACE) == row
+    monkeypatch.setattr(adapters, "adapters", lambda: {"items": [row], "error": None})
+    assert adapters.check_adapter(INTERFACE) == row
 
 
 def test_bus_lock_excludes_only_same_guid():

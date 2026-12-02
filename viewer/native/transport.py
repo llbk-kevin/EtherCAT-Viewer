@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
 import ctypes
+import inspect
 import math
 import os
 import re
@@ -543,8 +544,9 @@ class NativeTransport:
     一个 transport 对应一个子进程。连接换代通过同一管道协商。
     """
 
-    def __init__(self, api, atomic, token, run_id, bus_id):
+    def __init__(self, api, atomic, token, run_id, bus_id, *, before_hello_ack=None):
         self._api, self._atomic = api, atomic
+        self._before_hello_ack = before_hello_ack
         self._base = "Local\\ecv-" + token
         self._peer = run_id, bus_id
         self._pipe = self._control = self._event = self._ring = self._hello = None
@@ -562,8 +564,15 @@ class NativeTransport:
 
     @classmethod
     def open(cls, token, expected_run_id, expected_bus_id, timeout=5.0, *, atomic_library=None,
-             write_generation=1, progress_ns=None):
-        """核验并初始化控制页后回显 HELLO。初始租约默认使用打开调用时刻。"""
+             write_generation=1, progress_ns=None, before_hello_ack=None):
+        """初始化控制页，并在确认首次或换代 HELLO 前运行目录登记回调。
+
+        回调是接收 HELLO 副本的同步短函数。在换代期间，接收者串行执行此
+        回调。回调只登记对应代次的目录与配置，传输操作由调用者随后执行。
+        初始租约默认使用打开调用时刻。
+        """
+        if before_hello_ack is not None and not callable(before_hello_ack):
+            raise TypeError("before_hello_ack must be callable")
         if progress_ns is None:
             progress_ns = time.perf_counter_ns()
         if type(token) is not str or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", token):
@@ -572,7 +581,7 @@ class NativeTransport:
         deadline = _deadline(timeout)
         api = _WinApi()
         atomic = _Atomic(atomic_library or _default_atomic_library())
-        client = cls(api, atomic, token, run_id, bus_id)
+        client = cls(api, atomic, token, run_id, bus_id, before_hello_ack=before_hello_ack)
         try:
             client._pipe = _Pipe(api, "\\\\.\\pipe\\ecv-" + token, deadline)
             frame = client._read_one(deadline)
@@ -654,6 +663,13 @@ class NativeTransport:
                     raise ContractError("control_mapping_mismatch")
                 self._event = _require_handle(self._api.OpenEventW(0x00100000, False, self._base + "-samples"))
                 self.heartbeat(*initial_lease)
+            # Hold no writer, sample, or control lock while calling the service.
+            if self._before_hello_ack is not None:
+                result = self._before_hello_ack(dict(hello))
+                if inspect.isawaitable(result):
+                    if inspect.iscoroutine(result):
+                        result.close()
+                    raise TypeError("before_hello_ack must run synchronously")
             with self._lock_writer(deadline):
                 self._check_open()
                 try:
@@ -706,7 +722,7 @@ class NativeTransport:
                     with self._control_lock:
                         for _ in range(received):
                             self._control.increment(_CONTROL_RECEIVED_FRAMES)
-        except (OSError, ContractError):
+        except BaseException:
             if self._read_error is None:
                 self.close()
             raise

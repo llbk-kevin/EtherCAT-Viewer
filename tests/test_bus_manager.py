@@ -10,7 +10,8 @@ def test_global_zero_revokes_every_lease_before_waiting_for_acknowledgements():
     actions = []
     manager = BusManager.__new__(BusManager)
     def runtime(name, fail=False):
-        async def stop(reason):
+        async def stop(reason,**options):
+            assert options["emergency"]
             actions.append((name,"stop"))
         async def request(action,args):
             assert actions[:2] == [("A","revoke"),("B","revoke")]

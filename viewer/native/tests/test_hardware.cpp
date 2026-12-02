@@ -5,11 +5,13 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <iostream>
 #include <limits>
 #include <map>
 #include <stdexcept>
 #include <thread>
+#include <tuple>
 
 using namespace viewer;
 namespace {
@@ -184,6 +186,12 @@ void codec_tests() {
 
 // Link-time substitute of the pinned SOEM C API. This object only participates
 // in this executable, never in the production worker. No capture device opens.
+struct SdoReply {
+    int wkc;
+    std::optional<int> size_out;
+    std::vector<ec_errort> errors;
+};
+using SdoKey = std::tuple<uint16_t,uint16_t,uint8_t>;
 struct SimBus {
     bool opened = false, request_op = false, corrupt_mapping = false, corrupt_readback = false;
     int wkc = 2, reads = 0, receives = 0, expected_receive_us = 420, ao_count = 1;
@@ -194,6 +202,14 @@ struct SimBus {
     uint16_t watchdog_ticks = 0, second_watchdog_ticks = 0, port_links = 0;
     uint8_t sm_control = 4, sm_enable = 1;
     std::map<std::pair<int,int>,uint32_t> params, second_params;
+    std::map<std::pair<uint16_t,uint16_t>,int> read_wkc;
+    std::map<uint16_t,std::deque<int>> write_wkc;
+    std::map<SdoKey,SdoReply> sdo_read_replies, sdo_write_replies;
+    std::deque<ec_errort> soem_errors;
+    std::vector<ec_errort> map_errors;
+    int map_calls = 0, map_output_bytes = 8, map_output_bits = 64, map_output_offset = 0;
+    std::optional<int> map_image_bytes;
+    bool last_config_read = false;
     std::array<int16_t,4> last_frame{};
 } sim;
 const std::string adapter = R"(\Device\NPF_{0281aa02-a16e-4c43-9835-01e101e3a1ec})";
@@ -250,6 +266,8 @@ int ecx_writestate(ecx_contextt* ctx,uint16) {
 uint16 ecx_statecheck(ecx_contextt*,uint16,uint16,int) { return sim.state; }
 int ecx_FPRD(ecx_portt*,uint16 pos,uint16 addr,uint16 size,void* data,int) {
     ++sim.reads;
+    if (const auto reply = sim.read_wkc.find({pos,addr}); reply != sim.read_wkc.end())
+        return reply->second;
     std::memset(data,0,size);
     auto bytes = static_cast<uint8_t*>(data);
     if (addr == 0x0810) { bytes[2]=8; bytes[4]=sim.sm_control; bytes[6]=sim.sm_enable; }
@@ -267,10 +285,31 @@ int ecx_FPWR(ecx_portt*,uint16 pos,uint16 addr,uint16,void* data,int) {
     if (addr == 0x0814) sim.sm_control = bytes[0];
     if (addr == 0x0816) sim.sm_enable = bytes[0];
     if (addr == 0x0420) std::memcpy(pos == 3 ? &sim.second_watchdog_ticks : &sim.watchdog_ticks,bytes,2);
+    if (auto reply = sim.write_wkc.find(addr); reply != sim.write_wkc.end() && !reply->second.empty()) {
+        const int wkc = reply->second.front();
+        reply->second.pop_front();
+        return wkc;
+    }
     return 1;
+}
+boolean ecx_poperror(ecx_contextt*,ec_errort* error) {
+    if (sim.soem_errors.empty()) return FALSE;
+    *error = sim.soem_errors.front();
+    sim.soem_errors.pop_front();
+    return TRUE;
 }
 int ecx_SDOread(ecx_contextt*,uint16 pos,uint16 index,uint8 sub,boolean,int* size,void* data,int) {
     ++sim.reads;
+    if (auto it = sim.sdo_read_replies.find({pos,index,sub}); it != sim.sdo_read_replies.end()) {
+        const auto& reply = it->second;
+        sim.soem_errors.insert(sim.soem_errors.end(),reply.errors.begin(),reply.errors.end());
+        if (reply.size_out) *size = *reply.size_out;
+        if (reply.wkc > 0) {
+            const uint32_t payload = 0x12345678;
+            std::memcpy(data,&payload,std::clamp(*size,0,4));
+        }
+        return reply.wkc;
+    }
     uint32_t value = (pos == 3 ? sim.second_params : sim.params)[{index,sub}];
     if (index == 0x1018) value = 100000;
     if (index == 0x1c12) value = sub == 0 ? 1 : 0x1600;
@@ -279,22 +318,32 @@ int ecx_SDOread(ecx_contextt*,uint16 pos,uint16 index,uint8 sub,boolean,int* siz
     if (index == 0x1c32 && sub == 4) value = 7;
     if (index == 0x8000 && sub == 0x13 && sim.corrupt_readback) value ^= 1;
     std::memcpy(data,&value,*size);
+    if (index == 0x8030 && sub == 5) sim.last_config_read = true;
     return 1;
 }
 int ecx_SDOwrite(ecx_contextt*,uint16 pos,uint16 index,uint8 sub,boolean,int size,const void* data,int) {
+    if (auto it = sim.sdo_write_replies.find({pos,index,sub}); it != sim.sdo_write_replies.end()) {
+        const auto& reply = it->second;
+        sim.soem_errors.insert(sim.soem_errors.end(),reply.errors.begin(),reply.errors.end());
+        return reply.wkc;
+    }
     uint32_t value = 0;
     std::memcpy(&value,data,size);
     (pos == 3 ? sim.second_params : sim.params)[{index,sub}] = value;
     return 1;
 }
 int ecx_config_map_group(ecx_contextt* ctx,void* map,uint8) {
+    ++sim.map_calls;
+    sim.soem_errors.insert(sim.soem_errors.end(),sim.map_errors.begin(),sim.map_errors.end());
     for (int i = 0; i < sim.ao_count; ++i) {
-        ctx->slavelist[i+2].outputs = static_cast<uint8_t*>(map)+i*8;
-        ctx->slavelist[i+2].Obytes = 8;
-        ctx->slavelist[i+2].Obits = 64;
+        auto& slave = ctx->slavelist[i+2];
+        slave.outputs = static_cast<uint8_t*>(map)+i*8+sim.map_output_offset;
+        slave.Obytes = sim.map_output_bytes;
+        slave.Obits = static_cast<uint16_t>(sim.map_output_bits);
     }
     ctx->grouplist[0].outputsWKC = uint16_t(sim.ao_count);
-    return 8 * sim.ao_count;
+    ctx->grouplist[0].Obytes = sim.map_output_bytes*sim.ao_count;
+    return sim.map_image_bytes.value_or(ctx->grouplist[0].Obytes);
 }
 boolean ecx_configdc(ecx_contextt*) { return TRUE; }
 void ecx_dcsync01(ecx_contextt*,uint16,boolean,uint32,uint32,int32) {}
@@ -442,10 +491,247 @@ void watchdog_tests() {
            "disabled SM2 watchdog admitted a blocking operation");
     bus.close();
 }
+
+void esc_access_evidence_tests() {
+    sim = {};
+    {
+        Hardware bus(adapter);
+        sim.read_wkc[{2,0x0012}] = 0;
+        sim.read_wkc[{1,0x0110}] = EC_NOFRAME;
+        const auto discovery = bus.scan();
+        const auto errors = bus.take_setup_access_errors();
+        expect(discovery.at(1).at("alias").is_null() && discovery.at(0).at("port_links").is_null() &&
+               errors.size()==2 && errors.at(0).at("raw_wkc")==EC_NOFRAME && errors.at(1).at("raw_wkc")==0 &&
+               errors.at(0).at("station_address")==1 && errors.at(1).at("position")==2 &&
+               errors.at(0).at("address")==0x0110 && errors.at(1).at("size")==2 &&
+               errors.at(0).at("stage")=="discovery" && errors.at(0).at("operation")=="FPRD" &&
+               !errors.at(0).at("occurred_ns").is_null() && bus.take_setup_access_errors().empty(),
+               "best-effort scan collapsed raw WKC or lost register context");
+        sim.read_wkc.clear();
+        bus.scan();
+        expect(bus.take_setup_access_errors().empty(),"new scan inherited earlier register evidence");
+    }
+    sim = {};
+    const std::vector<double> zeros{-.5,0,0,0}, substitute{-.5,0,1.5,0};
+    {
+        Hardware bus(adapter);
+        const auto config = config_for(bus.scan());
+        sim.write_wkc[0x0814] = {2};
+        sim.write_wkc[0x0816] = {1,EC_NOFRAME};
+        rejects([&] { bus.configure(config,zeros,substitute); });
+        const auto errors = bus.take_setup_access_errors();
+        expect(!sim.opened && !sim.request_op && sim.state==EC_STATE_INIT && sim.sm_enable==1 &&
+               errors.size()==2 && errors.at(0).at("raw_wkc")==2 && errors.at(1).at("raw_wkc")==EC_NOFRAME &&
+               errors.at(0).at("stage")=="configure_watchdog" && errors.at(1).at("stage")=="restore_sm2_activation" &&
+               errors.at(0).at("operation")=="FPWR" && errors.at(0).at("expected_wkc")==1 &&
+               errors.at(0).at("address")==0x0814 && errors.at(1).at("address")==0x0816 &&
+               errors.at(1).at("position")==2 && errors.at(1).at("size")==1,
+               "configuration failure lost primary/recovery WKC or skipped protected close");
+    }
+    sim = {};
+    Hardware bus(adapter);
+    bus.configure(config_for(bus.scan()),zeros,substitute);
+    auto read_al = [&] {
+        const auto now = monotonic_ns();
+        return bus.management_read(2,0x0130,-1,6,now,now+100000000);
+    };
+    for (int wkc : {int(EC_NOFRAME),0,2}) {
+        sim.read_wkc[{2,0x0130}] = wkc;
+        auto result = read_al();
+        const auto& error = result.at("access_errors").at(0);
+        expect(result.at("status")=="error" && result.at("value").is_null() &&
+               error.at("operation")=="FPRD" && error.at("stage")=="management" &&
+               error.at("raw_wkc")==wkc && error.at("position")==2 &&
+               error.at("address")==0x0130 && error.at("size")==6 && error.at("timeout_us")==500,
+               "runtime FPRD error lost raw WKC or reported an unread value");
+    }
+    sim.read_wkc.clear();
+    const auto result = read_al();
+    expect(result.at("status")=="ok" && !result.contains("access_errors") &&
+           bus.take_setup_access_errors().empty(),"successful read or setup inherited runtime error evidence");
+}
+
+ec_errort sdo_error(int pos, int index, int sub, uint32_t abort) {
+    ec_errort error{};
+    error.Slave = static_cast<uint16_t>(pos);
+    error.Index = static_cast<uint16_t>(index);
+    error.SubIdx = static_cast<uint8_t>(sub);
+    error.Etype = EC_ERR_TYPE_SDO_ERROR;
+    error.AbortCode = static_cast<int32_t>(abort);
+    return error;
+}
+
+void sdo_access_evidence_tests() {
+    constexpr uint32_t missing_object = 0x06020000, old_error = 0x08000000;
+    sim = {};
+    {
+        Hardware bus(adapter);
+        sim.soem_errors.push_back(sdo_error(2,0x1018,4,old_error));
+        sim.sdo_read_replies[{2,0x1018,4}] = {0,std::nullopt,
+            {sdo_error(2,0x1018,4,missing_object),sdo_error(1,0x1018,4,old_error),
+             sdo_error(2,0x1018,3,old_error)}};
+        sim.sdo_read_replies[{2,0x1600,1}] = {1,2,{}};
+        const auto terminal = bus.scan().at(1);
+        const auto errors = bus.take_setup_access_errors();
+        const auto& serial = errors.at(0);
+        const auto& mapping = errors.at(1);
+        const auto& abort = serial.at("soem_errors").at(0);
+        expect(errors.size()==2 && terminal.at("serial").is_null() && terminal.at("pdo").empty() &&
+               terminal.at("issues").at(0).get<std::string>().find("0x1600:0x01")!=std::string::npos &&
+               serial.at("position")==2 && serial.at("station_address")==2 && serial.at("index")==0x1018 &&
+               serial.at("sub")==4 && serial.at("stage")=="discovery" && serial.at("operation")=="SDO read" &&
+               serial.at("raw_wkc")==0 && serial.at("expected_wkc")==1 && serial.at("expected_size")==4 &&
+               serial.at("soem_size_out")==4 && serial.at("actual_size").is_null() &&
+               serial.at("timeout_us")==700000 && serial.at("mailbox_send_timeout_us")==EC_TIMEOUTTXM &&
+               serial.at("occurred_ns").get<uint64_t>()-serial.at("access_started_ns").get<uint64_t>()==
+                   serial.at("device_ns").get<uint64_t>() &&
+               serial.at("soem_errors").size()==1 && abort.at("type")==int(EC_ERR_TYPE_SDO_ERROR) &&
+               abort.at("abort_code")==missing_object && abort.at("object_matched")==true &&
+               mapping.at("raw_wkc")==1 && mapping.at("expected_size")==4 && mapping.at("actual_size")==2 &&
+               mapping.at("soem_errors").empty() && !mapping.contains("actual_value"),
+               "scan SDO failure lost its raw evidence or consumed unverified mapping data");
+        sim.sdo_read_replies.clear();
+        const auto valid = bus.scan();
+        expect(valid.at(1).at("issues").empty() && bus.take_setup_access_errors().empty() && sim.soem_errors.empty(),
+               "successful scan inherited drained SOEM errors");
+    }
+
+    const std::vector<double> zeros{-.5,0,0,0}, substitute{-.5,0,1.5,0};
+    sim = {};
+    {
+        Hardware bus(adapter);
+        const auto config = config_for(bus.scan());
+        auto packet = sdo_error(2,0x1c32,1,0);
+        packet.Etype=EC_ERR_TYPE_PACKET_ERROR; packet.ErrorCode=1;
+        sim.sdo_write_replies[{2,0x1c32,1}] = {2,std::nullopt,{packet}};
+        rejects([&] { bus.configure(config,zeros,substitute); });
+        const auto errors = bus.take_setup_access_errors();
+        const auto& write = errors.at(0);
+        const auto& error = write.at("soem_errors").at(0);
+        expect(errors.size()==1 && write.at("operation")=="SDO write" && write.at("stage")=="configure" &&
+               write.at("position")==2 && write.at("index")==0x1c32 && write.at("sub")==1 &&
+               write.at("expected_size")==2 && write.at("actual_size").is_null() &&
+               write.at("soem_size_out").is_null() && write.at("raw_wkc")==2 && write.at("timeout_us")==700000 &&
+               error.at("type")==int(EC_ERR_TYPE_PACKET_ERROR) && error.at("error_code")==1 &&
+               !error.contains("abort_code") && !sim.opened && !sim.request_op && sim.state==EC_STATE_INIT,
+               "failed SDO write fabricated a returned length, lost packet evidence or skipped close");
+    }
+    sim = {};
+    {
+        Hardware bus(adapter);
+        const auto config = config_for(bus.scan());
+        sim.corrupt_readback=true;
+        rejects([&] { bus.configure(config,zeros,substitute); });
+        const auto errors = bus.take_setup_access_errors();
+        const auto& readback = errors.at(0);
+        expect(errors.size()==1 && readback.at("stage")=="configure_readback" && readback.at("operation")=="SDO read" &&
+               readback.at("index")==0x8000 && readback.at("sub")==0x13 && readback.at("raw_wkc")==1 &&
+               readback.at("actual_size")==2 &&
+               readback.at("actual_value")!=readback.at("expected_value"),
+               "verified SDO readback mismatch was confused with a failed write or uninitialized value");
+    }
+    sim = {};
+    Hardware bus(adapter);
+    bus.configure(config_for(bus.scan()),zeros,substitute);
+    auto read = [&] {
+        const auto now = monotonic_ns();
+        return bus.management_read(2,0x1c32,1,2,now,now+100000000,true);
+    };
+    bus.exchange(zeros);
+    sim.soem_errors.push_back(sdo_error(2,0x1c32,1,old_error));
+    sim.sdo_read_replies[{2,0x1c32,1}] = {EC_NOFRAME,std::nullopt,{}};
+    const auto failed = read();
+    const auto& access = failed.at("access_errors").at(0);
+    expect(failed.at("status")=="error" && failed.at("value").is_null() && access.at("stage")=="maintenance" &&
+           access.at("raw_wkc")==EC_NOFRAME && access.at("timeout_us")==2000 &&
+           access.at("actual_size").is_null() && access.at("soem_size_out")==2 && access.at("soem_errors").empty(),
+           "runtime SDO timeout inherited a previous abort or reported unread data");
+    sim.sdo_read_replies[{2,0x1c32,1}] = {1,2,{sdo_error(2,0x1c32,1,old_error)}};
+    const auto restored = read();
+    expect(restored.at("status")=="ok" && !restored.contains("access_errors") &&
+           sim.soem_errors.empty() && bus.take_setup_access_errors().empty(),
+           "successful SDO read left ring entries to contaminate the next access");
+}
+
+void process_image_evidence_tests() {
+    const std::vector<double> zeros{-.5,0,0,0}, substitute{-.5,0,1.5,0};
+    sim = {};
+    {
+        bool inserted_before_map = false;
+        Hardware bus(adapter,[&] {
+            if (sim.last_config_read && !inserted_before_map) {
+                inserted_before_map = true;
+                sim.soem_errors.push_back(sdo_error(2,0x1c12,0,0x08000000));
+            }
+            return false;
+        });
+        const auto config = config_for(bus.scan());
+        sim.map_output_bytes = 6;
+        sim.map_output_bits = 48;
+        auto packet = sdo_error(2,0x1600,2,0);
+        packet.Etype = EC_ERR_TYPE_PACKET_ERROR;
+        packet.ErrorCode = 3;
+        sim.map_errors = {sdo_error(2,0x1c12,0,0x06020000),packet};
+        try {
+            bus.configure(config,zeros,substitute);
+            throw std::logic_error("undersized map entered OP");
+        } catch (const std::runtime_error& e) {
+            expect(std::string(e.what()).find("slave 2 EL4134 output")!=std::string::npos,
+                   "process image rejection did not identify the actual slave and direction");
+        }
+        const auto errors = bus.take_setup_access_errors();
+        const auto& map = errors.at(0);
+        const auto& slaves = map.at("slaves");
+        const auto& terminal = slaves.at(1);
+        const auto& output = terminal.at("output");
+        expect(inserted_before_map && errors.size()==1 && map.at("operation")=="ecx_config_map_group" &&
+               map.at("reason")=="slave_size_mismatch" && map.at("failed_position")==2 &&
+               map.at("failed_direction")=="output" && !map.contains("raw_wkc") && !map.contains("expected_wkc") &&
+               map.at("mapped_image_bytes")==6 && map.at("expected_image_bytes")==8 &&
+               map.at("image_capacity_bytes")==32768 && map.at("soem_input_bytes")==0 && map.at("soem_output_bytes")==6 &&
+               slaves.size()==2 && slaves.at(0).at("name")=="EK1100" && terminal.at("module_id")=="terminal" &&
+               terminal.at("station_address")==2 && terminal.at("input").at("actual_bytes")==0 &&
+               output.at("expected_bytes")==8 && output.at("actual_bytes")==6 && output.at("actual_bits")==48 &&
+               output.at("start_bit")==0 && output.at("image_offset_bytes")==0 &&
+               map.at("soem_errors").size()==2 && map.at("soem_errors").at(0).at("abort_code")==0x06020000 &&
+               map.at("soem_errors").at(1).at("error_code")==3 && sim.soem_errors.empty(),
+               "process image report lost actual/expected sizes, mapper ring scope or image capacity");
+        expect(!sim.opened && !sim.request_op && sim.state==EC_STATE_INIT && sim.receives==0 && sim.map_calls==1,
+               "failed image validation exchanged PDO, retried setup or retained the NIC");
+    }
+    struct GroupCase { int bytes, offset; const char* reason; };
+    for (const auto& fault : {GroupCase{0,0,"group_size_invalid"},GroupCase{40000,0,"group_size_invalid"},
+                              GroupCase{9,0,"group_size_mismatch"},GroupCase{8,1,"slave_pointer_outside_group"}}) {
+        sim = {};
+        Hardware bus(adapter);
+        const auto config = config_for(bus.scan());
+        sim.map_image_bytes = fault.bytes;
+        sim.map_output_offset = fault.offset;
+        rejects([&] { bus.configure(config,zeros,substitute); });
+        const auto errors = bus.take_setup_access_errors();
+        const auto& map = errors.at(0);
+        expect(errors.size()==1 && map.at("reason")==fault.reason && map.at("mapped_image_bytes")==fault.bytes &&
+               map.at("expected_image_bytes")==8 && map.at("soem_errors").empty() &&
+               !sim.opened && !sim.request_op && sim.receives==0 && sim.map_calls==1,
+               "invalid image total or pointer did not retain its independent validation evidence");
+    }
+    sim = {};
+    Hardware bus(adapter);
+    const auto config = config_for(bus.scan());
+    sim.map_errors = {sdo_error(2,0x1c00,0,0x06020000)};
+    bus.configure(config,zeros,substitute);
+    const auto errors = bus.take_setup_access_errors();
+    expect(sim.request_op && errors.size()==1 && errors.at(0).at("reason")=="soem_reported_error" &&
+           errors.at(0).at("failed_position").is_null() && errors.at(0).at("mapped_image_bytes")==8 &&
+           errors.at(0).at("soem_errors").at(0).at("abort_code")==0x06020000 && sim.soem_errors.empty() &&
+           bus.take_setup_access_errors().empty(),
+           "successful validated image discarded mapper evidence or changed admission");
+}
 }
 
 int main() {
-    try { codec_tests(); hardware_tests(); watchdog_tests(); }
+    try { codec_tests(); hardware_tests(); watchdog_tests(); esc_access_evidence_tests(); sdo_access_evidence_tests();
+          process_image_evidence_tests(); }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
     return 0;
 }

@@ -23,7 +23,14 @@ namespace {
 
 constexpr uint64_t ms = 1'000'000, second = 1000 * ms;
 constexpr uint64_t lease_timeout = 2 * second;
+constexpr char waiting_for_zero_cycles[] = "等待连续有效的零输出周期";
 constexpr size_t ledger_capacity = 256, history_epochs = 4;
+
+struct SetupAccessError : std::runtime_error {
+    SetupAccessError(const char* message, json report)
+        : std::runtime_error(message), report(std::move(report)) {}
+    json report;
+};
 
 void require(bool condition, const std::string& error) {
     if (!condition) throw std::invalid_argument(error);
@@ -284,9 +291,13 @@ struct Engine::Impl {
         p["connection_epoch"] = key.epoch; p["command_id"] = key.id; p["state"] = state; p["result"] = std::move(result);
         if (!port.send({FrameKind::result,std::move(p)})) ++lost_results;
     }
-    static json response(const char* outcome, const std::string& error, json data = nullptr) {
-        return {{"ok",error.empty()},{"outcome",outcome},{"error",error.empty() ? json(nullptr) : json(error)},
-                {"result",std::move(data)}};
+    static json response(const char* outcome, const std::string& error, json data = nullptr,
+                         json setup_evidence = nullptr) {
+        json receipt = {{"ok",error.empty()},{"outcome",outcome},{"error",error.empty() ? json(nullptr) : json(error)},
+                        {"result",std::move(data)}};
+        // Setup evidence belongs to this command, outside the live status snapshot.
+        if (!setup_evidence.is_null()) receipt["setup_evidence"] = std::move(setup_evidence);
+        return receipt;
     }
     void finish(const Key& key, json result) {
         auto* l = ledger(key.epoch);
@@ -302,12 +313,12 @@ struct Engine::Impl {
         record->state = "final"; record->result = std::move(encoded); l->stored_bytes += record->result.size();
         reply(key,"final",std::move(result));
     }
-    void end_pending(const char* outcome, const std::string& error, json data = nullptr) {
+    void end_pending(const char* outcome, const std::string& error, json data = nullptr, json setup_evidence = nullptr) {
         if (!pending) return;
         auto item = std::move(*pending);
         pending.reset();
         if (!item.counter.empty() && !error.empty() && bus) bus->cancel_counters(error);
-        finish(item.key,response(outcome,error,std::move(data)));
+        finish(item.key,response(outcome,error,std::move(data),std::move(setup_evidence)));
     }
     void end_protections(bool ok, const std::string& error);
     std::vector<size_t> affected_outputs(const std::string& action, const json& args) const;
@@ -333,11 +344,12 @@ struct Engine::Impl {
     }
     void apply_config(const json& candidate, bool live);
     void build_reads();
-    void connect(const std::string& interface);
+    json connect(const std::string& interface);
     void enter_op();
-    void scan(const std::string& interface);
+    json scan(const std::string& interface);
     void schedule_retry();
-    void safe_close(bool safe);
+    void safe_close(bool safe, json* setup_errors = nullptr);
+    json report_setup_access(const char* operation, const char* error = nullptr);
     void zero(const std::string& why);
     void shutdown(const std::string& why);
     void fault(const std::string& message, const char* cause, uint64_t occurred, uint64_t anchor);
@@ -356,9 +368,11 @@ json Engine::Impl::status() const {
     auto out = control.snapshot();
     out.update(identity(scope));
     const auto now = clock();
+    const bool is_ready = ready(now);
     const json top = config.is_object() ? config.at("topology") : json::object();
-    out.update(json{{"mode","LIVE"},{"connection",connection},{"health",health},{"reason",reason},
-        {"last_error",last_error},{"zero",zero_status},{"ready",ready(now)},{"cycle_seq",seq},{"session",session},
+    out.update(json{{"mode","LIVE"},{"connection",connection},{"health",health},
+        {"reason",is_ready && reason == waiting_for_zero_cycles ? "" : reason},
+        {"last_error",last_error},{"zero",zero_status},{"ready",is_ready},{"cycle_seq",seq},{"session",session},
         {"scheduled_seq",scheduled},{"missed_slots",missed},{"missed",missed},{"period_ms",period/ms},
         {"bus_name",config.is_object() ? config.value("name",std::string()) : ""},{"interface",interface_name},
         {"topology",top},{"channels",top.value("channels",json::object())},{"fingerprint",top.value("fingerprint","")},
@@ -518,13 +532,14 @@ void Engine::Impl::zero(const std::string& why) {
     end_protections(false,why);
 }
 
-void Engine::Impl::safe_close(bool safe) {
+void Engine::Impl::safe_close(bool safe, json* setup_errors) {
     if (!bus) return;
     const bool operated = online();
     bool ok = false;
     std::string error;
     try { ok = bus->close(safe); }
     catch (const std::exception& ex) { error = ex.what(); }
+    if (setup_errors) *setup_errors = bus->take_setup_access_errors();
     bus.reset();
     if (safe && operated) {
         protection = {{"kind","close_zero"},{"requested",std::vector<double>(ao.size(),0.0)},
@@ -536,7 +551,22 @@ void Engine::Impl::safe_close(bool safe) {
     good_since = 0;
 }
 
-void Engine::Impl::scan(const std::string& interface) {
+json Engine::Impl::report_setup_access(const char* operation, const char* error) {
+    json errors;
+    if (error) safe_close(true,&errors);
+    else errors = bus->take_setup_access_errors();
+    if (errors.empty()) return nullptr;
+    const auto occurred = errors.front().at("occurred_ns").get<uint64_t>();
+    auto report = identity(scope);
+    report.update(json{{"setup_operation",operation},{"access_errors",std::move(errors)}});
+    auto details = report;
+    details.update(json{{"category","connection"},{"severity",error ? "error" : "warning"},
+                        {"message",error ? error : "设备核对期间有寄存器或对象访问失败"}});
+    emit("diagnostic",std::move(details),occurred);
+    return report;
+}
+
+json Engine::Impl::scan(const std::string& interface) {
     require(!online(),"请先断开当前总线再扫描");
     require(!config.is_null(),"请先配置总线");
     desired = false; retry_at = 0; intent = "manual_scan";
@@ -549,8 +579,12 @@ void Engine::Impl::scan(const std::string& interface) {
         require(!command_expired(),"扫描命令已过期或控制代次已撤销");
         connection = "REVIEW"; health = "NORMAL"; reason = "请核对发现的站组、模块和通道";
         zero_status = "扫描阶段，尚未进入输出运行";
+        return report_setup_access("scan");
     } catch (const std::exception& e) {
-        safe_close(true); connection = health = "FAULT"; last_error = reason = e.what(); throw;
+        auto evidence = report_setup_access("scan",e.what());
+        connection = health = "FAULT"; last_error = reason = e.what();
+        if (!evidence.is_null()) throw SetupAccessError(e.what(),std::move(evidence));
+        throw;
     }
 }
 
@@ -563,7 +597,7 @@ void Engine::Impl::schedule_retry() {
     }
 }
 
-void Engine::Impl::connect(const std::string& interface) {
+json Engine::Impl::connect(const std::string& interface) {
     require(!online() && !config.is_null(),"请先配置并断开当前总线");
     require(!bus || interface_name == interface,"所选网卡与本次扫描不一致");
     auto selected = config.at("hardware").value("interface",std::string());
@@ -571,21 +605,30 @@ void Engine::Impl::connect(const std::string& interface) {
     zero("连接代次更新"); rotate(); interface_name = interface;
     desired = true; intent = "connected"; retry_at = 0; connection = "CONNECTING"; health = "RECOVERING";
     hardware = json::object(); zero_status = "输出状态无法确认";
+    const char* operation = "scan";
+    json scan_evidence;
     try {
         if (!bus) {
             discovery = json::array(); bus = make_device(interface,[this]{return interrupted() || command_expired();});
             discovery = bus->scan();
             require(!command_expired(),"连接命令已过期或控制代次已撤销");
+            scan_evidence = report_setup_access(operation);
         }
         if (!same_hardware(config.at("topology"),discovery)) {
             connection = "REVIEW"; health = "NORMAL"; desired = false; reason = "拓扑需要人工核对，输出保持锁定";
-            return;
+            return scan_evidence;
         }
-        if (port.ready()) enter_op();
+        if (port.ready()) {
+            operation = "configure";
+            enter_op();
+        }
+        return nullptr;
     } catch (const std::exception& e) {
-        safe_close(true); ++connection_errors; connection = health = "FAULT"; reason = last_error = e.what();
+        auto evidence = report_setup_access(operation,e.what());
+        ++connection_errors; connection = health = "FAULT"; reason = last_error = e.what();
         if(command_expired()) { intent="command_cancelled"; desired=false; retry_at=0; }
         else { intent = "link_fault"; schedule_retry(); }
+        if (!evidence.is_null()) throw SetupAccessError(e.what(),std::move(evidence));
         throw;
     }
 }
@@ -614,8 +657,9 @@ void Engine::Impl::enter_op() {
     }
     dc_enabled = hardware.value("dc_enabled",false);
     build_reads();
+    report_setup_access("configure");
     next = clock(); ++session; health = session == 1 ? "NORMAL" : "RECOVERING"; connection = "OP";
-    reason = "等待连续有效的零输出周期"; retry_index = 0; need_zero = true;
+    reason = waiting_for_zero_cycles; retry_index = 0; need_zero = true;
 }
 
 std::vector<size_t> Engine::Impl::affected_outputs(const std::string& action, const json& args) const {
@@ -700,6 +744,8 @@ void Engine::Impl::handle(const Frame& f, uint64_t now) {
         }
         if (!protective) { active_generation=p.at("write_generation"); active_deadline=p.at("deadline_ns"); }
         execute(key,p,now);
+    } catch (SetupAccessError& e) {
+        finish(key,response("rejected",e.what(),nullptr,std::move(e.report)));
     } catch (const std::exception& e) {
         finish(key,response("rejected",e.what()));
     }
@@ -710,6 +756,7 @@ void Engine::Impl::execute(const Key& key, const json& p, uint64_t now) {
     const auto& action = p.at("action").get_ref<const std::string&>();
     const auto& args = p.at("args");
     uint64_t gen = p.at("write_generation"), deadline = p.at("deadline_ns");
+    json scan_evidence;
     if (action == "command_result") {
         auto* l = ledger(args.at("connection_epoch").get<std::string>());
         const uint64_t id = args.at("command_id");
@@ -747,9 +794,9 @@ void Engine::Impl::execute(const Key& key, const json& p, uint64_t now) {
             require(!config.is_null() && (!bus || online()),"请先完成总线配置");
             auto cfg = config; cfg["hardware"]["period_ms"] = args.at("period_ms"); apply_config(cfg,online());
         } else if (action == "scan") {
-            scan(args.at("interface"));
+            scan_evidence = scan(args.at("interface"));
         } else if (action == "connect") {
-            connect(args.at("interface"));
+            scan_evidence = connect(args.at("interface"));
             if (connection=="CONNECTING") { pending=Pending{key,gen,deadline,action,{}}; return; }
         } else if (action == "confirm_topology") {
             require(bus && connection == "REVIEW","请先扫描并核对物理拓扑");
@@ -810,7 +857,7 @@ void Engine::Impl::execute(const Key& key, const json& p, uint64_t now) {
             }
         }
     }
-    finish(key,response("completed","",status()));
+    finish(key,response("completed","",status(),std::move(scan_evidence)));
 }
 
 json Engine::Impl::safety_exchange(const char* kind, bool track) {
@@ -881,7 +928,7 @@ void Engine::Impl::fault(const std::string& message, const char* cause, uint64_t
          {"safety_receipt",protected_output},{"recovery_intent",intent}},occurred,anchor);
     if (!following.is_null())
         emit("diagnostic",{{"category","runtime"},{"severity","info"},{"message","保护动作后的从站状态读取"},
-                          {"device_diagnostic",std::move(following)}},clock(),anchor);
+                          {"access_stage","post_protection"},{"device_diagnostic",std::move(following)}},clock(),anchor);
     if (intent == "link_fault" || intent == "watchdog_interval_exceeded") schedule_retry();
     else { desired = false; retry_at = 0; }
 }
@@ -1021,11 +1068,14 @@ void Engine::Impl::cycle(uint64_t now) {
         if (health != "NORMAL") {
             health = "RECOVERING";
             if (observation.stable) {
-                health = "NORMAL"; reason.clear(); control.recover(now);
+                health = "NORMAL";
+                if (reason != waiting_for_zero_cycles) reason.clear();
+                control.recover(now);
                 emit("diagnostic",{{"category","runtime"},{"severity","info"},{"message","连续有效周期通过恢复观察"}},
                      occurred,seq);
             }
         }
+        if (!reason.empty() && reason == waiting_for_zero_cycles && ready(now)) reason.clear();
         const auto& targets = control.targets();
         zero_status = std::any_of(targets.begin(),targets.end(),[](double v){return v!=0.0;}) ?
                       "有非零目标" : "零目标已收到 WKC 确认";
@@ -1123,8 +1173,10 @@ void Engine::Impl::read_one(Read& job, uint64_t deadline, bool maintenance_mode)
     if (state == "ok" || state == "error" || state=="unavailable") g.due = timestamp+(job.category == "state" ? 100*ms : 5*second);
     else if (state == "partial" || state == "needs_maintenance") g.due = timestamp;
     g.retry_after = state == "deferred" ? timestamp+100*ms : 0;
-    management_status[job.category] = r;
-    emit("management",r,timestamp,seq);
+    const auto publish = [&] {
+        management_status[job.category] = r;
+        emit("management",std::move(r),timestamp,seq);
+    };
     if(r.contains("watchdog_readback")) {
         const auto& snapshot=r.at("watchdog_readback");
         hardware["watchdog_readback"]=snapshot;
@@ -1133,6 +1185,7 @@ void Engine::Impl::read_one(Read& job, uint64_t deadline, bool maintenance_mode)
         if(wd_state=="enabled") min_watchdog=snapshot.at("min_timeout_ns");
         if(wd_state=="disabled" || (wd_state=="enabled" && min_watchdog<max_bad_time+std::max<uint64_t>(50*ms,2*period))) {
             fault("运行中输出看门狗未启用或不足以覆盖容错窗口","watchdog_changed",timestamp,seq);
+            publish();
             return;
         }
     }
@@ -1155,6 +1208,7 @@ void Engine::Impl::read_one(Read& job, uint64_t deadline, bool maintenance_mode)
             if ((al & 31) != 8 || code) fault("从站退出 OP 或报告 AL 错误","link_fault",timestamp,seq);
         }
     }
+    publish();
 }
 
 void Engine::Impl::manage(uint64_t now) {
@@ -1272,8 +1326,9 @@ uint64_t Engine::Impl::step() {
             if(pending) { active_generation=pending->generation; active_deadline=pending->deadline; }
             enter_op(); end_pending("completed","",status());
         } catch(const std::exception& e) {
-            safe_close(true); ++connection_errors; connection=health="FAULT";
-            reason=last_error=e.what(); end_pending("rejected",reason);
+            auto evidence = report_setup_access("configure",e.what());
+            ++connection_errors; connection=health="FAULT";
+            reason=last_error=e.what(); end_pending("rejected",reason,nullptr,std::move(evidence));
             if(command_expired()) { intent="command_cancelled"; desired=false; retry_at=0; }
             else { intent="link_fault"; schedule_retry(); }
         }

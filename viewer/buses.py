@@ -8,9 +8,12 @@ from .diagnostics import Journal
 from .paths import data_root
 from .settings import Settings, BusSettings, bus_defaults
 from .settings import validate
+from .settings import validate_bus
+from .topology import confirm
+from .adapters import check_adapter
 from .system import set_login
 from .console import console_message, log_stop
-from .requests import RequestLedger
+from .requests import RequestLedger, check_write, owned_zero, update_worker_status
 
 
 class BusJournal:
@@ -110,22 +113,28 @@ class BusManager:
             if ident != bus_id and runtime.settings.data["hardware"]["interface"].upper() == interface.upper():
                 raise ValueError("该物理网卡已绑定到另一条总线")
 
+    def check_write_runtime(self):
+        intent = check_write()
+        if intent:
+            intent.check(self.runtime(intent.scope[1]))
+
     async def manage_command(self, action, args, token):
         if action == "zero":
             # 先同时撤销全部租约，之后独立等待每条总线的回执。
             for runtime in self.runtimes.values():
-                runtime.critical_zero()
+                owned_zero(runtime)
             async def zero(ident,runtime):
                 try:
-                    await runtime.bridge.stop("全部总线清零并锁定")
+                    await runtime.bridge.stop("全部总线清零并锁定",emergency=True)
                     answer = await runtime.bridge_request("zero",{})
-                    runtime.status.update(answer or {})
-                    return dict(bus_id=ident,ok=True,zero=runtime.status.get("zero"))
+                    update_worker_status(runtime,answer)
+                    return dict(bus_id=ident,ok=True,zero=(answer or {}).get("zero"))
                 except Exception as exc:
                     return dict(bus_id=ident,ok=False,error=str(exc),zero="输出状态无法确认")
             results = await asyncio.gather(*(zero(i,r) for i,r in self.runtimes.items()))
             return dict(bus_results=results)
         async with self.lock:
+            self.check_write_runtime()
             if action == "bus_add":
                 data = deepcopy(self.settings.data)
                 bus = bus_defaults(secrets.token_hex(12),args.get("name") or f"总线 {len(data['buses'])+1}")
@@ -144,6 +153,7 @@ class BusManager:
                 data = deepcopy(self.settings.data)
                 data["buses"] = [b for b in data["buses"] if b["id"] != bus_id]
                 try:
+                    check_write(runtime)
                     await asyncio.to_thread(self.settings.save,data,data["revision"])
                 except Exception:
                     replacement = self.add_runtime(bus_id)
@@ -162,20 +172,30 @@ class BusManager:
                 self.check_interface(bus_id,interface)
                 if runtime.status.get("connection") == "OP":
                     raise ValueError("请先断开当前总线再重新发现")
+                await asyncio.to_thread(check_adapter,interface)
+                check_write(runtime)
                 await runtime.bridge_request("disconnect",{})
-                await runtime.bridge_request("configure",dict(config=runtime.settings.data))
+                candidate = deepcopy(runtime.settings.data)
+                candidate["hardware"]["interface"] = interface
+                await runtime.bridge_request("configure",dict(config=candidate))
                 result = await runtime.bridge_request("scan",dict(interface=interface))
-                runtime.status.update(result or {})
-                return dict(discovered=runtime.status.get("topology"))
+                update_worker_status(runtime,result)
+                response = dict(discovered=runtime.status.get("topology"))
+                intent = check_write(runtime)
+                if intent and intent.confirmed_action == action and intent.receipt.get("setup_evidence"):
+                    response["receipt"] = intent.receipt
+                return response
             if action == "confirm_topology":
                 async with runtime.config_lock:
-                    result = await runtime.bridge_request("confirm_topology",dict(fingerprint=args["fingerprint"]))
-                    confirmed = result.pop("bus_config")
+                    check_write(runtime)
+                    discovered = runtime.status.get("topology",{})
+                    if not args.get("fingerprint") or args["fingerprint"]!=discovered.get("fingerprint"):
+                        raise ValueError("发现结果已更新，请重新核对拓扑")
                     current = runtime.settings.data
                     # 扫描只拥有拓扑/接口，不能覆盖扫描期间新保存的卡、启动项或参数。
                     candidate = deepcopy(current)
-                    candidate["topology"] = confirmed["topology"]
-                    candidate["hardware"]["interface"] = confirmed["hardware"]["interface"]
+                    candidate["topology"] = confirm(discovered)
+                    candidate["hardware"]["interface"] = runtime.status["interface"]
                     valid_channels = {row["id"] for rows in candidate["topology"]["channels"].values() for row in rows}
                     valid_modules = {row["id"] for row in candidate["topology"]["modules"]}
                     valid_outputs = {row["id"] for row in candidate["topology"]["channels"]["ao"]}
@@ -183,8 +203,12 @@ class BusManager:
                     candidate["modules"] = {ident:profile for ident,profile in current["modules"].items() if ident in valid_modules}
                     for kind,rules in candidate["faults"]["policies"].items():
                         candidate["faults"]["policies"][kind] = {ident:rule for ident,rule in rules.items() if ident in valid_outputs}
+                    candidate = validate_bus(candidate)
+                    result = await runtime.bridge_request("confirm_topology",dict(config=candidate,fingerprint=args["fingerprint"]))
+                    check_write(runtime)
+                    result.pop("bus_config",None)
                     saved = await asyncio.to_thread(runtime.settings.save,candidate,current["revision"])
-                    runtime.status.update(result)
+                    update_worker_status(runtime,result)
                     return dict(config=saved)
         raise ValueError("未知总线操作")
 
@@ -193,13 +217,16 @@ class BusManager:
         if not checked["buses"]:
             raise ValueError("配置至少包含一条总线")
         async with self.lock:
+            self.check_write_runtime()
             if revision != self.settings.data["revision"]:
                 raise ValueError("配置已更新，请重新读取")
             await self.manage_command("zero",{},self.controller)
+            check_write()
             await asyncio.gather(*(r.bridge_request("disconnect",{}) for r in self.runtimes.values()))
             before = deepcopy(self.settings.data)
             await asyncio.gather(*(self.close_runtime(i) for i in self.runtimes))
             try:
+                check_write()
                 if checked["startup"]["login"] != before["startup"]["login"]:
                     await asyncio.to_thread(set_login,checked["startup"]["login"])
                 await asyncio.to_thread(self.settings.save,checked,revision)
@@ -220,19 +247,22 @@ class BusManager:
         runtime = self.runtimes[bus_id]
         runtime.task_health.closing = True
         runtime.stopping = True
-        runtime.stop.set()
+        runtime.worker.stop()
         if runtime.operation_task:
             runtime.operation_task.cancel()
         await runtime.bridge.stop("服务退出",shutdown=True)
         await asyncio.to_thread(runtime.worker.join,2.5)
+        if runtime.worker.is_alive():
+            log_stop("worker_stop_timeout",bus_id=bus_id,worker_pid=runtime.worker.pid,zero="unknown")
+            runtime.worker.terminate()
+            await asyncio.to_thread(runtime.worker.join,6)
+            if runtime.worker.is_alive():
+                raise RuntimeError("通信进程及其接收线程尚未退出，保留总线以继续收尾")
+        runtime.drain_tail()
         tasks = self.tasks.pop(bus_id,[])
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks,return_exceptions=True)
-        if runtime.worker.is_alive():
-            log_stop("worker_stop_timeout",bus_id=bus_id,worker_pid=runtime.worker.pid,zero="unknown")
-            runtime.worker.terminate()
-            await asyncio.to_thread(runtime.worker.join,.25)
         remaining = list(runtime.background_tasks)
         for task in remaining:
             task.cancel()

@@ -42,6 +42,10 @@ public:
     virtual void cancel_counters(const std::string& reason) = 0;
     virtual json counter_status() const = 0;
     virtual json describe() const = 0;
+    // Discovery/configuration may include best-effort or recovery register
+    // and object dictionary accesses.
+    // Only the hardware owner drains these after the operation or cleanup.
+    virtual json take_setup_access_errors() { return json::array(); }
     virtual json management_read(int position, int address, int sub, int size,
                                  uint64_t queued_ns, uint64_t deadline_ns, bool maintenance = false) = 0;
     virtual bool close(bool safe = true) = 0;
@@ -64,6 +68,7 @@ public:
     void cancel_counters(const std::string& reason) override;
     json counter_status() const override;
     json describe() const override;
+    json take_setup_access_errors() override;
     // sub == -1 selects a fixed-position ESC read. All times use the same
     // monotonic QPC nanosecond domain as the pipe and shared sample ring.
     json management_read(int position, int address, int sub, int size,

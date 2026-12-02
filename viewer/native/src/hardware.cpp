@@ -17,6 +17,7 @@
 #include <thread>
 #include <type_traits>
 #include <utility>
+#include <variant>
 
 namespace viewer {
 namespace {
@@ -29,6 +30,117 @@ std::string hex(uint32_t value, int digits) {
     std::snprintf(text, sizeof(text), "0x%0*X", digits, value);
     return text;
 }
+json soem_error_details(const ec_errort& error) {
+    json raw = {{"type",static_cast<int>(error.Etype)},{"position",error.Slave},
+                {"index",error.Index},{"sub",error.SubIdx}};
+    if (error.Etype==EC_ERR_TYPE_SDO_ERROR) raw["abort_code"] = static_cast<uint32_t>(error.AbortCode);
+    if (error.Etype==EC_ERR_TYPE_PACKET_ERROR || error.Etype==EC_ERR_TYPE_MBX_ERROR ||
+        error.Etype==EC_ERR_TYPE_EMERGENCY) raw["error_code"] = error.ErrorCode;
+    return raw;
+}
+
+struct SdoFailure {
+    uint8_t sub;
+    uint64_t started_ns;
+    std::optional<int> size_out;
+    std::optional<uint32_t> expected_value, actual_value;
+    std::vector<ec_errort> errors;
+};
+
+struct DeviceAccessFailure {
+    const char* operation;
+    const char* stage;
+    uint16_t position, station_address, address;
+    int size, timeout_us, raw_wkc;
+    uint64_t occurred_ns;
+    std::optional<SdoFailure> sdo = std::nullopt;
+
+    json details() const {
+        json row = {{"operation",operation},{"stage",stage},{"position",position},{"station_address",station_address},
+                    {"address",address},{"size",size},{"timeout_us",timeout_us},{"raw_wkc",raw_wkc},
+                    {"expected_wkc",1},{"occurred_ns",occurred_ns}};
+        if (!sdo) return row;
+        // SOEM leaves the input capacity in psize on some failed reads.
+        // Preserve it separately from the observed length.
+        const bool size_reported = sdo->size_out && (raw_wkc > 0 || *sdo->size_out != size);
+        row.update(json{{"index",address},{"sub",sdo->sub},{"expected_size",size},
+                        {"actual_size",size_reported ? json(*sdo->size_out) : json(nullptr)},
+                        {"soem_size_out",sdo->size_out ? json(*sdo->size_out) : json(nullptr)},
+                        {"mailbox_send_timeout_us",EC_TIMEOUTTXM},
+                        {"access_started_ns",sdo->started_ns},{"device_ns",occurred_ns-sdo->started_ns},
+                        {"soem_errors",json::array()}});
+        if (sdo->expected_value && sdo->actual_value) {
+            row["expected_value"] = *sdo->expected_value;
+            row["actual_value"] = *sdo->actual_value;
+        }
+        for (const auto& error : sdo->errors) {
+            auto raw = soem_error_details(error);
+            raw["object_matched"] = error.Index==address && error.SubIdx==sdo->sub;
+            row["soem_errors"].push_back(std::move(raw));
+        }
+        return row;
+    }
+};
+class DeviceAccessError final : public std::runtime_error {
+public:
+    DeviceAccessError(const std::string& message, DeviceAccessFailure failure)
+        : std::runtime_error(message), failure(std::move(failure)) {}
+    DeviceAccessFailure failure;
+};
+
+struct ImageDirection {
+    size_t expected_bytes, actual_bytes, actual_bits;
+    unsigned start_bit;
+    std::optional<size_t> offset;
+
+    bool size_matches() const {
+        return expected_bytes == actual_bytes && actual_bits == expected_bytes*8 && start_bit == 0;
+    }
+    bool within_group(size_t group_bytes) const {
+        return !actual_bytes || (offset && actual_bytes <= group_bytes && *offset <= group_bytes-actual_bytes);
+    }
+    json details() const {
+        return {{"expected_bytes",expected_bytes},{"actual_bytes",actual_bytes},{"actual_bits",actual_bits},
+                {"start_bit",start_bit},{"image_offset_bytes",offset ? json(*offset) : json(nullptr)}};
+    }
+};
+struct ImageSlave {
+    uint16_t position, station_address;
+    const char* name;
+    std::string module_id;
+    ImageDirection input, output;
+};
+struct ProcessImageReport {
+    int mapped_bytes;
+    size_t capacity_bytes, soem_input_bytes, soem_output_bytes;
+    uint64_t started_ns, occurred_ns;
+    size_t expected_bytes = 0;
+    const char* failure = nullptr;
+    std::optional<uint16_t> failed_position;
+    const char* failed_direction = nullptr;
+    std::vector<ec_errort> soem_errors;
+    std::vector<ImageSlave> slaves;
+
+    json details() const {
+        json row = {{"operation","ecx_config_map_group"},{"stage","configure_mapping"},
+                    {"reason",failure ? failure : "soem_reported_error"},{"group",0},
+                    {"mapped_image_bytes",mapped_bytes},{"image_capacity_bytes",capacity_bytes},
+                    {"expected_image_bytes",expected_bytes},{"soem_input_bytes",soem_input_bytes},
+                    {"soem_output_bytes",soem_output_bytes},{"access_started_ns",started_ns},
+                    {"occurred_ns",occurred_ns},{"device_ns",occurred_ns-started_ns},
+                    {"failed_position",failed_position ? json(*failed_position) : json(nullptr)},
+                    {"failed_direction",failed_direction ? json(failed_direction) : json(nullptr)},
+                    {"slaves",json::array()},{"soem_errors",json::array()}};
+        for (const auto& slave : slaves) {
+            row["slaves"].push_back({{"position",slave.position},{"station_address",slave.station_address},
+                                    {"name",slave.name},{"module_id",slave.module_id},
+                                    {"input",slave.input.details()},{"output",slave.output.details()}});
+        }
+        for (const auto& error : soem_errors) row["soem_errors"].push_back(soem_error_details(error));
+        return row;
+    }
+};
+
 int bounded(int value, int low, int high, const char* name) {
     check(value >= low && value <= high, std::string(name) + " outside supported range");
     return value;
@@ -204,6 +316,7 @@ struct Hardware::Impl {
     std::vector<double> zeros;
     CycleData cycle;
     ExchangeEvidence evidence;
+    std::vector<std::variant<DeviceAccessFailure,ProcessImageReport>> setup_access_errors;
     json descriptors = json::array(), devices = json::array(), parameters = json::object();
     json details = json::array(), mapping = json::object(), watchdog = nullptr;
     int receive_us = 2000;
@@ -229,43 +342,103 @@ struct Hardware::Impl {
     void check_stop() const {
         if (startup && cancelled && cancelled()) throw std::runtime_error("EtherCAT setup interrupted");
     }
-    uint32_t sdo(uint16_t pos, uint16_t index, uint8_t sub, int size, int timeout = startup_sdo_timeout) {
+    void drain_soem_errors(std::vector<ec_errort>* captured = nullptr) {
+        ec_errort error{};
+        while (ecx_poperror(&m.ctx,&error)) if (captured) captured->push_back(error);
+    }
+    [[noreturn]] void fail_access(DeviceAccessFailure failure, const std::string& message) {
+        if (startup) setup_access_errors.push_back(failure);
+        throw DeviceAccessError(message,std::move(failure));
+    }
+    [[noreturn]] void fail_sdo(DeviceAccessFailure failure) {
+        auto& sdo = *failure.sdo;
+        drain_soem_errors(&sdo.errors);
+        const auto unrelated = [&](const ec_errort& error) {
+            const bool object = error.Index == failure.address && error.SubIdx == sdo.sub;
+            const bool mailbox = error.Index == 0 && error.SubIdx == 0 &&
+                (error.Etype == EC_ERR_TYPE_MBX_ERROR || error.Etype == EC_ERR_TYPE_EMERGENCY);
+            return error.Slave != failure.position || (!object && !mailbox);
+        };
+        sdo.errors.erase(std::remove_if(sdo.errors.begin(),sdo.errors.end(),unrelated),sdo.errors.end());
+        auto message = "slave " + std::to_string(failure.position) + " " + failure.operation +
+            " " + hex(failure.address,4) + ":" + hex(sdo.sub,2) + " (" + failure.stage +
+            "): WKC " + std::to_string(failure.raw_wkc) + "/1";
+        if (sdo.size_out && (failure.raw_wkc > 0 || *sdo.size_out != failure.size))
+            message += ", size " + std::to_string(*sdo.size_out) + "/" + std::to_string(failure.size);
+        if (sdo.actual_value) message += ", readback mismatch";
+        for (const auto& error : sdo.errors) {
+            if (error.Etype == EC_ERR_TYPE_SDO_ERROR) {
+                message += ", CoE abort " + hex(static_cast<uint32_t>(error.AbortCode),8);
+                break;
+            }
+        }
+        fail_access(std::move(failure),message);
+    }
+    uint32_t sdo(uint16_t pos, uint16_t index, uint8_t sub, int size, const char* stage = "configure",
+                 int timeout = startup_sdo_timeout, std::optional<uint32_t> expected_value = std::nullopt) {
         check_stop();
+        // The ring belongs to this owner's SOEM context. Separate any
+        // existing errors from the records generated by this one call.
+        drain_soem_errors();
         uint32_t data = 0;
         int actual = size;
         // Always provide 4 bytes of storage, even for expedited 1/2-byte requests.
-        int wkc = ecx_SDOread(&m.ctx, pos, index, sub, FALSE, &actual, &data, timeout);
-        if (wkc != 1 || actual != size)
-            throw std::runtime_error("slave " + std::to_string(pos) + " SDO read " + hex(index, 4) +
-                                     ":" + hex(sub, 2) + " size/WKC mismatch");
+        const auto started = monotonic_ns();
+        const int wkc = ecx_SDOread(&m.ctx, pos, index, sub, FALSE, &actual, &data, timeout);
+        const auto occurred = monotonic_ns();
+        const bool complete = wkc == 1 && actual == size;
+        if (!complete || (expected_value && data != *expected_value)) {
+            auto value = complete ? std::optional<uint32_t>(data) : std::nullopt;
+            fail_sdo({"SDO read",stage,pos,m.slaves[pos].configadr,index,size,timeout,wkc,occurred,
+                      SdoFailure{sub,started,actual,expected_value,value,{}}});
+        }
+        drain_soem_errors();
         return data;
     }
     void checked_write(uint16_t pos, uint16_t index, uint8_t sub, uint32_t value, int size) {
         check_stop();
-        check(ecx_SDOwrite(&m.ctx, pos, index, sub, FALSE, size, &value, startup_sdo_timeout) == 1 &&
-              sdo(pos, index, sub, size) == value,
-              "slave " + std::to_string(pos) + " SDO write/readback failed " + hex(index, 4) + ":" + hex(sub, 2));
+        drain_soem_errors();
+        const auto started = monotonic_ns();
+        const int wkc = ecx_SDOwrite(&m.ctx, pos, index, sub, FALSE, size, &value, startup_sdo_timeout);
+        const auto occurred = monotonic_ns();
+        if (wkc != 1)
+            fail_sdo({"SDO write","configure",pos,m.slaves[pos].configadr,index,size,startup_sdo_timeout,wkc,occurred,
+                      SdoFailure{sub,started,std::nullopt,std::nullopt,std::nullopt,{}}});
+        drain_soem_errors();
+        sdo(pos,index,sub,size,"configure_readback",startup_sdo_timeout,value);
     }
-    void fprd(uint16_t pos, uint16_t address, int size, void* data, int timeout = 2000) {
+    void check_fixed_wkc(int wkc, const char* operation, const char* stage, uint16_t pos,
+                         uint16_t address, int size, int timeout) {
+        if (wkc == 1) return;
+        fail_access({operation,stage,pos,m.slaves[pos].configadr,address,size,timeout,wkc,monotonic_ns()},
+                    "slave " + std::to_string(pos) + " " + operation + " " + hex(address,4) + " (" + stage +
+                    ", " + std::to_string(size) + " bytes): WKC " + std::to_string(wkc) + "/1");
+    }
+    void fprd(uint16_t pos, uint16_t address, int size, void* data, const char* stage, int timeout = 2000) {
         check_stop();
-        if (ecx_FPRD(&m.port, m.slaves[pos].configadr, address, static_cast<uint16_t>(size), data, timeout) != 1)
-            throw std::runtime_error("slave " + std::to_string(pos) + " ESC read failed at " + hex(address, 4));
+        int wkc = ecx_FPRD(&m.port,m.slaves[pos].configadr,address,static_cast<uint16_t>(size),data,timeout);
+        check_fixed_wkc(wkc,"FPRD",stage,pos,address,size,timeout);
     }
-    void fpwr(uint16_t pos, uint16_t address, int size, uint32_t value, int timeout = 2000) {
+    void fpwr(uint16_t pos, uint16_t address, int size, uint32_t value, const char* stage, int timeout = 2000) {
         check_stop();
-        check(ecx_FPWR(&m.port, m.slaves[pos].configadr, address, static_cast<uint16_t>(size), &value, timeout) == 1,
-              "slave " + std::to_string(pos) + " ESC write failed at " + hex(address, 4));
+        int wkc = ecx_FPWR(&m.port,m.slaves[pos].configadr,address,static_cast<uint16_t>(size),&value,timeout);
+        check_fixed_wkc(wkc,"FPWR",stage,pos,address,size,timeout);
     }
-    std::vector<PdoEntry> read_mapping(uint16_t pos, uint16_t assignment) {
+    void restore_sm2_activation(uint16_t pos, uint8_t value) {
+        // This recovery write must also run when cancellation is pending.
+        int wkc = ecx_FPWR(&m.port,m.slaves[pos].configadr,0x0816,1,&value,2000);
+        check_fixed_wkc(wkc,"FPWR","restore_sm2_activation",pos,0x0816,1,2000);
+    }
+    std::vector<PdoEntry> read_mapping(uint16_t pos, uint16_t assignment, const char* stage) {
         std::vector<PdoEntry> fields;
         uint32_t offset = 0;
-        const int count = bounded(sdo(pos, assignment, 0, 1), 1, 16, "PDO assignment count");
+        const int count = bounded(sdo(pos, assignment, 0, 1, stage), 1, 16, "PDO assignment count");
         for (int i = 1; i <= count; ++i) {
-            auto index = static_cast<uint16_t>(bounded(sdo(pos, assignment, static_cast<uint8_t>(i), 2),
+            auto index = static_cast<uint16_t>(bounded(sdo(pos, assignment, static_cast<uint8_t>(i), 2, stage),
                                                          0x1600, 0x1bff, "PDO index"));
-            const int entries = bounded(sdo(pos, index, 0, 1), 1, 64, "PDO entry count");
+            const int entries = bounded(sdo(pos, index, 0, 1, stage), 1, 64, "PDO entry count");
             for (int j = 1; j <= entries; ++j) {
-                auto word = sdo(pos, index, static_cast<uint8_t>(j), 4);
+                auto word = sdo(pos, index, static_cast<uint8_t>(j), 4, stage);
                 auto width = static_cast<uint8_t>(word);
                 check(width > 0, "zero-width PDO entry");
                 fields.push_back({static_cast<uint16_t>(word >> 16), static_cast<uint8_t>(word >> 8), width, offset});
@@ -274,12 +447,15 @@ struct Hardware::Impl {
         }
         return fields;
     }
-    json discover() {
+    json discover(const char* stage) {
         owner_check();
         check(opened && !configured, "scan requires an open, unconfigured master");
         startup = true;
         check_stop();
         check(ecx_config_init(&m.ctx, FALSE) > 0, "未发现 EtherCAT 从站");
+        // Two ESC reads, a serial read and up to two PDO assignment failures
+        // per slave, plus the image report, a configuration error and possible recovery.
+        setup_access_errors.reserve(size_t(m.count) * 5 + 3);
         ecx_statecheck(&m.ctx, 0, EC_STATE_PRE_OP, 200000);
         ecx_readstate(&m.ctx);
         descriptors = json::array();
@@ -298,16 +474,16 @@ struct Hardware::Impl {
                         {"issues", json::array()}, {"state", hex(s.state, 2)}, {"al_status", hex(s.ALstatuscode, 4)}};
             if (s.mbx_l && (s.mbx_proto & ECT_MBXPROT_COE)) {
                 try {
-                    auto serial = sdo(pos, 0x1018, 4, 4);
+                    auto serial = sdo(pos, 0x1018, 4, 4, stage);
                     row["serial"] = serial;
                     row["serial_unique_candidate"] = serial > 0xffff;
                 } catch (const std::runtime_error&) { check_stop(); }
             }
             uint16_t value{};
-            try { fprd(pos, 0x0012, 2, &value); row["alias"] = value; }
+            try { fprd(pos, 0x0012, 2, &value, stage); row["alias"] = value; }
             catch (const std::runtime_error&) { check_stop(); }
             try {
-                fprd(pos, 0x0110, 2, &value);
+                fprd(pos, 0x0110, 2, &value, stage);
                 row["port_links"] = json::array();
                 for (int port = 0; port < 4; ++port) row["port_links"].push_back(bool(value & (0x10U << port)));
             } catch (const std::runtime_error&) { check_stop(); }
@@ -321,7 +497,7 @@ struct Hardware::Impl {
                 if (!needed) continue;
                 try {
                     auto& fields = output ? module.outputs : module.inputs;
-                    fields = read_mapping(pos, assignment);
+                    fields = read_mapping(pos, assignment, stage);
                     row["pdo"][std::to_string(assignment)] = entries_json(fields);
                 } catch (const std::exception& e) { check_stop(); row["issues"].push_back(e.what()); }
             }
@@ -533,28 +709,28 @@ void Hardware::Impl::configure_typed(SlaveModule& mod, const json& options) {
 void Hardware::Impl::configure_watchdog(SlaveModule& mod, int target) {
     const uint16_t p = mod.position;
     std::array<uint8_t,8> sm{};
-    fprd(p,0x0810,8,sm.data());
+    fprd(p,0x0810,8,sm.data(),"configure_watchdog");
     check(sm[2] == 8 && !sm[3] && (sm[4] & 4), "unexpected EL4134 SM2 direction/size");
     if (!(sm[4] & 0x40)) {
-        fpwr(p,0x0816,1,sm[6] & 0xfe);
-        try { fpwr(p,0x0814,1,sm[4] | 0x40); }
+        fpwr(p,0x0816,1,sm[6] & 0xfe,"configure_watchdog");
+        try { fpwr(p,0x0814,1,sm[4] | 0x40,"configure_watchdog"); }
         catch (...) {
             // Restore the original SM activation even when cancellation arrived during configuration.
-            ecx_FPWR(&m.port,m.slaves[p].configadr,0x0816,1,&sm[6],2000);
+            try { restore_sm2_activation(p,sm[6]); }
+            catch (const DeviceAccessError&) { /* Both raw results are retained; propagate the original failure. */ }
             throw;
         }
-        check(ecx_FPWR(&m.port,m.slaves[p].configadr,0x0816,1,&sm[6],2000) == 1,
-              "SM2 enable restore failed");
+        restore_sm2_activation(p,sm[6]);
     }
     std::array<uint8_t,8> active{};
-    fprd(p,0x0810,8,active.data());
+    fprd(p,0x0810,8,active.data(),"verify_watchdog");
     mod.watchdog.observe(0x0810,8,active.data());
     check((active[4] & 0x40) && (active[6] & 1), "SM2 watchdog or SM activation readback failed");
     mapping["sm2"].push_back({{"original",sm[4]},{"active",active[4]}});
     uint16_t divider{}, ticks{};
-    fprd(p,0x0400,2,&divider,4000);
+    fprd(p,0x0400,2,&divider,"configure_watchdog",4000);
     mod.watchdog.divider = divider;
-    fprd(p,0x0420,2,&ticks,4000);
+    fprd(p,0x0420,2,&ticks,"configure_watchdog",4000);
     mod.watchdog.ticks = ticks;
     uint32_t tick_ns = (uint32_t(divider) + 2) * 40;
     double ms = double(tick_ns) * ticks / 1e6;
@@ -562,8 +738,8 @@ void Hardware::Impl::configure_watchdog(SlaveModule& mod, int target) {
         uint64_t requested = uint64_t(target) * 1000000 / tick_ns;
         check(requested > 0 && requested <= UINT16_MAX, "EL4134 watchdog out of register range");
         mod.watchdog.ticks.reset();
-        fpwr(p,0x0420,2,static_cast<uint32_t>(requested),4000);
-        fprd(p,0x0420,2,&ticks,4000);
+        fpwr(p,0x0420,2,static_cast<uint32_t>(requested),"configure_watchdog",4000);
+        fprd(p,0x0420,2,&ticks,"verify_watchdog",4000);
         mod.watchdog.ticks = ticks;
         ms = double(tick_ns) * ticks / 1e6;
     }
@@ -619,7 +795,7 @@ void Hardware::Impl::configure(const json& config, const std::vector<double>& ze
     // Repeat discovery under this master's lock. The physical chain may have
     // changed while the operator reviewed the earlier descriptors.
     const auto previous = std::move(descriptors);
-    discover();
+    discover("verify_identity");
     check(previous.size() == descriptors.size(),"slave count changed since scan");
     for (size_t i = 0; i < descriptors.size(); ++i)
         for (auto key : {"vendor","product","revision","alias","serial","pdo","port_links"})
@@ -659,36 +835,81 @@ void Hardware::Impl::configure(const json& config, const std::vector<double>& ze
     image.resize(modules.size() * 2 * ((UINT16_MAX + 7u) / 8u));
     check_stop();
     m.ctx.manualstatechange = 1;
-    int size = ecx_config_map_group(&m.ctx,image.data(),0);
-    check(size > 0 && size_t(size) <= image.size(), "SOEM group process image size mismatch");
-    size_t expected_size = 0;
-    auto verify_image = [&](const uint8_t* ptr, size_t bytes, size_t bits, unsigned startbit,
-                            const std::vector<PdoEntry>& fields) {
-        auto expected = image_bytes(fields);
-        check(expected == bytes && bits == expected * 8 && startbit == 0, "actual process image/PDO size mismatch");
-        if (bytes) {
-            const auto address = reinterpret_cast<uintptr_t>(ptr);
-            const auto base = reinterpret_cast<uintptr_t>(image.data());
-            check(address >= base && bytes <= size_t(size) && address-base <= size_t(size)-bytes,
-                  "SOEM process image pointer outside group");
-        }
-        expected_size += bytes;
+    drain_soem_errors();
+    const auto map_started = monotonic_ns();
+    const int size = ecx_config_map_group(&m.ctx,image.data(),0);
+    ProcessImageReport report{size,image.size(),m.groups[0].Ibytes,m.groups[0].Obytes,map_started,monotonic_ns()};
+    drain_soem_errors(&report.soem_errors);
+
+    report.slaves.reserve(modules.size());
+    const auto base = reinterpret_cast<uintptr_t>(image.data());
+    const auto describe_direction = [&](const uint8_t* ptr, size_t bytes, size_t bits, unsigned startbit,
+                                        const std::vector<PdoEntry>& fields) {
+        const auto address = reinterpret_cast<uintptr_t>(ptr);
+        std::optional<size_t> offset;
+        if (address >= base && address-base <= image.size()) offset = address-base;
+        return ImageDirection{image_bytes(fields),bytes,bits,startbit,offset};
     };
-    for (auto& mod : modules) {
+    for (const auto& mod : modules) {
         const auto& s = m.slaves[mod.position];
-        verify_image(s.inputs,s.Ibytes,s.Ibits,s.Istartbit,mod.inputs);
-        verify_image(s.outputs,s.Obytes,s.Obits,s.Ostartbit,mod.outputs);
-        // CoE mapping must still match the descriptor used to compile the codec.
-        if (!mod.inputs.empty()) check(entries_json(read_mapping(mod.position,0x1c13)) == entries_json(mod.inputs),
-                                       "input PDO changed during configuration");
-        if (!mod.outputs.empty()) check(entries_json(read_mapping(mod.position,0x1c12)) == entries_json(mod.outputs),
-                                        "output PDO changed during configuration");
-        if (mod.type.kind == ModuleKind::ao) {
-            int target = options.value(mod.id,json::object()).value("watchdog_ms",600);
-            configure_watchdog(mod,bounded(target,10,20000,"watchdog_ms"));
-        }
+        auto input = describe_direction(s.inputs,s.Ibytes,s.Ibits,s.Istartbit,mod.inputs);
+        auto output = describe_direction(s.outputs,s.Obytes,s.Obits,s.Ostartbit,mod.outputs);
+        report.expected_bytes += input.expected_bytes + output.expected_bytes;
+        report.slaves.push_back({mod.position,s.configadr,mod.type.name,mod.id,input,output});
     }
-    check(expected_size == size_t(size), "unexpected unassigned group process data");
+    const auto report_slot = setup_access_errors.size();
+    const auto retain_report = [&] {
+        if (report.failure || !report.soem_errors.empty())
+            setup_access_errors.emplace(setup_access_errors.begin()+report_slot,std::move(report));
+    };
+    const auto reject_group = [&](const char* reason, const char* message) {
+        report.failure = reason;
+        throw std::runtime_error(std::string(message) + ": mapped " + std::to_string(size) +
+            " bytes, expected " + std::to_string(report.expected_bytes) + ", capacity " + std::to_string(image.size()));
+    };
+    const auto reject_slave = [&](const ImageSlave& slave, const char* direction, const char* reason,
+                                  const std::string& message) {
+        report.failure = reason;
+        report.failed_position = slave.position;
+        report.failed_direction = direction;
+        throw std::runtime_error("slave " + std::to_string(slave.position) + " " + slave.name +
+                                 " " + direction + ": " + message);
+    };
+    const auto verify_direction = [&](const ImageSlave& slave, const ImageDirection& direction, const char* name) {
+        if (!direction.size_matches())
+            reject_slave(slave,name,"slave_size_mismatch","actual process image/PDO size mismatch: expected " +
+                         std::to_string(direction.expected_bytes) + " bytes/" + std::to_string(direction.expected_bytes*8) +
+                         " bits, mapped " + std::to_string(direction.actual_bytes) + " bytes/" +
+                         std::to_string(direction.actual_bits) + " bits, start bit " + std::to_string(direction.start_bit));
+        if (!direction.within_group(size_t(size)))
+            reject_slave(slave,name,"slave_pointer_outside_group","SOEM process image pointer outside group");
+    };
+    try {
+        if (size <= 0 || size_t(size) > image.size())
+            reject_group("group_size_invalid","SOEM group process image size mismatch");
+        for (auto& mod : modules) {
+            const auto& slave = report.slaves.at(mod.position-1);
+            verify_direction(slave,slave.input,"input");
+            verify_direction(slave,slave.output,"output");
+            // CoE mapping must still match the descriptor used to compile the codec.
+            if (!mod.inputs.empty() &&
+                entries_json(read_mapping(mod.position,0x1c13,"configure_readback")) != entries_json(mod.inputs))
+                reject_slave(slave,"input","pdo_assignment_changed","PDO changed during configuration");
+            if (!mod.outputs.empty() &&
+                entries_json(read_mapping(mod.position,0x1c12,"configure_readback")) != entries_json(mod.outputs))
+                reject_slave(slave,"output","pdo_assignment_changed","PDO changed during configuration");
+            if (mod.type.kind == ModuleKind::ao) {
+                int target = options.value(mod.id,json::object()).value("watchdog_ms",600);
+                configure_watchdog(mod,bounded(target,10,20000,"watchdog_ms"));
+            }
+        }
+        if (report.expected_bytes != size_t(size))
+            reject_group("group_size_mismatch","unexpected unassigned group process data");
+    } catch (...) {
+        retain_report();
+        throw;
+    }
+    retain_report();
     cycle.expected_wkc = m.groups[0].outputsWKC*2 + m.groups[0].inputsWKC;
     check(cycle.expected_wkc > 0,"invalid expected process-data WKC");
     if (cycle.dc_enabled) {
@@ -823,10 +1044,15 @@ Hardware::Hardware(std::string ifname, std::function<bool()> cancelled)
 Hardware::~Hardware() {
     if (impl_->opened) impl_->close(true);
 }
-json Hardware::scan() { return impl_->discover(); }
+json Hardware::scan() {
+    impl_->owner_check();
+    impl_->setup_access_errors.clear();
+    return impl_->discover("discovery");
+}
 void Hardware::configure(const json& config, const std::vector<double>& zero_drive,
                          const std::vector<double>& bus_failure_drive) {
     impl_->owner_check();
+    impl_->setup_access_errors.clear();
     check(impl_->opened && impl_->scanned && !impl_->configured, "configure requires a fresh PREOP scan");
     try { impl_->configure(config,zero_drive,bus_failure_drive); }
     catch (...) { impl_->close(true); throw; }
@@ -905,6 +1131,15 @@ json Hardware::describe() const {
             {"watchdog",impl_->watchdog},{"watchdog_readback",impl_->watchdog_readback()},
             {"dc_enabled",impl_->cycle.dc_enabled}};
 }
+json Hardware::take_setup_access_errors() {
+    impl_->owner_check();
+    auto result = json::array();
+    for (const auto& failure : impl_->setup_access_errors) {
+        result.push_back(std::visit([](const auto& evidence) { return evidence.details(); },failure));
+    }
+    impl_->setup_access_errors.clear();
+    return result;
+}
 json Hardware::management_read(int position, int address, int sub, int size,
                                uint64_t queued_ns, uint64_t deadline_ns, bool maintenance) {
     impl_->owner_check();
@@ -942,12 +1177,13 @@ json Hardware::management_read(int position, int address, int sub, int size,
         try {
             if (mailbox) {
                 auto value = impl_->sdo(static_cast<uint16_t>(position),static_cast<uint16_t>(address),
-                                        static_cast<uint8_t>(sub),size,2000);
+                                        static_cast<uint8_t>(sub),size,maintenance ? "maintenance" : "management",2000);
                 result["device_ns"] = monotonic_ns()-before;
                 result["value"] = value;
             } else {
                 std::array<uint8_t,16> bytes{};
-                impl_->fprd(static_cast<uint16_t>(position),static_cast<uint16_t>(address),size,bytes.data(),500);
+                impl_->fprd(static_cast<uint16_t>(position),static_cast<uint16_t>(address),size,bytes.data(),
+                            maintenance ? "maintenance" : "management",500);
                 result["device_ns"] = monotonic_ns()-before;
                 auto& mod = impl_->modules[position-1];
                 if (mod.type.kind == ModuleKind::ao && mod.watchdog.observe(address,size,bytes.data()))
@@ -957,6 +1193,8 @@ json Hardware::management_read(int position, int address, int sub, int size,
             }
             result["status"] = "ok";
         } catch (const std::exception& e) {
+            if (auto failure = dynamic_cast<const DeviceAccessError*>(&e))
+                result["access_errors"] = json::array({failure->failure.details()});
             auto& mod = impl_->modules[position-1];
             if (!mailbox && mod.type.kind == ModuleKind::ao && mod.watchdog.observe(address,size,nullptr))
                 result["watchdog_readback"] = impl_->watchdog_readback();

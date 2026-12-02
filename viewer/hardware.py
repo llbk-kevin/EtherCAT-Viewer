@@ -1,13 +1,9 @@
 import ctypes
-import json
-import re
-import subprocess
 import threading
 import time
-from uuid import UUID
 
+from .adapters import adapter_guid, adapters, check_adapter
 from .hardware_management import ManagementReads
-from .paths import powershell_path
 from .pdo import Mapping, Entry, read_int, read_mapping, raw_voltage, volts
 from .topology import PRODUCTS, discover
 from .drivers.typed import TemperatureCodec, EncoderCodec
@@ -21,64 +17,6 @@ def load_driver():
     except ImportError as exc:
         raise RuntimeError("无法加载 PySOEM。请安装 Npcap 并启用 WinPcap API 兼容模式。") from exc
     return pysoem
-
-def adapter_guid(value):
-    try:
-        return str(UUID(value)).upper()
-    except (AttributeError, ValueError, TypeError) as exc:
-        raise ValueError("网卡 GUID 格式无效") from exc
-
-
-def adapters():
-    command = (
-        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
-        "Get-NetAdapter -Physical | Where-Object InterfaceType -eq 6 | "
-        "Select-Object Name,InterfaceGuid,Status,LinkSpeed,InterfaceDescription | ConvertTo-Json -Compress"
-    )
-    result = subprocess.run(
-        [powershell_path(), "-NoProfile", "-NonInteractive", "-Command", command],
-        check=True, capture_output=True, encoding="utf-8-sig", timeout=5,
-        creationflags=subprocess.CREATE_NO_WINDOW,
-    )
-    rows = json.loads(result.stdout or "[]") or []
-    rows = rows if isinstance(rows, list) else [rows]
-    try:
-        visible = {
-            _text(item.name).upper(): _text(item.name)
-            for item in load_driver().find_adapters()
-        }
-        error = None
-    except Exception as exc:
-        visible, error = {}, str(exc)
-    items = []
-    for row in rows:
-        guid = adapter_guid(row["InterfaceGuid"])
-        ident = fr"\Device\NPF_{{{guid}}}"
-        items.append(dict(guid=guid, name=row["Name"], description=row["InterfaceDescription"],
-                          status=row["Status"], speed=row["LinkSpeed"],
-                          interface=visible.get(ident.upper())))
-    return {"items": items, "error": error}
-
-
-def _text(value):
-    return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else str(value)
-
-
-def check_adapter(ifname):
-    match = re.fullmatch(r"\\Device\\NPF_\{([0-9A-F-]{36})\}", ifname, re.I) if isinstance(ifname, str) else None
-    if not match:
-        raise ValueError("请选择可用的 EtherCAT 有线网卡")
-    guid = adapter_guid(match[1])
-    result = adapters()
-    row = next((item for item in result["items"] if item["guid"] == guid), None)
-    if row is None:
-        raise ValueError("所选网卡不是当前 Windows 物理有线网卡")
-    if row["status"] != "Up":
-        raise ValueError(f"所选网卡「{row['name']}」链路未连接，请检查网线和 EK1100 电源")
-    if not row["interface"]:
-        raise ValueError(result["error"] or f"Npcap 无法访问网卡「{row['name']}」")
-    return row
-
 
 def identities(master):
     master.read_state()

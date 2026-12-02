@@ -2,7 +2,7 @@
 
 ## 一、EtherCAT 主站库
 
-PySOEM 1.1.13 使用 MIT 许可证。其 Windows wheel 静态编入 SOEM 代码；SOEM 1.4 分支的相应代码使用 GPL-2.0 与链接例外。PySOEM 同版源码发行包包含构建所用的 SOEM 源码与构建配置。
+P0/P1 对照版本使用 MIT 许可的 PySOEM 1.1.13；其 Windows wheel 静态编入 SOEM。当前原生版本不再包含 PySOEM 扩展或旧 Python 主站，而是从该版本源码包直接构建 SOEM。对应 SOEM 代码使用 GPL-2.0 与链接例外，原生单文件随包提供固定源码与许可。
 
 - [PySOEM 1.1.13 对应源码包](https://files.pythonhosted.org/packages/76/32/69116eb84c8f11a64561080a1401187a904afcaee4d7bd4e9717b0a21d4e/pysoem-1.1.13.tar.gz) · [发行页及校验值](https://pypi.org/project/pysoem/1.1.13/#files)
 - 源码包 `pysoem-1.1.13.tar.gz` 的 SHA-256 为 `4be98d8531e492f2ee5d21f6ef51e51493a10ee1322ed22e909c91a8bcfff950`。其中 `soem/` 为 SOEM 源码。

@@ -5,7 +5,7 @@ from threading import Lock
 from types import SimpleNamespace
 
 from ..contracts.protocol import ContractError, identifier, integer
-from ..hardware_management import COUNTERS, ESC_BLOCKS, ManagementReads
+from ..hardware_management import Access, COUNTERS, ESC_BLOCKS, FieldRead, ManagementReads
 
 
 _PENDING = {"partial", "deferred", "needs_maintenance", "unavailable"}
@@ -76,6 +76,12 @@ class NativeManagementCache:
         self._jobs = {("parameter", job.path): job for job in self._decoder.parameter_jobs()}
         for job in self._decoder.diagnostic_jobs():
             self._jobs[("state" if job.name == "al" else "diagnostic", job.path)] = job
+        # 原生引擎还逐片回读 AO 的 SM2 控制、状态和激活寄存器，供看门狗确认。
+        for module in modules:
+            if module["kind"] == "ao":
+                pos = module["position"]
+                path = f"{pos}/sm2_control"
+                self._jobs["diagnostic", path] = FieldRead(pos, path, "sm2_control", (Access(0x0814, 3),))
         self._versions = {}
         self._latest = {}
         self._success = {("parameter", path): (None, value) for path, value in values.items()
@@ -214,6 +220,8 @@ class NativeManagementCache:
         decoder.update_diagnostic(job, dict(result, device_ns=result.get("device_ns") or 0), prev_ns, prev_value)
         row = decoder.rows[index]
         row["fields"][job.name] = result
+        if job.name == "sm2_control":
+            row["sm2_control"] = result["value"]
         if result["status"] != "ok" and job.name in COUNTERS:
             row["counter_changes"] = {k: v for k, v in row["counter_changes"].items() if k != job.name}
             if job.name == "watchdog":
