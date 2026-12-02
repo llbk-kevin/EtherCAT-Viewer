@@ -8,12 +8,14 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from viewer.contracts import Command, ContractError, CycleIdentity, FrameKind
+from viewer.contracts import Command, ContractError, CycleIdentity, FrameKind, decode_frame
 from viewer.native import (
     NativeTransport, SampleConnection, SampleError, SampleHealth, SampleReceipt, SampleTypedKind,
     decode_sample,
 )
-from viewer.native.transport import SAMPLE_AI, SAMPLE_AO, SAMPLE_HEADER, SAMPLE_TYPED, _UnstartedWriteTimeout
+from viewer.native.transport import (
+    SAMPLE_AI, SAMPLE_AO, SAMPLE_HEADER, SAMPLE_TYPED, _Pipe, _ReadRing, _UnstartedWriteTimeout,
+)
 
 
 SCOPE = ("传输实测", "总线", "old")
@@ -284,6 +286,97 @@ class NativeTransportTests(unittest.TestCase):
             self.assertTrue(client.peer_disconnected)
             terminal, = client.read_samples()
             self.assertEqual((terminal.scope, terminal.cycle_seq), (new_scope, 2))
+
+    def test_catalog_callback_runs_before_initial_and_reconnect_hello_acks(self):
+        token, dll, _ = self.start_fixture()
+        catalogs = {}
+        acknowledgements = []
+        original_write = _Pipe.write
+
+        def register_catalog(hello):
+            scope = (hello["run_id"], hello["bus_id"], hello["connection_epoch"])
+            self.assertNotIn(scope, catalogs)
+            self.assertEqual(hello["slot_bytes"], 512)
+            catalogs[scope] = (1, 1, 2)
+            hello["slot_bytes"] = 24  # Changes to callback data cannot alter the HELLO echo.
+
+        def observe_ack(pipe, data, deadline):
+            kind, payload = decode_frame(data)
+            if kind == FrameKind.HELLO:
+                scope = (payload["run_id"], payload["bus_id"], payload["connection_epoch"])
+                self.assertIn(scope, catalogs)
+                self.assertEqual(payload["slot_bytes"], 512)
+                acknowledgements.append(scope)
+            return original_write(pipe, data, deadline)
+
+        with patch.object(_Pipe, "write", observe_ack):
+            with NativeTransport.open(token, *SCOPE[:2], atomic_library=dll,
+                                      before_hello_ack=register_catalog) as client:
+                self.assertEqual(acknowledgements, [SCOPE])
+                self.assertTrue(client.wait_samples(3))
+                pending = Command(*SCOPE, 20, 1, time.perf_counter_ns() + 5_000_000_000,
+                                  "change_scope", {})
+                client.send_command(pending)
+                self.until_messages(client, lambda frames: any(kind == FrameKind.HELLO for kind, _ in frames))
+                new_scope = (*SCOPE[:2], "new")
+                self.assertEqual(acknowledgements, [SCOPE, new_scope])
+                self.assertEqual(client.current_scope, new_scope)
+                self.assertTrue(client.wait_samples(3))
+                old = client.read_samples(expected_counts_by_scope=catalogs)
+                current, = client.read_samples(expected_counts_by_scope=catalogs)
+                self.assertEqual([sample.scope for sample in old], [SCOPE, SCOPE])
+                self.assertEqual(current.scope, new_scope)
+
+    def test_callback_failure_closes_new_mapping_before_reconnect_ack(self):
+        token, dll, _ = self.start_fixture()
+        called = []
+        acknowledgements = []
+        closed = []
+        original_write = _Pipe.write
+        original_close = _ReadRing.close
+
+        def reject_new_scope(hello):
+            epoch = hello["connection_epoch"]
+            called.append(epoch)
+            if epoch == "new":
+                raise RuntimeError("catalog registration failed")
+
+        def observe_ack(pipe, data, deadline):
+            kind, payload = decode_frame(data)
+            if kind == FrameKind.HELLO:
+                acknowledgements.append(payload["connection_epoch"])
+            return original_write(pipe, data, deadline)
+
+        def observe_close(ring):
+            original_close(ring)
+            self.assertIsNone(ring.view.address)
+            closed.append(ring.scope[2])
+
+        with patch.object(_Pipe, "write", observe_ack), patch.object(_ReadRing, "close", observe_close):
+            with NativeTransport.open(token, *SCOPE[:2], atomic_library=dll,
+                                      before_hello_ack=reject_new_scope) as client:
+                self.assertTrue(client.wait_samples(3))
+                pending = Command(*SCOPE, 20, 1, time.perf_counter_ns() + 5_000_000_000,
+                                  "change_scope", {})
+                client.send_command(pending)
+                with self.assertRaisesRegex(RuntimeError, "catalog registration failed"):
+                    self.until_messages(client, lambda frames: any(kind == FrameKind.HELLO for kind, _ in frames))
+                self.assertTrue(client.closed)
+                self.assertEqual(client.current_scope, SCOPE)
+        self.assertEqual(called, ["old", "new"])
+        self.assertEqual(acknowledgements, ["old"])
+        self.assertEqual(closed, ["new", "old"])
+
+    def test_initial_hello_callback_must_run_synchronously(self):
+        token, dll, _ = self.start_fixture()
+
+        async def register_catalog(_):
+            self.fail("asynchronous callback must never be awaited")
+
+        with patch.object(_Pipe, "write") as write:
+            with self.assertRaisesRegex(TypeError, "before_hello_ack must run synchronously"):
+                NativeTransport.open(token, *SCOPE[:2], atomic_library=dll, before_hello_ack=register_catalog)
+            write.assert_not_called()
 
     def test_actual_engine_records_keep_safety_evidence_separate_from_ordinary_cycles(self):
         executable = Path(os.environ.get("ETHERCAT_VIEWER_ENGINE_FIXTURE", NATIVE_BUILD / "test_engine.exe"))

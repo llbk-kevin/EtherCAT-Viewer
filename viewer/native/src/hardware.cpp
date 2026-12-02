@@ -29,6 +29,27 @@ std::string hex(uint32_t value, int digits) {
     std::snprintf(text, sizeof(text), "0x%0*X", digits, value);
     return text;
 }
+struct EscAccessFailure {
+    const char* operation;
+    const char* stage;
+    uint16_t position, station_address, address;
+    int size, timeout_us, raw_wkc;
+    uint64_t occurred_ns;
+
+    json details() const {
+        return {{"operation",operation},{"stage",stage},{"position",position},{"station_address",station_address},
+                {"address",address},{"size",size},{"timeout_us",timeout_us},{"raw_wkc",raw_wkc},
+                {"expected_wkc",1},{"occurred_ns",occurred_ns}};
+    }
+};
+class EscAccessError final : public std::runtime_error {
+public:
+    explicit EscAccessError(const EscAccessFailure& failure)
+        : std::runtime_error("slave " + std::to_string(failure.position) + " " + failure.operation +
+              " " + hex(failure.address,4) + " (" + failure.stage + ", " + std::to_string(failure.size) +
+              " bytes): WKC " + std::to_string(failure.raw_wkc) + "/1"), failure(failure) {}
+    EscAccessFailure failure;
+};
 int bounded(int value, int low, int high, const char* name) {
     check(value >= low && value <= high, std::string(name) + " outside supported range");
     return value;
@@ -204,6 +225,7 @@ struct Hardware::Impl {
     std::vector<double> zeros;
     CycleData cycle;
     ExchangeEvidence evidence;
+    std::vector<EscAccessFailure> setup_access_errors;
     json descriptors = json::array(), devices = json::array(), parameters = json::object();
     json details = json::array(), mapping = json::object(), watchdog = nullptr;
     int receive_us = 2000;
@@ -246,15 +268,27 @@ struct Hardware::Impl {
               sdo(pos, index, sub, size) == value,
               "slave " + std::to_string(pos) + " SDO write/readback failed " + hex(index, 4) + ":" + hex(sub, 2));
     }
-    void fprd(uint16_t pos, uint16_t address, int size, void* data, int timeout = 2000) {
-        check_stop();
-        if (ecx_FPRD(&m.port, m.slaves[pos].configadr, address, static_cast<uint16_t>(size), data, timeout) != 1)
-            throw std::runtime_error("slave " + std::to_string(pos) + " ESC read failed at " + hex(address, 4));
+    void check_fixed_wkc(int wkc, const char* operation, const char* stage, uint16_t pos,
+                         uint16_t address, int size, int timeout) {
+        if (wkc == 1) return;
+        EscAccessFailure failure{operation,stage,pos,m.slaves[pos].configadr,address,size,timeout,wkc,monotonic_ns()};
+        if (startup) setup_access_errors.push_back(failure);
+        throw EscAccessError(failure);
     }
-    void fpwr(uint16_t pos, uint16_t address, int size, uint32_t value, int timeout = 2000) {
+    void fprd(uint16_t pos, uint16_t address, int size, void* data, const char* stage, int timeout = 2000) {
         check_stop();
-        check(ecx_FPWR(&m.port, m.slaves[pos].configadr, address, static_cast<uint16_t>(size), &value, timeout) == 1,
-              "slave " + std::to_string(pos) + " ESC write failed at " + hex(address, 4));
+        int wkc = ecx_FPRD(&m.port,m.slaves[pos].configadr,address,static_cast<uint16_t>(size),data,timeout);
+        check_fixed_wkc(wkc,"FPRD",stage,pos,address,size,timeout);
+    }
+    void fpwr(uint16_t pos, uint16_t address, int size, uint32_t value, const char* stage, int timeout = 2000) {
+        check_stop();
+        int wkc = ecx_FPWR(&m.port,m.slaves[pos].configadr,address,static_cast<uint16_t>(size),&value,timeout);
+        check_fixed_wkc(wkc,"FPWR",stage,pos,address,size,timeout);
+    }
+    void restore_sm2_activation(uint16_t pos, uint8_t value) {
+        // This recovery write must also run when cancellation is pending.
+        int wkc = ecx_FPWR(&m.port,m.slaves[pos].configadr,0x0816,1,&value,2000);
+        check_fixed_wkc(wkc,"FPWR","restore_sm2_activation",pos,0x0816,1,2000);
     }
     std::vector<PdoEntry> read_mapping(uint16_t pos, uint16_t assignment) {
         std::vector<PdoEntry> fields;
@@ -274,12 +308,15 @@ struct Hardware::Impl {
         }
         return fields;
     }
-    json discover() {
+    json discover(const char* stage) {
         owner_check();
         check(opened && !configured, "scan requires an open, unconfigured master");
         startup = true;
         check_stop();
         check(ecx_config_init(&m.ctx, FALSE) > 0, "未发现 EtherCAT 从站");
+        // At most two per-slave discovery accesses and a failed watchdog write
+        // with its recovery write. Recording a raw failure requires no growth.
+        setup_access_errors.reserve(size_t(m.count) * 2 + 2);
         ecx_statecheck(&m.ctx, 0, EC_STATE_PRE_OP, 200000);
         ecx_readstate(&m.ctx);
         descriptors = json::array();
@@ -304,10 +341,10 @@ struct Hardware::Impl {
                 } catch (const std::runtime_error&) { check_stop(); }
             }
             uint16_t value{};
-            try { fprd(pos, 0x0012, 2, &value); row["alias"] = value; }
+            try { fprd(pos, 0x0012, 2, &value, stage); row["alias"] = value; }
             catch (const std::runtime_error&) { check_stop(); }
             try {
-                fprd(pos, 0x0110, 2, &value);
+                fprd(pos, 0x0110, 2, &value, stage);
                 row["port_links"] = json::array();
                 for (int port = 0; port < 4; ++port) row["port_links"].push_back(bool(value & (0x10U << port)));
             } catch (const std::runtime_error&) { check_stop(); }
@@ -533,28 +570,28 @@ void Hardware::Impl::configure_typed(SlaveModule& mod, const json& options) {
 void Hardware::Impl::configure_watchdog(SlaveModule& mod, int target) {
     const uint16_t p = mod.position;
     std::array<uint8_t,8> sm{};
-    fprd(p,0x0810,8,sm.data());
+    fprd(p,0x0810,8,sm.data(),"configure_watchdog");
     check(sm[2] == 8 && !sm[3] && (sm[4] & 4), "unexpected EL4134 SM2 direction/size");
     if (!(sm[4] & 0x40)) {
-        fpwr(p,0x0816,1,sm[6] & 0xfe);
-        try { fpwr(p,0x0814,1,sm[4] | 0x40); }
+        fpwr(p,0x0816,1,sm[6] & 0xfe,"configure_watchdog");
+        try { fpwr(p,0x0814,1,sm[4] | 0x40,"configure_watchdog"); }
         catch (...) {
             // Restore the original SM activation even when cancellation arrived during configuration.
-            ecx_FPWR(&m.port,m.slaves[p].configadr,0x0816,1,&sm[6],2000);
+            try { restore_sm2_activation(p,sm[6]); }
+            catch (const EscAccessError&) { /* Both raw results are retained; propagate the original failure. */ }
             throw;
         }
-        check(ecx_FPWR(&m.port,m.slaves[p].configadr,0x0816,1,&sm[6],2000) == 1,
-              "SM2 enable restore failed");
+        restore_sm2_activation(p,sm[6]);
     }
     std::array<uint8_t,8> active{};
-    fprd(p,0x0810,8,active.data());
+    fprd(p,0x0810,8,active.data(),"verify_watchdog");
     mod.watchdog.observe(0x0810,8,active.data());
     check((active[4] & 0x40) && (active[6] & 1), "SM2 watchdog or SM activation readback failed");
     mapping["sm2"].push_back({{"original",sm[4]},{"active",active[4]}});
     uint16_t divider{}, ticks{};
-    fprd(p,0x0400,2,&divider,4000);
+    fprd(p,0x0400,2,&divider,"configure_watchdog",4000);
     mod.watchdog.divider = divider;
-    fprd(p,0x0420,2,&ticks,4000);
+    fprd(p,0x0420,2,&ticks,"configure_watchdog",4000);
     mod.watchdog.ticks = ticks;
     uint32_t tick_ns = (uint32_t(divider) + 2) * 40;
     double ms = double(tick_ns) * ticks / 1e6;
@@ -562,8 +599,8 @@ void Hardware::Impl::configure_watchdog(SlaveModule& mod, int target) {
         uint64_t requested = uint64_t(target) * 1000000 / tick_ns;
         check(requested > 0 && requested <= UINT16_MAX, "EL4134 watchdog out of register range");
         mod.watchdog.ticks.reset();
-        fpwr(p,0x0420,2,static_cast<uint32_t>(requested),4000);
-        fprd(p,0x0420,2,&ticks,4000);
+        fpwr(p,0x0420,2,static_cast<uint32_t>(requested),"configure_watchdog",4000);
+        fprd(p,0x0420,2,&ticks,"verify_watchdog",4000);
         mod.watchdog.ticks = ticks;
         ms = double(tick_ns) * ticks / 1e6;
     }
@@ -619,7 +656,7 @@ void Hardware::Impl::configure(const json& config, const std::vector<double>& ze
     // Repeat discovery under this master's lock. The physical chain may have
     // changed while the operator reviewed the earlier descriptors.
     const auto previous = std::move(descriptors);
-    discover();
+    discover("verify_identity");
     check(previous.size() == descriptors.size(),"slave count changed since scan");
     for (size_t i = 0; i < descriptors.size(); ++i)
         for (auto key : {"vendor","product","revision","alias","serial","pdo","port_links"})
@@ -823,10 +860,15 @@ Hardware::Hardware(std::string ifname, std::function<bool()> cancelled)
 Hardware::~Hardware() {
     if (impl_->opened) impl_->close(true);
 }
-json Hardware::scan() { return impl_->discover(); }
+json Hardware::scan() {
+    impl_->owner_check();
+    impl_->setup_access_errors.clear();
+    return impl_->discover("discovery");
+}
 void Hardware::configure(const json& config, const std::vector<double>& zero_drive,
                          const std::vector<double>& bus_failure_drive) {
     impl_->owner_check();
+    impl_->setup_access_errors.clear();
     check(impl_->opened && impl_->scanned && !impl_->configured, "configure requires a fresh PREOP scan");
     try { impl_->configure(config,zero_drive,bus_failure_drive); }
     catch (...) { impl_->close(true); throw; }
@@ -905,6 +947,13 @@ json Hardware::describe() const {
             {"watchdog",impl_->watchdog},{"watchdog_readback",impl_->watchdog_readback()},
             {"dc_enabled",impl_->cycle.dc_enabled}};
 }
+json Hardware::take_setup_access_errors() {
+    impl_->owner_check();
+    auto result = json::array();
+    for (const auto& failure : impl_->setup_access_errors) result.push_back(failure.details());
+    impl_->setup_access_errors.clear();
+    return result;
+}
 json Hardware::management_read(int position, int address, int sub, int size,
                                uint64_t queued_ns, uint64_t deadline_ns, bool maintenance) {
     impl_->owner_check();
@@ -947,7 +996,8 @@ json Hardware::management_read(int position, int address, int sub, int size,
                 result["value"] = value;
             } else {
                 std::array<uint8_t,16> bytes{};
-                impl_->fprd(static_cast<uint16_t>(position),static_cast<uint16_t>(address),size,bytes.data(),500);
+                impl_->fprd(static_cast<uint16_t>(position),static_cast<uint16_t>(address),size,bytes.data(),
+                            maintenance ? "maintenance" : "management",500);
                 result["device_ns"] = monotonic_ns()-before;
                 auto& mod = impl_->modules[position-1];
                 if (mod.type.kind == ModuleKind::ao && mod.watchdog.observe(address,size,bytes.data()))
@@ -957,6 +1007,8 @@ json Hardware::management_read(int position, int address, int sub, int size,
             }
             result["status"] = "ok";
         } catch (const std::exception& e) {
+            if (auto failure = dynamic_cast<const EscAccessError*>(&e))
+                result["esc_access_errors"] = json::array({failure->failure.details()});
             auto& mod = impl_->modules[position-1];
             if (!mailbox && mod.type.kind == ModuleKind::ao && mod.watchdog.observe(address,size,nullptr))
                 result["watchdog_readback"] = impl_->watchdog_readback();

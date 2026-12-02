@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -194,6 +195,8 @@ struct SimBus {
     uint16_t watchdog_ticks = 0, second_watchdog_ticks = 0, port_links = 0;
     uint8_t sm_control = 4, sm_enable = 1;
     std::map<std::pair<int,int>,uint32_t> params, second_params;
+    std::map<std::pair<uint16_t,uint16_t>,int> read_wkc;
+    std::map<uint16_t,std::deque<int>> write_wkc;
     std::array<int16_t,4> last_frame{};
 } sim;
 const std::string adapter = R"(\Device\NPF_{0281aa02-a16e-4c43-9835-01e101e3a1ec})";
@@ -250,6 +253,8 @@ int ecx_writestate(ecx_contextt* ctx,uint16) {
 uint16 ecx_statecheck(ecx_contextt*,uint16,uint16,int) { return sim.state; }
 int ecx_FPRD(ecx_portt*,uint16 pos,uint16 addr,uint16 size,void* data,int) {
     ++sim.reads;
+    if (const auto reply = sim.read_wkc.find({pos,addr}); reply != sim.read_wkc.end())
+        return reply->second;
     std::memset(data,0,size);
     auto bytes = static_cast<uint8_t*>(data);
     if (addr == 0x0810) { bytes[2]=8; bytes[4]=sim.sm_control; bytes[6]=sim.sm_enable; }
@@ -267,6 +272,11 @@ int ecx_FPWR(ecx_portt*,uint16 pos,uint16 addr,uint16,void* data,int) {
     if (addr == 0x0814) sim.sm_control = bytes[0];
     if (addr == 0x0816) sim.sm_enable = bytes[0];
     if (addr == 0x0420) std::memcpy(pos == 3 ? &sim.second_watchdog_ticks : &sim.watchdog_ticks,bytes,2);
+    if (auto reply = sim.write_wkc.find(addr); reply != sim.write_wkc.end() && !reply->second.empty()) {
+        const int wkc = reply->second.front();
+        reply->second.pop_front();
+        return wkc;
+    }
     return 1;
 }
 int ecx_SDOread(ecx_contextt*,uint16 pos,uint16 index,uint8 sub,boolean,int* size,void* data,int) {
@@ -442,10 +452,69 @@ void watchdog_tests() {
            "disabled SM2 watchdog admitted a blocking operation");
     bus.close();
 }
+
+void esc_access_evidence_tests() {
+    sim = {};
+    {
+        Hardware bus(adapter);
+        sim.read_wkc[{2,0x0012}] = 0;
+        sim.read_wkc[{1,0x0110}] = EC_NOFRAME;
+        const auto discovery = bus.scan();
+        const auto errors = bus.take_setup_access_errors();
+        expect(discovery.at(1).at("alias").is_null() && discovery.at(0).at("port_links").is_null() &&
+               errors.size()==2 && errors.at(0).at("raw_wkc")==EC_NOFRAME && errors.at(1).at("raw_wkc")==0 &&
+               errors.at(0).at("station_address")==1 && errors.at(1).at("position")==2 &&
+               errors.at(0).at("address")==0x0110 && errors.at(1).at("size")==2 &&
+               errors.at(0).at("stage")=="discovery" && errors.at(0).at("operation")=="FPRD" &&
+               !errors.at(0).at("occurred_ns").is_null() && bus.take_setup_access_errors().empty(),
+               "best-effort scan collapsed raw WKC or lost register context");
+        sim.read_wkc.clear();
+        bus.scan();
+        expect(bus.take_setup_access_errors().empty(),"new scan inherited earlier register evidence");
+    }
+    sim = {};
+    const std::vector<double> zeros{-.5,0,0,0}, substitute{-.5,0,1.5,0};
+    {
+        Hardware bus(adapter);
+        const auto config = config_for(bus.scan());
+        sim.write_wkc[0x0814] = {2};
+        sim.write_wkc[0x0816] = {1,EC_NOFRAME};
+        rejects([&] { bus.configure(config,zeros,substitute); });
+        const auto errors = bus.take_setup_access_errors();
+        expect(!sim.opened && !sim.request_op && sim.state==EC_STATE_INIT && sim.sm_enable==1 &&
+               errors.size()==2 && errors.at(0).at("raw_wkc")==2 && errors.at(1).at("raw_wkc")==EC_NOFRAME &&
+               errors.at(0).at("stage")=="configure_watchdog" && errors.at(1).at("stage")=="restore_sm2_activation" &&
+               errors.at(0).at("operation")=="FPWR" && errors.at(0).at("expected_wkc")==1 &&
+               errors.at(0).at("address")==0x0814 && errors.at(1).at("address")==0x0816 &&
+               errors.at(1).at("position")==2 && errors.at(1).at("size")==1,
+               "configuration failure lost primary/recovery WKC or skipped protected close");
+    }
+    sim = {};
+    Hardware bus(adapter);
+    bus.configure(config_for(bus.scan()),zeros,substitute);
+    auto read_al = [&] {
+        const auto now = monotonic_ns();
+        return bus.management_read(2,0x0130,-1,6,now,now+100000000);
+    };
+    for (int wkc : {int(EC_NOFRAME),0,2}) {
+        sim.read_wkc[{2,0x0130}] = wkc;
+        auto result = read_al();
+        const auto& error = result.at("esc_access_errors").at(0);
+        expect(result.at("status")=="error" && result.at("value").is_null() &&
+               error.at("operation")=="FPRD" && error.at("stage")=="management" &&
+               error.at("raw_wkc")==wkc && error.at("position")==2 &&
+               error.at("address")==0x0130 && error.at("size")==6 && error.at("timeout_us")==500,
+               "runtime FPRD error lost raw WKC or reported an unread value");
+    }
+    sim.read_wkc.clear();
+    const auto result = read_al();
+    expect(result.at("status")=="ok" && !result.contains("esc_access_errors") &&
+           bus.take_setup_access_errors().empty(),"successful read or setup inherited runtime error evidence");
+}
 }
 
 int main() {
-    try { codec_tests(); hardware_tests(); watchdog_tests(); }
+    try { codec_tests(); hardware_tests(); watchdog_tests(); esc_access_evidence_tests(); }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
     return 0;
 }

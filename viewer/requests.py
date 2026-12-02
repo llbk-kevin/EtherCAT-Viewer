@@ -1,9 +1,101 @@
 """HTTP 命令去重；已淘汰结果只报过期，绝不重新执行旧序号。"""
 import asyncio
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
+from weakref import ref
 from collections import OrderedDict
 import json
 
 from fastapi import HTTPException
+
+
+_write_context = ContextVar("viewer_write_context", default=None)
+# These HTTP operations are complete when the single native action completes.
+# Configuration, topology and bridge operations still have local commit steps.
+SINGLE_STEP_DEVICE_ACTIONS = frozenset({"set_output","wave","stop_wave","lock_channel","encoder_preset"})
+
+
+class StaleWrite(ValueError):
+    pass
+
+
+class SupersededWrite(StaleWrite):
+    def __init__(self, action, receipt):
+        super().__init__("原操作已收到执行回执，管理页面、清零状态或连接代次随后改变")
+        self.action = action
+        self.receipt = receipt
+
+
+@dataclass(frozen=True)
+class WriteIntent:
+    service: object
+    scope: tuple
+    emergency: int
+    controller: str | None = None
+    confirmed_action: str | None = None
+    receipt: dict | None = None
+
+    @classmethod
+    def capture(cls, service, controller=None):
+        return cls(service, service.worker.current_scope, service.emergency_seq, controller)
+
+    def check(self, service, *, scope=None):
+        if (self.service is not service or self.emergency != service.emergency_seq
+                or (self.scope if scope is None else scope) != service.worker.current_scope
+                or self.controller is not None and service.controller != self.controller):
+            if self.receipt is not None:
+                raise SupersededWrite(self.confirmed_action,self.receipt)
+            raise StaleWrite("连接代次、管理页面或清零状态已经改变，请重新提交")
+
+
+@contextmanager
+def bind_write(intent):
+    marker = _write_context.set((ref(asyncio.current_task()), intent))
+    try:
+        yield
+    finally:
+        _write_context.reset(marker)
+
+
+def check_write(service=None):
+    bound = _write_context.get()
+    # A persistent TCP listener or background pump must not inherit the web
+    # command which happened to create its asyncio Task.
+    if bound and bound[0]() is asyncio.current_task():
+        bound[1].check(service if service is not None else bound[1].service)
+        return bound[1]
+    return None
+
+
+def owned_zero(service):
+    intent = check_write()
+    service.critical_zero()
+    if intent and intent.service is service:
+        _write_context.set((ref(asyncio.current_task()), replace(intent, emergency=service.emergency_seq)))
+
+
+def advance_write_scope(intent, scope):
+    intent.check(intent.service, scope=scope)
+    _write_context.set((ref(asyncio.current_task()), replace(intent, scope=scope)))
+
+
+def remember_write_receipt(intent, action, answer):
+    intent = replace(intent, confirmed_action=action, receipt=answer)
+    _write_context.set((ref(asyncio.current_task()), intent))
+    return intent
+
+
+def update_worker_status(service, result):
+    if result and result.get("connection_epoch") is not None:
+        keys = ("run_id","bus_id","connection_epoch")
+        scope = tuple(result.get(k) for k in keys)
+        if scope == service.worker.current_scope:
+            if scope == tuple(service.status.get(k) for k in keys):
+                if (result.get("event_seq",0),result.get("cycle_seq",0)) < (
+                        service.status.get("event_seq",0),service.status.get("cycle_seq",0)):
+                    return
+            service.status.update(result)
 
 
 class RequestLedger:
@@ -61,11 +153,16 @@ class RequestLedger:
             if getattr(error,"status_code",None)==504:
                 future = getattr(error,"receipt_future",None)
                 receipt = future.result() if future is not None and future.done() and not future.cancelled() else None
-                if receipt and json.loads(entry[0])["action"] == getattr(error,"worker_action",None):
+                submitted = json.loads(entry[0])["action"]
+                if receipt and submitted == getattr(error,"worker_action",None) and submitted in SINGLE_STEP_DEVICE_ACTIONS:
                     return dict(state="unknown" if receipt.get("outcome")=="unknown" else "complete" if receipt.get("ok") else "failed",response=receipt,late=True)
+                if receipt and receipt.get("ok") and receipt.get("outcome")=="completed":
+                    return dict(state="partial",response=receipt,confirmed_action=getattr(error,"worker_action",None),late=True)
                 return dict(state="unknown",error=getattr(error,"detail",str(error)),late_worker_receipt=receipt)
             return dict(state="failed",error=getattr(error,"detail",str(error)))
-        return dict(state="complete",response=task.result())
+        result = task.result()
+        state = "partial" if isinstance(result,dict) and result.get("outcome")=="partial" else "complete"
+        return dict(state=state,response=result)
 
     async def close(self):
         tasks = [task for _,task in self.entries.values() if not task.done()]

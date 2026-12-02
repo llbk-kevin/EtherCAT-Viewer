@@ -15,7 +15,7 @@ def test_all_lost_receipts_keep_a_bounded_late_index_and_no_orphan_queries(monke
     async def immediate_timeout(_future,timeout):raise TimeoutError()
     monkeypatch.setattr("viewer.server.asyncio.wait_for",immediate_timeout)
     async def check():
-        service=SimpleNamespace(worker=SimpleNamespace(is_alive=lambda:True),pending={},late_receipts=OrderedDict(),
+        service=SimpleNamespace(worker=SimpleNamespace(is_alive=lambda:True,current_scope=("r","bus","e")),pending={},late_receipts=OrderedDict(),
                                 command_seq=0,status={"connection_epoch":"e"},run_id="r",emergency_seq=0,
                                 settings=SimpleNamespace(data={"id":"bus"}),commands=SimpleNamespace(put_nowait=lambda _:None))
         earliest=None
@@ -54,6 +54,7 @@ def test_page_channel_id_selects_engineering_profile_and_preserves_unknown(monke
         return dict(ok=False,outcome="unknown",error="回帧缺失")
     monkeypatch.setattr("viewer.server.worker_request",request)
     service=SimpleNamespace(clients={"page":None},controller="page",http_requests=RequestLedger(),generation=1,
+                            worker=SimpleNamespace(current_scope=("run","bus","epoch")),emergency_seq=0,
                             status=dict(connection_epoch="epoch",channels={"ao":[dict(id="one"),dict(id="two")]}),
                             settings=SimpleNamespace(data={"channels":{"two":profile}}),heartbeat=lambda:None)
     incoming=Request(dict(type="http",query_string=b"",app=SimpleNamespace(state=SimpleNamespace(service=service)),

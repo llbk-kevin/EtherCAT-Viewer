@@ -165,3 +165,29 @@ def test_invalid_device_mode_and_unknown_duration_preserve_evidence():
     failure["details"].update(device_ns=None, duration_ms=None)
     assert cache.apply_event(failure)["error"]
     assert cache.snapshot()["diagnostic"]["unknown_device_durations"] == 1
+
+
+def test_each_native_ao_accepts_sm2_registers_and_retains_failed_readback():
+    _, config, desc = setup_cache()
+    config["topology"]["modules"].append(dict(id="ao2", kind="ao", name="EL4134", position=6))
+    desc["devices"].append(dict(position=6, module_id="ao2", name="EL4134"))
+    desc["hardware_details"].append(dict(id="ao2", kind="ao", name="EL4134", position=6))
+    cache = NativeManagementCache(config, desc, run_id="run", connection_epoch="epoch")
+    # 原生 EVENT 的 0x0814..0x0816 分别是 SM2 控制、状态和激活字节。
+    data = [100, 18, 1]
+    for pos in (3, 6):
+        read = event(pos, "diagnostic", "sm2_control", f"{pos}/sm2_control", pos, 0x0814, None, 3,
+                     raw=data, values=[data])
+        read["details"]["watchdog_readback"] = {"state": "enabled", "min_timeout_ns": 600000000}
+        receipt = cache.apply_event(read)
+        assert receipt["value"] == data and receipt["watchdog_readback"]["state"] == "enabled"
+    snap = cache.snapshot()
+    assert all(snap["diagnostic"]["slaves"][i]["sm2_control"] == data for i in (2, 5))
+    failed = event(8, "diagnostic", "sm2_control", "3/sm2_control", 3, 0x0814, None, 3,
+                   status="error", error="超时")
+    assert cache.apply_event(failed)["last_success_value"] == data
+    assert cache.snapshot()["diagnostic"]["slaves"][2]["sm2_control"] is None
+    assert snap["diagnostic"]["slaves"][2]["sm2_control"] == data
+    ai = event(9, "diagnostic", "sm2_control", "2/sm2_control", 2, 0x0814, None, 3, raw=data, values=[data])
+    with pytest.raises(ContractError, match="unknown_management_path"):
+        cache.apply_event(ai)

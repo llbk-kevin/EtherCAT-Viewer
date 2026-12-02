@@ -45,6 +45,25 @@ assert.equal(modulePicture("未知型号").textContent,"暂无产品图");
 """)
 
 
+def test_al_state_distinguishes_unknown_preop_and_error_bit():
+    run_ui("""
+assert.equal(ethercatStateText(null),"状态未回读");
+assert.equal(ethercatStateText(undefined),"状态未回读");
+assert.equal(ethercatStateText("0x12"),"预运行 PREOP · 错误标志");
+assert.equal(ethercatStateText(8),"运行 OP");
+assert.equal(ethercatStateText("0x04"),"安全运行 SAFEOP");
+assert.equal(ethercatStateText("bad"),"状态无法解析");
+""")
+
+
+def test_bridge_stop_summary_preserves_other_owners_and_deduplicates_channels():
+    run_ui("""
+assert.equal(bridgeStopSummary({}),"已停止监听");
+assert.equal(bridgeStopSummary({card_stop:{zero_confirmed:[],unaffected:[{channel_id:"a",owner:"web",target:0.75}]}}),"已停止监听；1 路由其他控制方保持");
+assert.equal(bridgeStopSummary({card_stops:[{zero_confirmed:["b"],unaffected:[]},{zero_confirmed:["b"],unaffected:[{channel_id:"a"}]}]}),"已停止监听；1 路零目标已获回执；1 路由其他控制方保持");
+""")
+
+
 def test_channel_labels_keep_origin_and_count_unit():
     run_ui("""
 const source={id:"module:CNT1",kind:"counter",channel:1,label:"耦合器 2 / EL5152 槽位 1 / CNT1"};

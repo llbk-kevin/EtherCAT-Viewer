@@ -214,7 +214,8 @@ def test_http_stale_epoch_is_rejected_and_old_claim_cannot_steal_management_agai
     from fastapi import Request
     from viewer.server import Command,commands
     service=SimpleNamespace(clients={"first":None,"second":None},controller="first",
-                            status={"connection_epoch":"new"},http_requests=RequestLedger(),
+                            status={"connection_epoch":"new"},http_requests=RequestLedger(),emergency_seq=0,
+                            worker=SimpleNamespace(current_scope=("run","bus","new")),
                             heartbeat=lambda:None,can_authorize=lambda:True,
                             status_for=lambda token:{"controller":service.controller==token})
     def incoming(token):

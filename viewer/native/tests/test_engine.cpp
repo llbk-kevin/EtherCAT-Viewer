@@ -18,6 +18,12 @@ void expect(bool condition, const char* assertion) {
 }
 const json arr = json::array(), obj = json::object();
 
+json esc_error(const char* stage, int address, int size, int wkc, uint64_t now) {
+    return {{"operation","FPRD"},{"stage",stage},{"position",1},{"station_address",0x1001},
+            {"address",address},{"size",size},{"timeout_us",500},{"raw_wkc",wkc},
+            {"expected_wkc",1},{"occurred_ns",now}};
+}
+
 json descriptor() {
     return {{"position",1},{"vendor",2},{"product",4134},{"revision",1},{"serial",nullptr},{"alias",0},
             {"pdo",obj},{"kind","ao"},{"channel_count",1},{"port_links",{true,false,false,false}},{"issues",arr}};
@@ -40,6 +46,7 @@ struct FakePort final : EnginePort {
     unsigned notifications = 0;
     std::deque<Frame> commands;
     std::vector<Frame> results, significant;
+    std::function<void(const Frame&)> on_event;
     SampleHeader latest{};
     SampleAo last_ao{};
     std::vector<uint8_t> last_wire;
@@ -59,7 +66,10 @@ struct FakePort final : EnginePort {
         if (f.kind == FrameKind::result) {
             if (result_full) return false;
             results.push_back(std::move(f));
-        } else if (f.payload.at("name") != "status") significant.push_back(std::move(f));
+        } else if (f.payload.at("name") != "status") {
+            if (on_event) on_event(f);
+            significant.push_back(std::move(f));
+        }
         return true;
     }
     void change_scope(Scope s) override { scope = std::move(s); if(delay_rotated_hello) hello=false; }
@@ -78,11 +88,14 @@ struct FakePort final : EnginePort {
 
 struct DeviceTrace {
     json raw = json::array({descriptor()});
+    json scan_errors = arr, configure_errors = arr;
     std::deque<int> replies;
     std::vector<double> drives;
     std::vector<bool> closes;
     int opens = 0, configurations=0, counter_requests = 0, counter_cycles = 0, parameter_reads = 0;
     bool counter_pending = false, esc_nonop = false, needs_window = true, close_ack = true, scan_fails=false;
+    bool configure_fails = false;
+    std::optional<int> al_read_wkc;
     uint64_t last_send = 0;
 };
 
@@ -90,14 +103,23 @@ struct FakeBus final : BusDevice {
     DeviceTrace& trace; FakePort& port;
     CycleData cycle;
     ExchangeEvidence failed;
+    json setup_errors = arr;
     FakeBus(DeviceTrace& t,FakePort& p) : trace(t),port(p) { ++trace.opens; cycle.expected_wkc = 3; }
     json scan() override {
+        setup_errors=trace.scan_errors;
         if(trace.scan_fails) throw std::runtime_error("model scan failure");
         return trace.raw;
     }
     void configure(const json&,const std::vector<double>& zero,const std::vector<double>& fail) override {
         ++trace.configurations;
         expect(zero.size()==1 && fail.size()==1 && zero[0]==0 && fail[0]==-0.5,"calibrated configuration");
+        setup_errors=trace.configure_errors;
+        if(trace.configure_fails) throw std::runtime_error("model configuration failure");
+    }
+    json take_setup_access_errors() override {
+        auto result = std::move(setup_errors);
+        setup_errors = arr;
+        return result;
     }
     const CycleData& exchange(const std::vector<double>& drive) override {
         failed={};
@@ -136,9 +158,16 @@ struct FakeBus final : BusDevice {
         if (addr == 0x814) value[0]=0x44;
         if (addr == 0x400) value={0xc2,0x09}; // (2498+2)*40ns = 100 us
         if (addr == 0x420) value={0x70,0x17}; // 6000 ticks = 600 ms
-        return {{"status",deferred ? "needs_maintenance" : "ok"},{"value",deferred ? json(nullptr) : value},
+        json result = {{"status",deferred ? "needs_maintenance" : "ok"},{"value",deferred ? json(nullptr) : value},
                 {"time_ns",port.now},{"size",size},{"sub",sub<0 ? json(nullptr) : json(sub)},{"position",position},
                 {"address",addr},{"queued_ns",queued},{"deadline_ns",deadline},{"device_ns",0},{"wait_ns",0}};
+        if (addr == 0x0130 && trace.al_read_wkc) {
+            result["status"] = "error";
+            result["value"] = nullptr;
+            result["error"] = "model ESC read failure";
+            result["esc_access_errors"] = json::array({esc_error("management",addr,size,*trace.al_read_wkc,port.now)});
+        }
+        return result;
     }
     bool close(bool safe) override { trace.closes.push_back(safe); trace.counter_pending = false; return trace.close_ack; }
 };
@@ -198,6 +227,31 @@ void wire_fixture() {
     record();
     f.tick(1010); f.arm(); f.send(f.make("set_output",{{"channel_id","AO"},{"voltage",1}})); f.tick();
     f.hw.replies={-1,1,1,3}; f.tick(); record(); f.tick(2); record();
+}
+
+void test_startup_reason_follows_readiness() {
+    Fixture f;
+    f.send(f.make("configure",{{"config",configuration()}}));
+    f.send(f.make("connect",{{"interface","adapter"}}));
+    f.tick(1000);
+    auto state=f.engine.status();
+    expect(!state.at("ready").get<bool>() && state.at("reason")=="等待连续有效的零输出周期",
+           "startup reason disappeared before one second of good PDO");
+    f.tick();
+    state=f.engine.status();
+    expect(state.at("ready")==true && state.at("reason")=="","initial OP remained stuck on the startup reason");
+    f.port.now+=4*ms; f.port.heartbeat=f.port.now; f.engine.step();
+    state=f.engine.status();
+    expect(state.at("ready")==false && state.at("reason")=="","missed slots resurrected the startup reason");
+
+    Fixture protected_bus;
+    protected_bus.send(protected_bus.make("configure",{{"config",configuration()}}));
+    protected_bus.send(protected_bus.make("connect",{{"interface","adapter"}}));
+    protected_bus.tick(10);
+    protected_bus.send(protected_bus.make("zero"));
+    protected_bus.tick(1010);
+    state=protected_bus.engine.status();
+    expect(state.at("ready")==true && state.at("reason")=="人工清零已请求","readiness erased an independent protection reason");
 }
 
 void test_fault_and_recovery() {
@@ -438,11 +492,96 @@ void test_partial_exchange_evidence() {
            !(decode.port.latest.flags&sample_safety_wkc_present) && decode.port.latest.safety==SampleReceipt::unknown,
            "input parse failure changed observed ordinary or safety PDO evidence");
 }
+
+void test_setup_access_evidence() {
+    Fixture f;
+    f.send(f.make("configure",{{"config",configuration()}}));
+    f.hw.scan_errors= json::array({esc_error("discovery",0x0110,2,-1,f.port.now)});
+    f.hw.scan_fails=true;
+    f.port.on_event=[&](const Frame& event) {
+        if (event.payload.at("details").contains("esc_access_errors"))
+            expect(!f.hw.closes.empty() && f.hw.closes.back(),"setup diagnostic was published before protected close");
+    };
+    auto scan=f.make("scan",{{"interface","adapter"}});
+    f.port.result_full=true;
+    f.send(scan);
+    f.port.result_full=false;
+    auto query=scan.payload;
+    for(auto field:{"args","action","deadline_ns","write_generation"}) query.erase(field);
+    f.send({FrameKind::query,query});
+    auto response=f.result(f.serial);
+    const auto& report=response.at("result");
+    expect(response.at("ok")==false && report.at("setup_operation")=="scan" &&
+           report.at("esc_access_errors")==f.hw.scan_errors &&
+           report.at("connection_epoch")==f.port.scope.connection_epoch &&
+           query.at("connection_epoch")!=report.at("connection_epoch"),
+           "failed scan lost register evidence in the queryable ledger or attributed it to the old epoch");
+    f.port.on_event={};
+    f.hw.scan_fails=false; f.hw.scan_errors=arr;
+    f.send(f.make("scan",{{"interface","adapter"}}));
+    expect(f.result(f.serial).at("ok")==true &&
+           !f.result(f.serial).at("result").contains("esc_access_errors"),
+           "successful scan inherited rejected scan evidence");
+
+    for (bool delayed : {false,true}) {
+        Fixture connect;
+        connect.send(connect.make("configure",{{"config",configuration()}}));
+        connect.hw.configure_fails=true;
+        connect.hw.configure_errors=json::array({esc_error("verify_watchdog",0x0420,2,2,connect.port.now)});
+        connect.port.delay_rotated_hello=delayed;
+        connect.send(connect.make("connect",{{"interface","adapter"}}));
+        if (delayed) {
+            expect(connect.engine.status().at("connection")=="CONNECTING" && connect.hw.configurations==0,
+                   "model did not delay hardware configuration until the epoch handshake");
+            connect.port.hello=true;
+            connect.tick();
+        }
+        const auto& denied=connect.result(connect.serial);
+        expect(denied.at("ok")==false && denied.at("result").at("setup_operation")=="configure" &&
+               denied.at("result").at("esc_access_errors")==connect.hw.configure_errors &&
+               connect.hw.closes.size()==1 && connect.hw.closes.back(),
+               "hardware configuration failure lost register evidence or skipped protection");
+    }
+}
+
+void test_runtime_access_evidence() {
+    Fixture f; f.open();
+    f.hw.al_read_wkc=0;
+    f.tick(150);
+    auto status=f.engine.status();
+    auto current=status.at("management_status").at("state");
+    expect(status.at("connection")=="OP" && current.at("status")=="error" &&
+           current.at("esc_access_errors").at(0).at("raw_wkc")==0,
+           "single management failure lost evidence or was treated as a link fault");
+    f.hw.al_read_wkc.reset();
+    f.tick(150);
+    current=f.engine.status().at("management_status").at("state");
+    expect(current.at("status")=="ok" && !current.contains("esc_access_errors"),
+           "successful management read inherited earlier register evidence");
+
+    f.port.on_event=[&](const Frame& event) {
+        auto& details=event.payload.at("details");
+        if (event.payload.at("name")=="management" && details.at("field")=="al")
+            expect(!f.hw.closes.empty() && f.hw.drives.back()==-0.5,"AL fault evidence preceded output protection");
+    };
+    f.hw.esc_nonop=true;
+    f.tick(150);
+    expect(f.engine.status().at("connection")=="FAULT","test AL transition did not execute protection");
+
+    Fixture post; post.open();
+    post.hw.al_read_wkc=-1;
+    post.send(post.make("link_fault"));
+    const auto& after=post.port.significant.back().payload.at("details");
+    expect(after.at("access_stage")=="post_protection" &&
+           after.at("device_diagnostic").at("esc_access_errors").at(0).at("raw_wkc")==-1 &&
+           post.hw.drives.back()==-0.5,"post-protection register access lost the separate raw result");
+}
 } // namespace
 
 int main(int argc, char* argv[]) {
     try {
         if (argc==2 && std::string_view(argv[1])=="--wire-fixture") { wire_fixture(); return 0; }
+        test_startup_reason_follows_readiness();
         test_fault_and_recovery(); test_ledger_and_priority(); test_lease_counter_and_exit();
         test_review_and_maintenance(); test_scheduler_and_link_intent();
         test_epoch_barrier_and_watchdog_gap(); test_priority_controls_and_maintenance_failure();
@@ -450,6 +589,7 @@ int main(int argc, char* argv[]) {
         test_retry_preserves_unacknowledged_epoch();
         test_web_protection_replaces_a_pending_target();
         test_partial_exchange_evidence();
+        test_setup_access_evidence(); test_runtime_access_evidence();
         std::cout<<"native engine state machine passed\n"; return 0;
     } catch (const std::exception& e) { std::cerr<<e.what()<<"\n"; return 1; }
 }
