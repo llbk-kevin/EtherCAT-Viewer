@@ -1,4 +1,6 @@
 #include "engine.hpp"
+#include "trace.hpp"
+#include <fstream>
 #include "sample.hpp"
 
 #include <algorithm>
@@ -43,6 +45,7 @@ struct FakePort final : EnginePort {
     Scope scope{"run","bus","run"};
     uint64_t now = ms, heartbeat = ms, generation = 1, urgent = 0, urgent_ack = 0;
     bool alive = true, stop = false, result_full = false, hello = true, delay_rotated_hello=false;
+    bool reject_sample=false, throw_on_offer=false;
     unsigned notifications = 0;
     std::deque<Frame> commands;
     std::vector<Frame> results, significant;
@@ -83,13 +86,14 @@ struct FakePort final : EnginePort {
     }
     uint64_t status_build_failures() const override { return 0; }
     bool offer(uint64_t seq,const void* p,size_t n) override {
+        if (throw_on_offer) throw std::runtime_error("model sampling failure");
         expect(n >= sizeof latest,"short sample");
         const auto* data=static_cast<const uint8_t*>(p); last_wire.assign(data,data+n);
         std::memcpy(&latest,p,sizeof latest);
         expect(latest.cycle_seq == seq && latest.total_bytes == n,"ring identity mismatch");
         if (latest.ao_count)
             std::memcpy(&last_ao,static_cast<const uint8_t*>(p)+sizeof latest+latest.ai_count*sizeof(SampleAi),sizeof last_ao);
-        return true;
+        return !reject_sample;
     }
     void notify_samples() override { ++notifications; }
 };
@@ -104,6 +108,8 @@ struct DeviceTrace {
     int opens = 0, configurations=0, counter_requests = 0, counter_cycles = 0, parameter_reads = 0;
     bool counter_pending = false, esc_nonop = false, needs_window = true, close_ack = true, scan_fails=false;
     bool configure_fails = false;
+    bool interrupt_close = false;
+    bool* device_destroyed = nullptr;
     std::optional<int> al_read_wkc;
     uint64_t last_send = 0;
 };
@@ -114,6 +120,7 @@ struct FakeBus final : BusDevice {
     ExchangeEvidence failed;
     json setup_errors = arr;
     FakeBus(DeviceTrace& t,FakePort& p) : trace(t),port(p) { ++trace.opens; cycle.expected_wkc = 3; }
+    ~FakeBus() override { if (trace.device_destroyed) *trace.device_destroyed = true; }
     json scan() override {
         setup_errors=trace.scan_errors;
         if(trace.scan_fails) throw std::runtime_error("model scan failure");
@@ -130,12 +137,21 @@ struct FakeBus final : BusDevice {
         setup_errors = arr;
         return result;
     }
-    const CycleData& exchange(const std::vector<double>& drive) override {
+    const CycleData& exchange(const std::vector<double>& drive, TraceExchange* times=nullptr) override {
         failed={};
         trace.drives.push_back(drive.at(0)); int wkc = 3;
         if (!trace.replies.empty()) { wkc = trace.replies.front(); trace.replies.pop_front(); }
         if (wkc == -999) throw std::runtime_error("model exchange error");
         cycle.send_ns = std::max(port.now,trace.last_send+20); trace.last_send=cycle.send_ns;
+        if (times) {
+            times->send_begin_ns=cycle.send_ns; times->send_end_ns=cycle.send_ns+2; times->send_result=1;
+            times->receive_begin_ns=cycle.send_ns+3;
+            times->phases=send_entered|send_returned|receive_entered;
+            port.now=cycle.send_ns+10;
+            if (wkc!=-998) {
+                times->receive_end_ns=port.now; times->wkc=wkc==-997 ? 3 : wkc; times->phases|=receive_returned;
+            }
+        }
         if(wkc==-998 || wkc==-997) {
             failed.send_ns=cycle.send_ns;
             if(wkc==-997) { failed.receive_ns=cycle.send_ns+10; failed.wkc=3; }
@@ -178,7 +194,13 @@ struct FakeBus final : BusDevice {
         }
         return result;
     }
-    bool close(bool safe) override { trace.closes.push_back(safe); trace.counter_pending = false; return trace.close_ack; }
+    bool close(bool safe) override {
+        trace.closes.push_back(safe);
+        if (trace.interrupt_close) throw InterruptedClose{};
+        trace.counter_pending = false;
+        return trace.close_ack;
+    }
+    struct InterruptedClose {};
 };
 
 struct Fixture {
@@ -568,6 +590,125 @@ void test_partial_exchange_evidence() {
            "input parse failure changed observed ordinary or safety PDO evidence");
 }
 
+void test_trace_phase_boundaries() {
+    Fixture f;
+    f.send(f.make("configure",{{"config",configuration()}}));
+    f.port.commands.push_back(f.make("connect",{{"interface","adapter"}}));
+    TraceStep connect{};
+    f.engine.step(&connect);
+    expect(connect.entry_epoch==TraceEpoch{} && connect.end_epoch!=connect.entry_epoch &&
+           !(connect.phases&pdo_attempted),"trace mixed original and rotated epoch");
+    TraceStep first{};
+    f.port.now+=5*ms; f.port.heartbeat=f.port.now;
+    const auto wake=f.engine.step(&first);
+    expect(first.entry_epoch==connect.end_epoch && first.pdo_epoch==first.entry_epoch && first.end_epoch==first.entry_epoch &&
+           first.cycle_seq==1 && first.entry_skipped==5 && first.planned_ns==first.entry_deadline_ns+5*ms &&
+           first.scheduled_seq==6 && first.next_wake_ns==wake && first.tail_next_ns==first.tail_deadline_ns,
+           "trace original deadline, skipped slots or PDO identity incorrect");
+    const auto& x=first.exchange;
+    expect(x.phases==(send_entered|send_returned|receive_entered|receive_returned) && x.send_result==1 && x.wkc==3 &&
+           x.send_begin_ns<x.send_end_ns && x.send_end_ns<x.receive_begin_ns && x.receive_begin_ns<x.receive_end_ns &&
+           first.decode_end_ns>=x.receive_end_ns && first.offer_end_ns>=first.decode_end_ns &&
+           (first.phases&offer_published) && (first.phases&step_returned),"trace combined or reordered pipeline phases");
+    uint64_t stamp=first.step_exit_ns;
+    int64_t relative=0;
+    wait_until_ns(wake,&first,[&]{return ++stamp;},[&](int64_t due){relative=due; return true;},
+                  [&]{stamp=wake+200; return true;});
+    expect(relative<0 && first.wait_checked_ns<=first.timer_set_begin_ns && first.timer_set_begin_ns<first.timer_set_end_ns &&
+           first.timer_set_end_ns<first.wait_return_ns && (first.phases&timer_set_ok) && (first.phases&wait_ok),
+           "timer arm and wake were not recorded separately");
+    TraceStep bypass{};
+    wait_until_ns(7,&bypass,[]{return uint64_t{8};},[](int64_t){return false;},[]{return false;});
+    expect(bypass.phases==(wait_checked|wait_bypassed),"past wake target reported a timer call");
+    TraceStep wait_failure{};
+    try { wait_until_ns(20,&wait_failure,[]{return uint64_t{8};},[](int64_t){return true;},[]{return false;}); }
+    catch (const std::runtime_error&) {}
+    expect((wait_failure.phases&wait_returned) && !(wait_failure.phases&wait_ok),"unsuccessful wait reported success");
+    f.port.reject_sample=true;
+    f.port.now=wake+ms;
+    TraceStep full{};
+    f.engine.step(&full);
+    expect((full.phases&offer_returned) && !(full.phases&offer_published),"full ring reported a release");
+    f.port.reject_sample=false; f.port.throw_on_offer=true;
+    f.port.now+=2*ms;
+    TraceStep failed_step{};
+    try { f.engine.step(&failed_step); } catch (const std::runtime_error&) {}
+    expect((failed_step.phases&step_threw) && (failed_step.phases&step_finished) &&
+           !(failed_step.phases&step_returned) && !(failed_step.phases&offer_returned),"step failure lost partial trace");
+    f.port.throw_on_offer=false; f.engine.shutdown("engine_error");
+
+    Fixture bad; bad.open(); bad.port.now+=ms; bad.hw.replies={-998,3};
+    TraceStep lost{};
+    bad.engine.step(&lost);
+    expect((lost.phases&ordinary_exchange_error) && (lost.exchange.phases&receive_entered) &&
+           !(lost.exchange.phases&receive_returned) && lost.exchange.wkc==0 && bad.port.latest.safety_wkc==3,
+           "later protective transfer overwrote a failed ordinary exchange");
+}
+
+void test_trace_file_and_limits() {
+    namespace fs=std::filesystem;
+    auto folder=fs::temp_directory_path()/(L"EtherCAT 时序 "+std::to_wstring(monotonic_ns()));
+    expect(fs::create_directory(folder),"test trace directory already exists");
+    auto path=folder/L"模型 trace.ecvt", race=folder/L"existing result.ecvt";
+    struct Clean {
+        fs::path path,race,folder;
+        ~Clean(){ std::error_code ec; fs::remove(path,ec); fs::remove(race,ec); fs::remove(folder,ec); }
+    } clean{path,race,folder};
+    const Scope scope{"运行","总线","首次连接"};
+    Fixture off; off.open(); off.engine.shutdown("requested");
+    expect(!fs::exists(path),"disabled trace wrote a file");
+    for(auto invalid_capacity : {size_t{0},TimingTrace::max_capacity+1}) {
+        bool rejected=false;
+        try { TimingTrace invalid(path,invalid_capacity,scope); } catch (const std::invalid_argument&) { rejected=true; }
+        expect(rejected,"invalid trace capacity accepted");
+    }
+    TimingTrace trace(path,2,scope);
+    trace.begin_step()->phases=step_entered|step_threw|step_finished;
+    expect(trace.begin_step()->step_id==2 && !trace.begin_step() && !trace.begin_step(),"trace overran its fixed rows");
+    expect(!fs::exists(path),"trace wrote before explicit terminal export");
+    json shutdown;
+    bool device_destroyed=false;
+    {
+        Fixture failure; failure.open();
+        failure.hw.device_destroyed=&device_destroyed;
+        failure.hw.interrupt_close=true;
+        failure.port.alive=false;
+        bool interrupted=false;
+        try { failure.engine.step(); } catch (const FakeBus::InterruptedClose&) { interrupted=true; }
+        expect(interrupted && !failure.hw.closes.empty() && failure.hw.closes.back(),
+               "model did not interrupt a protective close");
+        failure.engine.shutdown("engine_error"); // The original parent-exit shutdown already started.
+        shutdown=failure.engine.shutdown_record();
+        expect(!device_destroyed && !fs::exists(path),"trace was exported before device destruction");
+    }
+    expect(device_destroyed && !fs::exists(path),"device still owned when terminal export started");
+    trace.write(false,shutdown,1);
+    std::ifstream input(path,std::ios::binary);
+    TraceHeader header{}; input.read(reinterpret_cast<char*>(&header),sizeof(header));
+    expect(!std::memcmp(header.magic,"ECVT",4) && header.version==1 && header.header_bytes==48 && header.row_bytes==320 &&
+           header.rows==2 && header.capacity==2 && header.dropped_steps==2 && header.first_dropped_step==3,
+           "trace file header misreported limits");
+    std::string text(header.metadata_bytes,'\0'); input.read(text.data(),text.size()); auto metadata=json::parse(text);
+    std::array<TraceStep,2> rows{}; input.read(reinterpret_cast<char*>(rows.data()),sizeof(rows));
+    char footer[4]; input.read(footer,4);
+    expect(input.good() && !std::memcmp(footer,"DONE",4) && input.peek()==std::char_traits<char>::eof() &&
+           rows[0].step_id==1 && (rows[0].phases&step_threw) && rows[1].step_id==2 &&
+           metadata.at("initial_epoch")=="首次连接" && metadata.at("shutdown").at("reason")=="parent_exit" &&
+           metadata.at("shutdown").at("event")=="native_cleanup_incomplete" &&
+           metadata.at("shutdown").at("was_online")==true && metadata.at("shutdown").at("zero_requested")==true &&
+           metadata.at("shutdown").at("zero_acknowledged").is_null() && metadata.at("shutdown").at("protection").is_null() &&
+           metadata.at("shutdown").at("control_event_queued")==false &&
+           metadata.at("fields").size()==34,"incomplete or ambiguous trace export");
+    input.close();
+    bool rejected=false; try { TimingTrace duplicate(path,1,scope); } catch (const std::invalid_argument&) { rejected=true; }
+    expect(rejected,"existing trace accepted at startup");
+    TimingTrace competing(race,1,scope);
+    {std::ofstream other(race,std::ios::binary); other<<"previous";}
+    rejected=false; try { competing.write(false,obj,0); } catch(const std::system_error&) { rejected=true; }
+    std::ifstream old(race,std::ios::binary); std::string content; old>>content;
+    expect(rejected && content=="previous","trace export overwrote a newly created file");
+}
+
 void test_setup_access_evidence() {
     Fixture f;
     f.send(f.make("configure",{{"config",configuration()}}));
@@ -682,6 +823,7 @@ int main(int argc, char* argv[]) {
         test_retry_preserves_unacknowledged_epoch();
         test_web_protection_replaces_a_pending_target();
         test_partial_exchange_evidence();
+        test_trace_phase_boundaries(); test_trace_file_and_limits();
         test_setup_access_evidence(); test_runtime_access_evidence();
         std::cout<<"native engine state machine passed\n"; return 0;
     } catch (const std::exception& e) { std::cerr<<e.what()<<"\n"; return 1; }

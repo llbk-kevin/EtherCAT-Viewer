@@ -1,4 +1,5 @@
 #include "hardware.hpp"
+#include "trace.hpp"
 #include "ipc.hpp"
 #include <ethercat.h>
 #include <algorithm>
@@ -408,10 +409,19 @@ void hardware_tests() {
            sim.reads == before, "out-of-budget SDO accessed device");
     expect(hw.management_read(2,0x0814,-1,1,now,now+100000000)["value"] == json::array({0x44}),
            "single ESC access");
-    const auto& first = hw.exchange({1,2,3,4});
+    TraceExchange completed{};
+    const auto& first = hw.exchange({1,2,3,4},&completed);
     expect(first.wkc == 2 && !first.zero_ack && first.receive_ns >= first.send_ns, "PDO receipt");
+    expect(completed.phases==(send_entered|send_returned|receive_entered|receive_returned) &&
+           completed.send_begin_ns==first.send_ns && completed.receive_end_ns==first.receive_ns &&
+           completed.send_begin_ns<=completed.send_end_ns && completed.send_end_ns<=completed.receive_begin_ns &&
+           completed.receive_begin_ns<=completed.receive_end_ns && completed.wkc==2 && completed.send_result==1,
+           "trace did not bracket the real SOEM call sites");
     sim.fail_receive = true;
-    rejects([&] { hw.exchange(zeros); });
+    TraceExchange receive_fault{};
+    rejects([&] { hw.exchange(zeros,&receive_fault); });
+    expect(receive_fault.phases==(send_entered|send_returned|receive_entered) && receive_fault.receive_end_ns==0,
+           "throwing SOEM receive fabricated a return");
     auto evidence = hw.failed_exchange();
     expect(evidence.send_ns > 0 && evidence.receive_ns == 0 && !evidence.wkc,
            "exception in receive lost send evidence or inherited previous WKC");
@@ -420,7 +430,10 @@ void hardware_tests() {
     evidence = hw.failed_exchange();
     expect(!evidence.send_ns && !evidence.receive_ns && !evidence.wkc,"validation failure inherited send evidence");
     sim.reject_send = true;
-    rejects([&] { hw.exchange(zeros); });
+    TraceExchange send_fault{};
+    rejects([&] { hw.exchange(zeros,&send_fault); });
+    expect(send_fault.phases==(send_entered|send_returned) && send_fault.send_result==0 && send_fault.receive_begin_ns==0,
+           "rejected send fabricated a receive");
     sim.reject_send = false;
     expect(!hw.failed_exchange().send_ns && !hw.failed_exchange().wkc,"rejected send reported an on-wire exchange");
     rejects([&] { hw.set_timing(2000000,0); });

@@ -7,6 +7,7 @@
 #include <memory>
 
 namespace viewer {
+struct TraceStep;
 
 // The engine runs on the thread that constructs every BusDevice. The transport
 // seam also lets tests drive the production state machine with a virtual clock.
@@ -43,7 +44,7 @@ public:
 
     // Complete due protection, at most one PDO, one command and one budgeted
     // management access. Returns the next wake time, or zero after cleanup.
-    uint64_t step();
+    uint64_t step(TraceStep* trace = nullptr);
     void shutdown(const std::string& reason);
     json status() const;
     json shutdown_record() const;

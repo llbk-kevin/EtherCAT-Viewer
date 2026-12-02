@@ -1,4 +1,5 @@
 #include "hardware.hpp"
+#include "trace.hpp"
 #include "ipc.hpp"
 
 // The audited Windows SOEM headers include Winsock. Include them before
@@ -535,7 +536,7 @@ struct Hardware::Impl {
     std::pair<WatchdogState,uint64_t> watchdog_limit() const;
     json watchdog_readback() const;
     void configure(const json& config, const std::vector<double>& zero_drive, const std::vector<double>& fail_drive);
-    const CycleData& exchange(const std::vector<double>& drive);
+    const CycleData& exchange(const std::vector<double>& drive, TraceExchange* trace = nullptr);
     bool close(bool safe);
 };
 
@@ -985,7 +986,7 @@ void Hardware::Impl::configure(const json& config, const std::vector<double>& ze
     throw std::runtime_error(state_error("OP"));
 }
 
-const CycleData& Hardware::Impl::exchange(const std::vector<double>& drive) {
+const CycleData& Hardware::Impl::exchange(const std::vector<double>& drive, TraceExchange* trace) {
     owner_check();
     evidence = {};
     cycle.zero_ack = false;
@@ -999,11 +1000,20 @@ const CycleData& Hardware::Impl::exchange(const std::vector<double>& drive) {
         if (mod.type.kind == ModuleKind::counter) mod.codec->write_counter(output,now);
     }
     const auto send_started = monotonic_ns();
-    if (ecx_send_processdata(&m.ctx) <= 0) throw std::runtime_error("SOEM did not submit PDO process data");
+    if (trace) { trace->send_begin_ns=send_started; trace->phases|=send_entered; }
+    const int sent=ecx_send_processdata(&m.ctx);
+    if (trace) {
+        trace->send_end_ns=monotonic_ns(); trace->send_result=sent; trace->phases|=send_returned;
+    }
+    if (sent<=0) throw std::runtime_error("SOEM did not submit PDO process data");
     evidence.send_ns = cycle.send_ns = send_started;
+    if (trace) { trace->receive_begin_ns=monotonic_ns(); trace->phases|=receive_entered; }
     cycle.wkc = ecx_receive_processdata(&m.ctx,receive_us);
     evidence.wkc = cycle.wkc;
     evidence.receive_ns = cycle.receive_ns = monotonic_ns();
+    if (trace) {
+        trace->receive_end_ns=cycle.receive_ns; trace->wkc=cycle.wkc; trace->phases|=receive_returned;
+    }
     cycle.dc_time_ns = m.dc_time;
     const bool ack = cycle.wkc == cycle.expected_wkc;
     if (ack) last_acknowledged_send_ns = cycle.send_ns;
@@ -1057,7 +1067,9 @@ void Hardware::configure(const json& config, const std::vector<double>& zero_dri
     try { impl_->configure(config,zero_drive,bus_failure_drive); }
     catch (...) { impl_->close(true); throw; }
 }
-const CycleData& Hardware::exchange(const std::vector<double>& drive) { return impl_->exchange(drive); }
+const CycleData& Hardware::exchange(const std::vector<double>& drive, TraceExchange* trace) {
+    return impl_->exchange(drive,trace);
+}
 ExchangeEvidence Hardware::failed_exchange() const noexcept {
     if (impl_->owner != std::this_thread::get_id()) return {};
     return impl_->evidence;

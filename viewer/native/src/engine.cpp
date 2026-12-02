@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "trace.hpp"
 #include "control.hpp"
 #include "sample.hpp"
 
@@ -228,6 +229,7 @@ struct StatusSnapshot : StatusFields {
 
 struct Engine::Impl : StatusFields {
     EnginePort& port;
+    TraceEpoch current_trace_epoch{};
     const size_t payload_limit;
     DeviceFactory make_device;
     std::function<uint64_t()> clock;
@@ -238,6 +240,8 @@ struct Engine::Impl : StatusFields {
     std::optional<Pending> pending;
     std::deque<Pending> protections;
     json shutdown_data;
+    bool shutdown_was_online = false, shutdown_close_started = false;
+    JsonRef shutdown_protection;
     std::vector<Read> reads;
     std::vector<ReadGroup> groups;
     size_t read_cursor = 0;
@@ -356,6 +360,8 @@ struct Engine::Impl : StatusFields {
         require(!pending && protections.empty(),"scope changed with a pending PDO");
         if (dirty_samples) { port.notify_samples(); dirty_samples = false; }
         auto s = scope; s.connection_epoch = new_epoch(); port.change_scope(s); scope = std::move(s);
+        // new_epoch() returns exactly 32 hexadecimal digits; the initial epoch is stored in metadata.
+        std::copy_n(scope.connection_epoch.data(),current_trace_epoch.size(),current_trace_epoch.begin());
         waiting_hello = !port.ready(); scope_opened = clock();
         ledgers.push_back({scope.connection_epoch});
         if (ledgers.size() > history_epochs+1) {
@@ -381,17 +387,17 @@ struct Engine::Impl : StatusFields {
     void safe_close(bool safe, json* setup_errors = nullptr);
     json report_setup_access(const char* operation, const char* error = nullptr);
     void zero(const std::string& why);
-    void shutdown(const std::string& why);
+    void shutdown(std::string cause);
     void fault(const std::string& message, const char* cause, uint64_t occurred, uint64_t anchor);
     json safety_exchange(const char* kind, bool track = true);
     void handle(const Frame& f, uint64_t now);
     void execute(const Key&, const json& command, uint64_t now);
-    void cycle(uint64_t now);
+    void cycle(uint64_t now, TraceStep* trace);
     void encode_channels(const CycleData* data, bool ok);
     void read_one(Read& job, uint64_t deadline, bool maintenance);
     void manage(uint64_t now);
     json maintenance(const json& args, uint64_t deadline);
-    uint64_t step();
+    uint64_t step(TraceStep* trace);
 };
 
 json StatusSnapshot::render() const {
@@ -1048,9 +1054,13 @@ void Engine::Impl::encode_channels(const CycleData* data, bool ok) {
     }
 }
 
-void Engine::Impl::cycle(uint64_t now) {
+void Engine::Impl::cycle(uint64_t now, TraceStep* trace) {
     last = {}; last.cycle_seq = ++seq; last.scheduled_seq = ++scheduled; last.missed_slots = missed;
     last.period_ns = period; last.planned_ns = next;
+    if (trace) {
+        trace->pdo_epoch=current_trace_epoch; trace->cycle_seq=seq; trace->scheduled_seq=scheduled;
+        trace->period_ns=period; trace->planned_ns=next; trace->phases|=pdo_attempted;
+    }
     last.management_ns = std::exchange(management_cost,0); last.command_ns = std::exchange(command_cost,0);
     const bool watchdog_gap = min_watchdog && watchdog_refreshed && now-watchdog_refreshed>=min_watchdog;
     if (watchdog_gap) {
@@ -1066,7 +1076,7 @@ void Engine::Impl::cycle(uint64_t now) {
     const CycleData* data = nullptr;
     std::string exception;
     try {
-        data = &bus->exchange(control.drives());
+        data = &bus->exchange(control.drives(),trace ? &trace->exchange : nullptr);
         last.wkc = data->wkc; last.flags |= sample_wkc_present;
         last.send_ns = data->send_ns; last.receive_ns = data->receive_ns;
         if (data->dc_enabled && data->wkc==expected) { last.flags |= sample_dc_present; last.dc_time_ns = data->dc_time_ns; }
@@ -1074,6 +1084,7 @@ void Engine::Impl::cycle(uint64_t now) {
                 "运行中 PDO 映射或期望 WKC 发生变化");
     } catch (const std::exception& e) {
         exception = e.what(); if (exception.empty()) exception = "设备交换异常";
+        if (trace) trace->phases|=ordinary_exchange_error;
         if(!data) {
             const auto evidence=bus->failed_exchange();
             last.send_ns=evidence.send_ns; last.receive_ns=evidence.receive_ns;
@@ -1102,6 +1113,7 @@ void Engine::Impl::cycle(uint64_t now) {
     last.last_ack_seq = ack_seq;
     encode_channels(data,ok);
     const auto decoded = clock();
+    if (trace) { trace->decode_end_ns=decoded; trace->phases|=decode_finished; }
     last.parsing_ns = decoded-std::min(decoded,last.receive_ns ? last.receive_ns : after);
     last.finished_ns = clock();
     if (need_zero || web_protection) {
@@ -1197,7 +1209,12 @@ void Engine::Impl::cycle(uint64_t now) {
     const auto n = encode_sample(bytes.data(),bytes.size(),last,ai.data(),ai.size(),ao.data(),ao.size(),
                                  typed.data(),typed.size());
     if (!n) throw std::logic_error("configured sample layout failed to encode");
-    if (!port.offer(seq,bytes.data(),n)) ++drops;
+    const bool published=port.offer(seq,bytes.data(),n);
+    if (trace) {
+        trace->offer_end_ns=clock(); trace->phases|=offer_returned;
+        if (published) trace->phases|=offer_published;
+    }
+    if (!published) ++drops;
     dirty_samples = true;
 }
 
@@ -1347,17 +1364,21 @@ json Engine::Impl::maintenance(const json& args, uint64_t deadline) {
     return {{"target",target},{"readback",std::move(readback)},{"protection",after}};
 }
 
-void Engine::Impl::shutdown(const std::string& why) {
+void Engine::Impl::shutdown(std::string cause) {
     if (stopped) return;
-    stopped = true; desired = false; retry_at = 0; intent = why;
-    const bool was_online = online();
+    intent = std::move(cause);
+    const auto& why = intent;
+    stopped = true; desired = false; retry_at = 0;
+    shutdown_was_online = online();
     control.zero();
     if (bus) {
         // Hardware::close always cancels its handshake bits before the final
         // physical-zero exchange. A failed status/cancellation report must
         // never skip the final INIT and NIC release.
         try { bus->cancel_counters(why); } catch (const std::exception& e) { last_error = e.what(); }
+        shutdown_close_started = shutdown_was_online;
         safe_close(true);
+        if (shutdown_was_online) shutdown_protection = protection;
     }
     connection = "DISCONNECTED"; health = "NORMAL"; reason = why;
     end_pending("unknown",why);
@@ -1365,8 +1386,8 @@ void Engine::Impl::shutdown(const std::string& why) {
     if (dirty_samples) { port.notify_samples(); dirty_samples = false; }
     shutdown_data = identity(scope);
     shutdown_data.update(json{{"event","native_cleanup"},{"reason",why},{"session",session},{"cycle_seq",seq},
-        {"occurred_ns",clock()},{"was_online",was_online},{"protection",*protection},{"zero",zero_status},
-        {"zero_requested",was_online},{"zero_acknowledged",was_online ? json(protection->at("state") == "acknowledged") : json(nullptr)},
+        {"occurred_ns",clock()},{"was_online",shutdown_was_online},{"protection",*protection},{"zero",zero_status},
+        {"zero_requested",shutdown_was_online},{"zero_acknowledged",shutdown_was_online ? json(protection->at("state") == "acknowledged") : json(nullptr)},
         {"source_drops",drops},{"lost_results",lost_results},{"lost_events",lost_events},
         {"status_enqueue_drops",lost_status},{"status_capture_failures",status_capture_failures},
         {"status_build_failures",port.status_build_failures()}});
@@ -1374,9 +1395,10 @@ void Engine::Impl::shutdown(const std::string& why) {
     shutdown_data["control_event_queued"]=queued;
 }
 
-uint64_t Engine::Impl::step() {
+uint64_t Engine::Impl::step(TraceStep* trace) {
     if (stopped) return 0;
     auto now = clock();
+    if (trace) { trace->step_enter_ns=now; trace->phases|=step_entered; }
     if (port.ready()) handshook = true;
     if (auto why = stop_reason(now)) { shutdown(why); return 0; }
     auto generation = port.emergency_generation();
@@ -1421,17 +1443,22 @@ uint64_t Engine::Impl::step() {
         (pending && pending->action != "zero" && pending->generation != port.write_generation()))) {
         fault("控制租约代次失效","control_lease_lost",now,0);
     }
-    bool ran = online() && now >= next;
+    const bool operational=online();
+    if (trace && operational) {
+        trace->schedule_check_ns=now; trace->entry_deadline_ns=next; trace->phases|=schedule_checked;
+    }
+    bool ran = operational && now >= next;
     if (ran) {
         // Missing slots are counted, never replayed. Preserve a normally late
         // wake-up as the same slot until at least one complete period elapsed.
         uint64_t skipped = (now-next)/period;
+        if (trace) trace->entry_skipped=skipped;
         if (skipped) {
             next += skipped*period; missed += skipped; scheduled += skipped;
             observation.observe(2,now);
             good_since = 0;
         }
-        cycle(now);
+        cycle(now,trace);
     }
     now = clock();
     if (interrupted()) return now;
@@ -1461,11 +1488,16 @@ uint64_t Engine::Impl::step() {
     }
     // After any overrun, advance past elapsed deadlines before sleeping.
     now = clock();
+    if (trace && ran && online()) {
+        trace->tail_check_ns=now; trace->tail_deadline_ns=next; trace->phases|=tail_checked;
+    }
     if (ran && online() && next <= now) {
         auto skipped = (now-next)/period+1;
+        if (trace) trace->tail_skipped=skipped;
         next += skipped*period; scheduled += skipped; missed += skipped; observation.observe(2,now);
         good_since = 0;
     }
+    if (trace && (trace->phases & tail_checked)) trace->tail_next_ns=next;
     return online() ? std::min(next,now+ms) : now+ms;
 }
 
@@ -1475,9 +1507,35 @@ Engine::Engine(Scope scope, EnginePort& port, size_t slot_bytes, DeviceFactory f
 Engine::~Engine() {
     if (!impl_->stopped) try { impl_->shutdown("engine_exit"); } catch (...) {}
 }
-uint64_t Engine::step() { return impl_->step(); }
+uint64_t Engine::step(TraceStep* trace) {
+    if (!trace) return impl_->step(nullptr);
+    trace->entry_epoch=impl_->current_trace_epoch;
+    try {
+        trace->next_wake_ns=impl_->step(trace);
+        trace->phases|=step_returned;
+    } catch (...) {
+        trace->end_epoch=impl_->current_trace_epoch; trace->step_exit_ns=impl_->clock();
+        trace->phases|=step_finished|step_threw;
+        throw;
+    }
+    trace->end_epoch=impl_->current_trace_epoch; trace->step_exit_ns=impl_->clock(); trace->phases|=step_finished;
+    return trace->next_wake_ns;
+}
 void Engine::shutdown(const std::string& reason) { impl_->shutdown(reason); }
 json Engine::status() const { return impl_->status(); }
-json Engine::shutdown_record() const { return impl_->shutdown_data; }
+json Engine::shutdown_record() const {
+    const auto& state = *impl_;
+    if (!state.stopped || state.shutdown_data.contains("zero_acknowledged")) return state.shutdown_data;
+    // Destruction may still attempt a final zero. Only a receipt from this shutdown
+    // can establish its outcome. A previous ordinary or protective PDO cannot.
+    auto record = identity(state.scope);
+    record.update(json{{"event","native_cleanup_incomplete"},{"reason",state.intent},
+        {"session",state.session},{"cycle_seq",state.seq},{"was_online",state.shutdown_was_online},
+        {"zero_requested",state.shutdown_close_started ? json(true) : json(nullptr)},
+        {"protection",state.shutdown_protection ? *state.shutdown_protection : json(nullptr)},
+        {"zero_acknowledged",state.shutdown_protection ? json(state.shutdown_protection->at("state")=="acknowledged") : json(nullptr)},
+        {"control_event_queued",false}});
+    return record;
+}
 
 } // namespace viewer
