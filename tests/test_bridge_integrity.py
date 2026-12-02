@@ -1,8 +1,10 @@
 import asyncio
 import json
+from queue import Queue
 import socket
 import struct
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -75,6 +77,65 @@ def test_source_gap_policy_defaults_for_existing_legacy_cards_and_accepts_strict
     card["source_gap_policy"] = None
     with pytest.raises(ValueError, match="源缺口策略"):
         validate_config(data, catalog(), "topology", ["127.0.0.1"])
+
+
+@pytest.mark.parametrize("profile", ["extended", "legacy"])
+def test_source_profile_cache_preserves_adc_frames_and_refreshes_live(tmp_path, monkeypatch, profile):
+    from viewer.server import Service
+    from viewer.settings import BusSettings, Settings, bus_defaults, stored_bus
+
+    monkeypatch.setattr("viewer.settings.settings_path", lambda: tmp_path/"settings.json")
+    store = Settings()
+    document = store.data
+    candidate = bus_defaults("line")
+    candidate["topology"]["channels"] = catalog()
+    candidate["channels"]["ai1"] = dict(name="入口压力",calibration=dict(enabled=True,gain=2),
+                                         engineering=dict(enabled=True,unit="kPa"),
+                                         measurements=[dict(type="two_point",x1=0,y1=0,x2=1,y2=2)])
+    document["buses"] = [stored_bus(candidate)]
+    store.save(document,document["revision"])
+
+    bridge, (session, *_) = bridge_with_cards(profile)
+    service = Service.__new__(Service)
+    service.settings = BusSettings(store,"line")
+    service.worker = SimpleNamespace(current_scope=("run","line","epoch"))
+    service.source, service.bridge = Queue(), bridge
+    state = bridge.source_status.copy()
+    session.start_stream([0],100_000 if profile == "legacy" else 1_000)
+    start = session.stream_started_ns + 1_000
+
+    def feed(*rows):
+        service.source.put(dict(status=state.copy(),samples=list(rows)))
+        assert service.consume_source() and not session.failed
+        session.flush()
+        return session.queue.get_nowait()[1]
+
+    first = feed(sample(1,start),sample(2,start + 10_000_000))
+    assert bridge.source_status["channel_profiles"] is service.settings.channel_profiles
+    if profile == "legacy":
+        assert first == protocol.legacy_adc(1,struct.pack("<720h",*([1638]*720)))
+        return
+
+    async def verify_extended(frame):
+        reader = asyncio.StreamReader()
+        reader.feed_data(frame)
+        reader.feed_eof()
+        opcode, payload = await protocol.read_extended(reader)
+        assert opcode == protocol.DATA
+        header_len = struct.unpack_from("<I",payload)[0]
+        meta = json.loads(payload[4:4 + header_len])
+        plain_profiles = service.settings.data["channels"]
+        expected = {ident:plain_profiles[ident] for ident in session.card.config["ai"] if ident}
+        assert meta["channel_profiles"] == expected and meta["engineering"] == [1.0]
+        assert frame == protocol.data_frame(dict(meta,channel_profiles=expected),payload[4 + header_len:])
+
+    asyncio.run(verify_extended(first))
+    changed = service.settings.data
+    changed["channels"]["ai1"]["calibration"]["gain"] = 3
+    changed["channels"]["ai1"]["engineering"]["unit"] = "bar"
+    service.settings.save(changed,changed["revision"])
+    second = feed(sample(3,start + 20_000_000))
+    asyncio.run(verify_extended(second))
 
 
 @pytest.mark.parametrize("interruption", ["missing_batch", "invalid", "recovering", "duplicate", "scheduled"])

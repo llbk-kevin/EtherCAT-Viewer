@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import json
+from threading import Event
 
 import pytest
 
@@ -113,3 +114,73 @@ def test_unconfirmed_topology_cannot_auto_connect():
     data["startup"]["auto_connect"] = True
     with pytest.raises(ValueError,match="已确认拓扑"):
         validate_bus(data)
+
+
+def test_channel_profile_views_are_immutable_and_follow_committed_bus_identity(tmp_path, monkeypatch):
+    target = tmp_path/"settings.json"
+    monkeypatch.setattr("viewer.settings.settings_path", lambda: target)
+    store = Settings()
+    data = document()
+    for bus in data["buses"]:
+        bus["topology"]["channels"]["ai"] = [{"id":"sensor"}]
+        bus["channels"]["sensor"] = dict(name=bus["id"], calibration=dict(enabled=True,gain=2),
+                                        engineering=dict(enabled=True,unit="kPa"),
+                                        measurements=[dict(type="two_point",x1=0,y1=0,x2=1,y2=2,
+                                                           evidence=({"values":[1,2]},))])
+    saved = store.save(data,0)
+    first, second = BusSettings(store,"bus-a"), BusSettings(store,"bus-b")
+    old = first.channel_profiles
+    assert first.channel_profiles is old
+    assert old["sensor"]["name"] == "bus-a" and second.channel_profiles["sensor"]["name"] == "bus-b"
+
+    with pytest.raises(TypeError):
+        old["sensor"] = {}
+    with pytest.raises(TypeError):
+        old["sensor"]["calibration"]["gain"] = 1
+    with pytest.raises(TypeError):
+        old["sensor"]["measurements"][0]["evidence"][0]["values"][0] = 9
+    candidate = first.data
+    candidate["channels"]["sensor"].update(name="新校准",calibration=dict(enabled=True,gain=3),
+                                           engineering=dict(enabled=True,unit="bar"))
+    assert first.channel_profiles is old
+
+    replace = type(target).replace
+    pending, allow_commit = Event(), Event()
+
+    def pause_settings_replace(path,destination):
+        if destination == target:
+            pending.set()
+            assert allow_commit.wait(5)
+        return replace(path,destination)
+
+    with monkeypatch.context() as before_commit:
+        before_commit.setattr(type(target),"replace",pause_settings_replace)
+        with ThreadPoolExecutor(4) as pool:
+            save = pool.submit(first.save,candidate,candidate["revision"])
+            try:
+                assert pending.wait(5) and first.channel_profiles is old
+            finally:
+                allow_commit.set()
+            committed = save.result(timeout=5)
+            readers = tuple(pool.map(lambda _: first.channel_profiles, range(6)))
+
+    current = readers[0]
+    assert current is not old and all(view is current for view in readers)
+    assert old["sensor"]["calibration"]["gain"] == 2
+    assert current["sensor"]["name"] == "新校准" and current["sensor"]["calibration"]["gain"] == 3
+    assert current["sensor"]["engineering"]["unit"] == "bar"
+    assert second.channel_profiles["sensor"]["name"] == "bus-b"
+    with pytest.raises(ValueError,match="其他页面"):
+        first.save(candidate,candidate["revision"])
+    first.save(committed,committed["revision"])
+    assert first.channel_profiles is current
+
+    remaining = store.data
+    remaining["buses"] = [remaining["buses"][1]]
+    removed = store.save(remaining,remaining["revision"])
+    with pytest.raises(ValueError,match="总线配置已删除"):
+        first.channel_profiles
+    saved["buses"][0]["channels"]["sensor"]["name"] = "导入的新总线"
+    store.save(saved,removed["revision"])
+    replacement = BusSettings(store,"bus-a")
+    assert first.channel_profiles["sensor"]["name"] == replacement.channel_profiles["sensor"]["name"] == "导入的新总线"

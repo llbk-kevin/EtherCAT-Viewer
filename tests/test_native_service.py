@@ -285,7 +285,7 @@ def test_status_only_and_retired_source_packets_do_not_fake_current_sample_progr
     obj=Service.__new__(Service)
     scope=('run','bus','new')
     obj.worker=SimpleNamespace(current_scope=scope)
-    obj.settings=SimpleNamespace(data={'channels':{}})
+    obj.settings=SimpleNamespace(channel_profiles={})
     obj.source=Queue()
     seen=[]
     obj.bridge=SimpleNamespace(feed=lambda state,rows:seen.append((state,rows)))
@@ -312,7 +312,7 @@ def ui_telemetry_service(tmp_path, monkeypatch):
     monkeypatch.setattr("viewer.server.time",SimpleNamespace(monotonic=lambda:clock.now,perf_counter_ns=time.perf_counter_ns))
     monkeypatch.setattr(Service,"start_worker",fake_start)
     monkeypatch.setattr("viewer.server.data_root",lambda:tmp_path)
-    settings = SimpleNamespace(data=bus_defaults("bus"),error=None)
+    settings = SimpleNamespace(data=bus_defaults("bus"),channel_profiles={},error=None)
     journal = SimpleNamespace(log=lambda *args,**kwargs:None,list=lambda:[],error=None,persistence_error=None)
     service = Service(settings,journal)
     return service,clock

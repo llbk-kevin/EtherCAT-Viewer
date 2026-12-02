@@ -631,7 +631,7 @@ class Service:
                 sample["consumed_ns"] = consumed_ns
                 sample["source_published_ns"] = packet.get("published_ns",sample.get("published_ns"))
                 sample["published_ns"] = sample["source_published_ns"]
-            packet["status"]["channel_profiles"] = self.settings.data["channels"]
+            packet["status"]["channel_profiles"] = self.settings.channel_profiles
             self.bridge.feed(packet["status"],packet["samples"])
         return progressed
 

@@ -1,6 +1,7 @@
 """原版 E1682 及本项目扩展 v1 的有界 TCP 分帧。"""
 import json
 import struct
+from types import MappingProxyType
 
 MAX_PAYLOAD = 1024 * 1024
 CAPS, CLAIM, RELEASE, START, STOP = 0xE100, 0xE101, 0xE102, 0xE110, 0xE111
@@ -39,8 +40,8 @@ async def read_legacy(reader):
     return opcode, frame[5:-2]
 
 
-def json_bytes(value):
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+def json_bytes(value, *, default=None):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False, default=default).encode("utf-8")
 
 
 def extended_frame(opcode, body=b""):
@@ -67,8 +68,14 @@ async def read_extended(reader):
     return opcode, payload[1:-2]
 
 
+def _channel_profile_object(value):
+    if isinstance(value, MappingProxyType):
+        return value.copy()
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
 def data_frame(meta, data):
-    header = json_bytes(meta)
+    header = json_bytes(meta, default=_channel_profile_object)
     return extended_frame(DATA, struct.pack("<I", len(header)) + header + data)
 
 

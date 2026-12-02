@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Lock
+from types import MappingProxyType
 from uuid import uuid4
 from .calibration import channel_name, drive_voltage, validate_profile
 from .generator import validated_period
@@ -324,10 +325,20 @@ class Settings:
         return checked
 
 
+def _readonly_profile(value):
+    if isinstance(value, dict):
+        return MappingProxyType({key: _readonly_profile(item) for key, item in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_readonly_profile(item) for item in value)
+    return value
+
+
 class BusSettings:
     """单总线运行器使用的配置投影，持久化仍由共享文档串行完成。"""
     def __init__(self, store, bus_id):
         self.store, self.bus_id = store, bus_id
+        self._profile_lock = Lock()
+        self._profile_cache = None
 
     @property
     def path(self):
@@ -342,11 +353,26 @@ class BusSettings:
         document, _ = self.store._snapshot()
         return self._project(document)
 
-    def _project(self, document):
+    @property
+    def channel_profiles(self):
+        """读取已提交修订的不可变通道配置，供源批次及桥接共享。"""
+        with self._profile_lock:
+            document, _ = self.store._snapshot()
+            key = self.store, self.bus_id, document["revision"]
+            cached = self._profile_cache
+            if cached is None or cached[0] != key:
+                cached = key, _readonly_profile(self._bus(document)["channels"])
+                self._profile_cache = cached
+            return cached[1]
+
+    def _bus(self, document):
         bus = next((b for b in document["buses"] if b["id"] == self.bus_id), None)
         if bus is None:
             raise ValueError("总线配置已删除")
-        result = deepcopy(bus)
+        return bus
+
+    def _project(self, document):
+        result = deepcopy(self._bus(document))
         result.update(version=4, revision=document["revision"])
         result["startup"].update(document["startup"])
         return result
