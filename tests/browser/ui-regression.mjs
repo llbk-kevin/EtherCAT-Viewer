@@ -35,7 +35,8 @@ async function selectedBus(page) {
 async function navigate(page, title, hash) {
   await click(page, title);
   await wait(page, ([label, target]) =>
-    location.hash === target && document.querySelector('nav[aria-label="功能导航"] [aria-current="page"]')?.textContent.trim() === label,
+    (location.hash || '#ethercat') === target &&
+    document.querySelector('nav[aria-label="功能导航"] [aria-current="page"]')?.textContent.trim() === label,
   [title, hash]);
 }
 
@@ -193,9 +194,10 @@ export async function outputBoundsAndZero(page, origin = MODEL_ORIGIN) {
   assert.ok(channel && /^[\w:-]+$/.test(channel), '请选择包含 AO 的模型模块');
   const card = `article[data-channel="${channel}"]`;
   const target = card + ' input[aria-label$="目标电压或峰值"]';
-  const apply = card + ' button:text-is("应用")';
+  const cardButton = name => `xpath=//article[@data-channel='${channel}']//button[normalize-space(.)='${name}']`;
+  const apply = cardButton('应用');
   try {
-    await page.click(card + ' button:text-is("允许网页控制")', { label: '授权模型单通道' });
+    await page.click(cardButton('允许网页控制'), { label: '授权模型单通道' });
     await wait(page, s => document.querySelector(s)?.disabled === false, target);
     const armed = (await readModel(page, origin)).buses[busId];
     const index = armed.owners.indexOf('web');
