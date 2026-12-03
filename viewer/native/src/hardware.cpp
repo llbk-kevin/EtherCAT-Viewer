@@ -1,4 +1,5 @@
 #include "hardware.hpp"
+#include "trace.hpp"
 #include "ipc.hpp"
 
 // The audited Windows SOEM headers include Winsock. Include them before
@@ -22,6 +23,18 @@
 namespace viewer {
 namespace {
 constexpr int startup_sdo_timeout = 700000;
+// The sole hardware owner binds a fresh step record only for its ordinary
+// process-data calls. No pointer escapes into subsequent protection/management.
+class PortTraceBinding {
+    ecx_portt* bound_;
+public:
+    PortTraceBinding(ecx_portt& port, soem_pdo_trace_t* record) noexcept : bound_(record ? &port : nullptr) {
+        if (bound_) bound_->pdo_trace=record;
+    }
+    ~PortTraceBinding() { if (bound_) bound_->pdo_trace=nullptr; }
+    PortTraceBinding(const PortTraceBinding&)=delete;
+    PortTraceBinding& operator=(const PortTraceBinding&)=delete;
+};
 void check(bool ok, const std::string& message) {
     if (!ok) throw std::runtime_error(message);
 }
@@ -88,6 +101,22 @@ public:
     DeviceAccessFailure failure;
 };
 
+bool serial_object_absent(const DeviceAccessFailure& failure) {
+    constexpr uint32_t missing_object = 0x06020000, missing_subindex = 0x06090011;
+    if (failure.raw_wkc != 0 || !failure.sdo || failure.sdo->errors.empty()) return false;
+    return std::all_of(failure.sdo->errors.begin(),failure.sdo->errors.end(),[&](const ec_errort& error) {
+        if (error.Etype != EC_ERR_TYPE_SDO_ERROR || error.Slave != failure.position ||
+            error.Index != failure.address || error.SubIdx != failure.sdo->sub) return false;
+        const auto abort = static_cast<uint32_t>(error.AbortCode);
+        return abort == missing_object || abort == missing_subindex;
+    });
+}
+
+[[noreturn]] void identity_unreadable(size_t position, const char* field, const std::exception& error) {
+    throw IdentityVerificationError(IdentityVerificationFailure::unreadable,
+        "无法核对从站 " + std::to_string(position) + " 的 " + field + "，读取失败：" + error.what());
+}
+
 struct ImageDirection {
     size_t expected_bytes, actual_bytes, actual_bits;
     unsigned start_bit;
@@ -120,6 +149,7 @@ struct ProcessImageReport {
     const char* failed_direction = nullptr;
     std::vector<ec_errort> soem_errors;
     std::vector<ImageSlave> slaves;
+    std::optional<int> required_frames;
 
     json details() const {
         json row = {{"operation","ecx_config_map_group"},{"stage","configure_mapping"},
@@ -131,6 +161,11 @@ struct ProcessImageReport {
                     {"failed_position",failed_position ? json(*failed_position) : json(nullptr)},
                     {"failed_direction",failed_direction ? json(failed_direction) : json(nullptr)},
                     {"slaves",json::array()},{"soem_errors",json::array()}};
+        if (required_frames) {
+            row["required_pdo_frames"]=*required_frames;
+            row["pdo_slot_capacity"]=EC_MAXBUF;
+        }
+        if (failure && std::string_view(failure)=="segment_table_full") row["segment_capacity"]=EC_MAXIOSEGMENTS;
         for (const auto& slave : slaves) {
             row["slaves"].push_back({{"position",slave.position},{"station_address",slave.station_address},
                                     {"name",slave.name},{"module_id",slave.module_id},
@@ -265,6 +300,81 @@ struct WatchdogReading {
 template<class T> json nullable(std::optional<T> value) {
     return value ? json(*value) : json(nullptr);
 }
+class AttachedEscBinding {
+    ecx_portt& port;
+    PdoEscRead* read;
+    const WatchdogReading* watchdog;
+    std::optional<ecv_pdo_esc_read_t> wire;
+    uint64_t hz=0;
+
+    uint64_t nanoseconds(uint64_t ticks) const noexcept {
+        return ticks/hz*1'000'000'000ULL + ticks%hz*1'000'000'000ULL/hz;
+    }
+public:
+    AttachedEscBinding(ecx_portt& p, PdoEscRead* r, uint16_t station, const WatchdogReading* wd)
+        : port(p),read(r),watchdog(wd) {
+        if (!read) return;
+        PdoEscRead fresh;
+        fresh.position=read->position; fresh.address=read->address; fresh.size=read->size;
+        fresh.queued_ns=read->queued_ns; fresh.deadline_ns=read->deadline_ns;
+        fresh.station_address=station; fresh.attempt_ns=monotonic_ns();
+        *read=fresh;
+        if (!station || read->address<0 || read->address>UINT16_MAX || read->size<1 ||
+            read->size>int(read->bytes.size()) || read->size>65536-read->address) {
+            read->status=PdoEscStatus::error; read->reason="invalid_register"; return;
+        }
+        if (read->attempt_ns>=read->deadline_ns || port.redstate!=ECT_RED_NONE) {
+            read->status=PdoEscStatus::deferred; read->reason="deadline_or_redundant_port"; return;
+        }
+        static const uint64_t frequency=[] {
+            LARGE_INTEGER f{};
+            return QueryPerformanceFrequency(&f) ? uint64_t(f.QuadPart) : uint64_t{0};
+        }();
+        hz=frequency;
+        if (!hz || hz>UINT64_MAX/1'000'000'000ULL) {
+            read->status=PdoEscStatus::deferred; read->reason="qpc_unavailable"; return;
+        }
+        auto& w=wire.emplace();
+        w.station=station; w.address=static_cast<uint16_t>(read->address); w.size=static_cast<uint16_t>(read->size);
+        const uint64_t sec=read->deadline_ns/1'000'000'000ULL;
+        const uint64_t frac=read->deadline_ns%1'000'000'000ULL*hz/1'000'000'000ULL;
+        w.deadline_qpc=sec>(UINT64_MAX-frac)/hz ? UINT64_MAX : sec*hz+frac;
+        port.pdo_esc_read=&w;
+    }
+    AttachedEscBinding(const AttachedEscBinding&)=delete;
+    AttachedEscBinding& operator=(const AttachedEscBinding&)=delete;
+    ~AttachedEscBinding() {
+        if (!wire) return;
+        port.pdo_esc_read=nullptr;
+        const auto& w=*wire;
+        read->send_ns=nanoseconds(w.send_qpc); read->receive_ns=nanoseconds(w.receive_qpc);
+        if (w.state==ECV_ESC_PENDING || w.state==ECV_ESC_LATE) {
+            read->status=PdoEscStatus::deferred;
+            read->reason=w.state==ECV_ESC_LATE ? "deadline_before_append" : "no_eligible_segment_space";
+            return;
+        }
+        if (w.state==ECV_ESC_RECEIVED || w.state==ECV_ESC_INVALID) {
+            read->captured=w.captured; read->declared=w.declared;
+            read->caplen=w.caplen; read->wirelen=w.wirelen;
+        }
+        if (w.state!=ECV_ESC_RECEIVED) {
+            read->status=PdoEscStatus::unknown;
+            read->reason=w.state==ECV_ESC_INVALID ? "invalid_attached_datagram" : "no_attached_reply";
+            return;
+        }
+        read->wkc=w.wkc;
+        if (w.wkc!=1) { read->status=PdoEscStatus::error; read->reason="attached_wkc_mismatch"; return; }
+        read->status=PdoEscStatus::ok;
+        std::copy_n(w.data,read->size,read->bytes.begin());
+        if (watchdog) {
+            auto candidate=*watchdog;
+            if (candidate.observe(read->address,read->size,read->bytes.data())) {
+                if (candidate.state()==WatchdogState::disabled) read->verified_watchdog_timeout_ns=0;
+                if (candidate.state()==WatchdogState::enabled) read->verified_watchdog_timeout_ns=candidate.timeout_ns();
+            }
+        }
+    }
+};
 struct SlaveModule {
     ModuleType type;
     uint16_t position;
@@ -447,12 +557,18 @@ struct Hardware::Impl {
         }
         return fields;
     }
-    json discover(const char* stage) {
+    json discover(const char* stage, bool verify_identity = false) {
         owner_check();
         check(opened && !configured, "scan requires an open, unconfigured master");
         startup = true;
         check_stop();
-        check(ecx_config_init(&m.ctx, FALSE) > 0, "未发现 EtherCAT 从站");
+        if (ecx_config_init(&m.ctx, FALSE) <= 0) {
+            check_stop();
+            if (verify_identity)
+                throw IdentityVerificationError(IdentityVerificationFailure::unreadable,
+                                                "无法核对物理身份，未发现 EtherCAT 从站");
+            throw std::runtime_error("未发现 EtherCAT 从站");
+        }
         // Two ESC reads, a serial read and up to two PDO assignment failures
         // per slave, plus the image report, a configuration error and possible recovery.
         setup_access_errors.reserve(size_t(m.count) * 5 + 3);
@@ -463,6 +579,11 @@ struct Hardware::Impl {
         for (uint16_t pos = 1; pos <= m.count; ++pos) {
             check_stop();
             const auto& s = m.slaves[pos];
+            // The fixed SOEM SII reader returns a zero-initialized value on failure.
+            // None of the supported identities has a zero vendor, product or revision.
+            if (verify_identity && (!s.eep_man || !s.eep_id || !s.eep_rev))
+                throw IdentityVerificationError(IdentityVerificationFailure::unreadable,
+                    "无法核对从站 " + std::to_string(pos) + " 的 SII 厂商、型号和 Revision，发现值不完整");
             auto type = module_type(s.eep_man, s.eep_id);
             modules.push_back(SlaveModule{type, pos});
             auto& module = modules.back();
@@ -477,16 +598,27 @@ struct Hardware::Impl {
                     auto serial = sdo(pos, 0x1018, 4, 4, stage);
                     row["serial"] = serial;
                     row["serial_unique_candidate"] = serial > 0xffff;
-                } catch (const std::runtime_error&) { check_stop(); }
+                } catch (const DeviceAccessError& e) {
+                    check_stop();
+                    // Serial is optional if the device explicitly reports that it does not expose the object.
+                    if (verify_identity && !serial_object_absent(e.failure))
+                        identity_unreadable(pos,"序列号",e);
+                }
             }
             uint16_t value{};
             try { fprd(pos, 0x0012, 2, &value, stage); row["alias"] = value; }
-            catch (const std::runtime_error&) { check_stop(); }
+            catch (const DeviceAccessError& e) {
+                check_stop();
+                if (verify_identity) identity_unreadable(pos,"站点别名",e);
+            }
             try {
                 fprd(pos, 0x0110, 2, &value, stage);
                 row["port_links"] = json::array();
                 for (int port = 0; port < 4; ++port) row["port_links"].push_back(bool(value & (0x10U << port)));
-            } catch (const std::runtime_error&) { check_stop(); }
+            } catch (const DeviceAccessError& e) {
+                check_stop();
+                if (verify_identity) identity_unreadable(pos,"端口链路",e);
+            }
             if (type.kind != ModuleKind::unsupported && !supported_revision(type.kind, s.eep_rev))
                 row["issues"].push_back("当前型号的 Revision 尚未核对：" + hex(s.eep_rev, 8));
             if ((s.state & 0xf) != EC_STATE_PRE_OP) row["issues"].push_back("从站未进入 PREOP");
@@ -499,7 +631,11 @@ struct Hardware::Impl {
                     auto& fields = output ? module.outputs : module.inputs;
                     fields = read_mapping(pos, assignment, stage);
                     row["pdo"][std::to_string(assignment)] = entries_json(fields);
-                } catch (const std::exception& e) { check_stop(); row["issues"].push_back(e.what()); }
+                } catch (const std::exception& e) {
+                    check_stop();
+                    if (verify_identity) identity_unreadable(pos,"PDO 映射",e);
+                    row["issues"].push_back(e.what());
+                }
             }
             descriptors.push_back(std::move(row));
         }
@@ -535,7 +671,8 @@ struct Hardware::Impl {
     std::pair<WatchdogState,uint64_t> watchdog_limit() const;
     json watchdog_readback() const;
     void configure(const json& config, const std::vector<double>& zero_drive, const std::vector<double>& fail_drive);
-    const CycleData& exchange(const std::vector<double>& drive);
+    const CycleData& exchange(const std::vector<double>& drive, TraceExchange* trace = nullptr,
+                              soem_pdo_trace_t* soem_trace = nullptr, PdoEscRead* attached = nullptr);
     bool close(bool safe);
 };
 
@@ -795,12 +932,24 @@ void Hardware::Impl::configure(const json& config, const std::vector<double>& ze
     // Repeat discovery under this master's lock. The physical chain may have
     // changed while the operator reviewed the earlier descriptors.
     const auto previous = std::move(descriptors);
-    discover("verify_identity");
-    check(previous.size() == descriptors.size(),"slave count changed since scan");
+    discover("verify_identity",true);
+    if (previous.size() != descriptors.size())
+        throw IdentityVerificationError(IdentityVerificationFailure::changed,
+            "从站数量与扫描时不同（" + std::to_string(previous.size()) + " → " +
+            std::to_string(descriptors.size()) + "）");
     for (size_t i = 0; i < descriptors.size(); ++i)
-        for (auto key : {"vendor","product","revision","alias","serial","pdo","port_links"})
-            check(previous[i].at(key) == descriptors[i].at(key),"physical identity changed since scan: " +
-                  std::to_string(i+1) + " " + key);
+        for (auto key : {"vendor","product","revision","alias","serial","pdo","port_links"}) {
+            const auto& before = previous[i].at(key);
+            const auto& after = descriptors[i].at(key);
+            if (before == after) continue;
+            const auto field = "从站 " + std::to_string(i+1) + " 的 " + key;
+            const bool incomplete_pdo = before.is_object() && before.size() != after.size();
+            if (before.is_null() || after.is_null() || incomplete_pdo)
+                throw IdentityVerificationError(IdentityVerificationFailure::unreadable,
+                                                "无法核对" + field + "，缺少可比较的读回值");
+            throw IdentityVerificationError(IdentityVerificationFailure::changed,
+                                            field + " 与扫描时不同，物理身份已变化");
+        }
     configured = startup = true;
     zeros = zero_drive;
     check(zeros.size() == fail_drive.size(), "watchdog drive vector length mismatch");
@@ -867,11 +1016,14 @@ void Hardware::Impl::configure(const json& config, const std::vector<double>& ze
         throw std::runtime_error(std::string(message) + ": mapped " + std::to_string(size) +
             " bytes, expected " + std::to_string(report.expected_bytes) + ", capacity " + std::to_string(image.size()));
     };
-    const auto reject_slave = [&](const ImageSlave& slave, const char* direction, const char* reason,
-                                  const std::string& message) {
+    const auto mark_slave_failure = [&](const ImageSlave& slave, const char* direction, const char* reason) {
         report.failure = reason;
         report.failed_position = slave.position;
         report.failed_direction = direction;
+    };
+    const auto reject_slave = [&](const ImageSlave& slave, const char* direction, const char* reason,
+                                  const std::string& message) {
+        mark_slave_failure(slave,direction,reason);
         throw std::runtime_error("slave " + std::to_string(slave.position) + " " + slave.name +
                                  " " + direction + ": " + message);
     };
@@ -884,20 +1036,41 @@ void Hardware::Impl::configure(const json& config, const std::vector<double>& ze
         if (!direction.within_group(size_t(size)))
             reject_slave(slave,name,"slave_pointer_outside_group","SOEM process image pointer outside group");
     };
+    const auto verify_mapping = [&](const ImageSlave& slave, const char* direction, uint16_t assignment,
+                                    const std::vector<PdoEntry>& expected) {
+        if (expected.empty()) return;
+        std::vector<PdoEntry> actual;
+        try { actual = read_mapping(slave.position,assignment,"configure_readback"); }
+        catch (const std::runtime_error& e) {
+            check_stop();
+            mark_slave_failure(slave,direction,"pdo_assignment_unreadable");
+            identity_unreadable(slave.position,"PDO 映射",e);
+        }
+        if (entries_json(actual) == entries_json(expected)) return;
+        mark_slave_failure(slave,direction,"pdo_assignment_changed");
+        throw IdentityVerificationError(IdentityVerificationFailure::changed,
+            "从站 " + std::to_string(slave.position) + " 的 PDO 映射 " + hex(assignment,4) + " 在配置期间发生变化");
+    };
     try {
+        if (m.port.pdo_map_segment_overflow)
+            reject_group("segment_table_full","SOEM process image exceeds its segment table capacity");
+        if (size==0 && report.expected_bytes==0 && !m.groups[0].Ibytes && !m.groups[0].Obytes &&
+            report.soem_errors.empty())
+            reject_group("no_cyclic_process_data","confirmed topology has no cyclic process image to enter OP");
         if (size <= 0 || size_t(size) > image.size())
             reject_group("group_size_invalid","SOEM group process image size mismatch");
+        const int required=ecv_pdo_frame_count(&m.groups[0],FALSE);
+        if (required>EC_MAXBUF) {
+            report.required_frames=required;
+            reject_group("pdo_slot_capacity","SOEM cannot retain all frames in one ordinary PDO exchange");
+        }
         for (auto& mod : modules) {
             const auto& slave = report.slaves.at(mod.position-1);
             verify_direction(slave,slave.input,"input");
             verify_direction(slave,slave.output,"output");
             // CoE mapping must still match the descriptor used to compile the codec.
-            if (!mod.inputs.empty() &&
-                entries_json(read_mapping(mod.position,0x1c13,"configure_readback")) != entries_json(mod.inputs))
-                reject_slave(slave,"input","pdo_assignment_changed","PDO changed during configuration");
-            if (!mod.outputs.empty() &&
-                entries_json(read_mapping(mod.position,0x1c12,"configure_readback")) != entries_json(mod.outputs))
-                reject_slave(slave,"output","pdo_assignment_changed","PDO changed during configuration");
+            verify_mapping(slave,"input",0x1c13,mod.inputs);
+            verify_mapping(slave,"output",0x1c12,mod.outputs);
             if (mod.type.kind == ModuleKind::ao) {
                 int target = options.value(mod.id,json::object()).value("watchdog_ms",600);
                 configure_watchdog(mod,bounded(target,10,20000,"watchdog_ms"));
@@ -905,6 +1078,15 @@ void Hardware::Impl::configure(const json& config, const std::vector<double>& ze
         }
         if (report.expected_bytes != size_t(size))
             reject_group("group_size_mismatch","unexpected unassigned group process data");
+        const auto& group=m.groups[0];
+        if (uint64_t(group.Obytes)+group.Ibytes!=size_t(size) ||
+            (group.Obytes && group.outputs!=image.data()) ||
+            (group.Ibytes && group.inputs!=image.data()+group.Obytes))
+            reject_group("group_range_mismatch","SOEM input/output ranges do not match the mapped image");
+        if (required<1) {
+            report.required_frames=required;
+            reject_group("invalid_segment_layout","SOEM segment ranges do not represent the mapped process image");
+        }
     } catch (...) {
         retain_report();
         throw;
@@ -936,7 +1118,7 @@ void Hardware::Impl::configure(const json& config, const std::vector<double>& ze
         check_stop();
         exchange(zeros);
         int64_t phase = 0;
-        if (cycle.dc_enabled) {
+        if (cycle.dc_enabled && cycle.dc_present) {
             const int64_t period = static_cast<int64_t>(period_ns);
             const int64_t advance = (std::min)(period/4,int64_t{1000000});
             phase = ((cycle.dc_time_ns % period + advance + period + period/2) % period) - period/2;
@@ -985,10 +1167,12 @@ void Hardware::Impl::configure(const json& config, const std::vector<double>& ze
     throw std::runtime_error(state_error("OP"));
 }
 
-const CycleData& Hardware::Impl::exchange(const std::vector<double>& drive) {
+const CycleData& Hardware::Impl::exchange(const std::vector<double>& drive, TraceExchange* trace,
+                                          soem_pdo_trace_t* soem_trace, PdoEscRead* attached) {
     owner_check();
     evidence = {};
     cycle.zero_ack = false;
+    cycle.dc_present = false;
     cycle.wkc = EC_NOFRAME;
     cycle.send_ns = cycle.receive_ns = 0;
     if (!opened || !ready || drive.size() != zeros.size()) throw std::invalid_argument("invalid PDO exchange");
@@ -998,13 +1182,30 @@ const CycleData& Hardware::Impl::exchange(const std::vector<double>& drive) {
         if (mod.type.kind == ModuleKind::ao) mod.codec->write_voltage(output,drive.data()+mod.first_channel);
         if (mod.type.kind == ModuleKind::counter) mod.codec->write_counter(output,now);
     }
-    const auto send_started = monotonic_ns();
-    if (ecx_send_processdata(&m.ctx) <= 0) throw std::runtime_error("SOEM did not submit PDO process data");
-    evidence.send_ns = cycle.send_ns = send_started;
-    cycle.wkc = ecx_receive_processdata(&m.ctx,receive_us);
-    evidence.wkc = cycle.wkc;
-    evidence.receive_ns = cycle.receive_ns = monotonic_ns();
-    cycle.dc_time_ns = m.dc_time;
+    {
+        const bool station_valid=attached && attached->position>0 && attached->position<=m.count;
+        const auto* module=station_valid ? &modules[attached->position-1] : nullptr;
+        AttachedEscBinding esc(m.port,attached,station_valid ? m.slaves[attached->position].configadr : 0,
+                               module && module->type.kind==ModuleKind::ao ? &module->watchdog : nullptr);
+        PortTraceBinding binding(m.port,soem_trace);
+        const auto send_started = monotonic_ns();
+        if (trace) { trace->send_begin_ns=send_started; trace->phases|=send_entered; }
+        const int sent=ecx_send_processdata(&m.ctx);
+        if (trace) {
+            trace->send_end_ns=monotonic_ns(); trace->send_result=sent; trace->phases|=send_returned;
+        }
+        if (sent<=0) throw std::runtime_error("SOEM did not submit PDO process data");
+        evidence.send_ns = cycle.send_ns = send_started;
+        if (trace) { trace->receive_begin_ns=monotonic_ns(); trace->phases|=receive_entered; }
+        cycle.wkc = ecx_receive_processdata(&m.ctx,receive_us);
+        evidence.wkc = cycle.wkc;
+        evidence.receive_ns = cycle.receive_ns = monotonic_ns();
+        if (trace) {
+            trace->receive_end_ns=cycle.receive_ns; trace->wkc=cycle.wkc; trace->phases|=receive_returned;
+        }
+    }
+    cycle.dc_present = m.port.pdo_dc_valid!=0;
+    cycle.dc_time_ns = cycle.dc_present ? m.dc_time : 0;
     const bool ack = cycle.wkc == cycle.expected_wkc;
     if (ack) last_acknowledged_send_ns = cycle.send_ns;
     cycle.zero_ack = ack && drive == zeros;
@@ -1057,7 +1258,10 @@ void Hardware::configure(const json& config, const std::vector<double>& zero_dri
     try { impl_->configure(config,zero_drive,bus_failure_drive); }
     catch (...) { impl_->close(true); throw; }
 }
-const CycleData& Hardware::exchange(const std::vector<double>& drive) { return impl_->exchange(drive); }
+const CycleData& Hardware::exchange(const std::vector<double>& drive, TraceExchange* trace, soem_pdo_trace_t* soem_trace,
+                                    PdoEscRead* attached) {
+    return impl_->exchange(drive,trace,soem_trace,attached);
+}
 ExchangeEvidence Hardware::failed_exchange() const noexcept {
     if (impl_->owner != std::this_thread::get_id()) return {};
     return impl_->evidence;
@@ -1140,6 +1344,47 @@ json Hardware::take_setup_access_errors() {
     impl_->setup_access_errors.clear();
     return result;
 }
+json Hardware::attached_management_result(const PdoEscRead& r) {
+    impl_->owner_check();
+    const uint64_t now=monotonic_ns();
+    const auto elapsed=[](uint64_t end,uint64_t start){return start && end>=start ? end-start : uint64_t{0};};
+    const bool complete=r.status==PdoEscStatus::ok && r.wkc==1 && r.size>0 && size_t(r.size)<=r.bytes.size();
+    const bool deferred=r.status==PdoEscStatus::deferred || r.status==PdoEscStatus::not_attempted;
+    const bool late=now>r.deadline_ns || r.receive_ns>r.deadline_ns;
+    const auto occurred=r.receive_ns ? r.receive_ns : now;
+    const char* reason=r.reason ? r.reason : (deferred ? "not_attempted" : "attached_read_unknown");
+    json result={{"position",r.position},{"station_address",r.station_address},{"address",r.address},{"sub",nullptr},
+        {"size",r.size},{"queued_ns",r.queued_ns},{"deadline_ns",r.deadline_ns},{"deadline_missed",late},
+        {"expected_budget_ns",0},{"transport","pdo_fprd"},{"shared_receive_timeout_us",impl_->receive_us},
+        {"attempt_ns",r.attempt_ns},{"access_started_ns",r.send_ns ? json(r.send_ns) : json(nullptr)},
+        {"send_ns",r.send_ns ? json(r.send_ns) : json(nullptr)},{"receive_ns",r.receive_ns ? json(r.receive_ns) : json(nullptr)},
+        {"wait_ns",elapsed(r.send_ns ? r.send_ns : r.attempt_ns,r.queued_ns)},{"device_ns",elapsed(r.receive_ns,r.send_ns)},
+        {"time_ns",occurred},{"total_ns",elapsed(occurred,r.queued_ns)},{"duration_ms",double(elapsed(occurred,r.attempt_ns))/1e6},
+        {"raw_wkc",nullable(r.wkc)},{"expected_wkc",1},{"copied_ecat_bytes",nullable(r.captured)},
+        {"pcap_caplen",nullable(r.caplen)},{"pcap_wirelen",nullable(r.wirelen)},
+        {"declared_ecat_payload_bytes",nullable(r.declared)},{"actual_size",r.wkc ? json(r.size) : json(nullptr)},
+        {"status",complete ? "ok" : deferred ? "deferred" : "error"},{"value",nullptr},{"error",nullptr}};
+    if (complete) result["value"]=std::vector<uint8_t>(r.bytes.begin(),r.bytes.begin()+r.size);
+    else {
+        result["reason"]=reason;
+        if (!deferred) {
+            result["error"]=reason;
+            result["access_errors"]=json::array({json{{"operation","FPRD"},{"stage","pdo_attached"},
+                {"position",r.position},{"station_address",r.station_address},{"address",r.address},{"size",r.size},
+                {"raw_wkc",nullable(r.wkc)},{"expected_wkc",1},{"occurred_ns",occurred},{"reason",reason}}});
+        }
+    }
+    if (!deferred && r.position>0 && size_t(r.position)<=impl_->modules.size() && r.address>=0 &&
+        r.address<=UINT16_MAX && r.size>0 && size_t(r.size)<=r.bytes.size()) {
+        auto& module=impl_->modules[r.position-1];
+        // Invalidate only touched fields on failure or expiration. The candidate
+        // from the raw exchange remains separately available to urgent protection.
+        if (module.type.kind==ModuleKind::ao && module.watchdog.observe(r.address,r.size,complete && !late ? r.bytes.data() : nullptr))
+            result["watchdog_readback"]=impl_->watchdog_readback();
+    }
+    return result;
+}
+
 json Hardware::management_read(int position, int address, int sub, int size,
                                uint64_t queued_ns, uint64_t deadline_ns, bool maintenance) {
     impl_->owner_check();

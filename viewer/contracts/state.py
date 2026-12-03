@@ -6,6 +6,16 @@ from sys import float_info
 from .protocol import ContractError, identifier, integer
 
 
+def status_order(status):
+    """Order within one scope: session, revision presence, revision or event, PDO cycle."""
+    session = status.get("session") or 0
+    revision = status.get("status_revision")
+    cycle = status.get("cycle_seq") or 0
+    if type(revision) is int and revision > 0:
+        return session, 1, revision, cycle
+    return session, 0, status.get("event_seq") or 0, cycle
+
+
 @dataclass(frozen=True, slots=True)
 class CycleIdentity:
     run_id: str

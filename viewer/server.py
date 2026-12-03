@@ -32,6 +32,7 @@ from .alarms import ChannelAlarms
 from .supervision import TaskHealth
 from .requests import (SINGLE_STEP_DEVICE_ACTIONS, RequestLedger, StaleWrite, SupersededWrite, WriteIntent, advance_write_scope,
                        bind_write, check_write, owned_zero, remember_write_receipt, update_worker_status)
+from .contracts.state import status_order
 from .adapters import adapters, check_adapter
 from .paths import data_root
 from .settings import Settings, BusSettings, validate_bus as validate
@@ -187,9 +188,10 @@ class Service:
         self.boot_scope = None
         self.command_seq = 0
         self.emergency_seq = 0
-        self.status.update(run_id=self.run_id,connection_epoch=self.run_id)
         self.worker = NativeRuntime(self.run_id,self.settings.data,
                                     shutdown_log=data_root()/"logs"/"backend-shutdown.jsonl")
+        self.status = self.worker.view.status()
+        self._select_telemetry_scope(self.worker.current_scope,self.status["session"])
         for name in ("commands","events","telemetry","source","results"):
             setattr(self,name,getattr(self.worker,name))
         self.heartbeat()
@@ -533,12 +535,15 @@ class Service:
         return True
 
     def _observe_op_telemetry(self, now, samples=()):
-        if self.status.get("connection") != "OP":
+        phase = self.status.get("connection")
+        if phase not in ("OP","STALE"):
             return
         identity = tuple(self.status.get(key) for key in _ui_sample_scope_fields)
         if identity[:3] != self.worker.current_scope:
             return
         if identity != self.op_telemetry_scope:
+            if phase != "OP":
+                return
             # 首个 OP 回执开启一次等待期。之后只有本代网页样本能续期。
             self._select_telemetry_scope(identity[:3],identity[3])
             self.op_telemetry_scope = identity
@@ -617,6 +622,7 @@ class Service:
 
     def consume_source(self):
         progressed = False
+        refresh = getattr(self.worker,"refresh_source_status",None)
         for _ in range(64):
             try:
                 packet = self.source.get_nowait()
@@ -625,14 +631,22 @@ class Service:
             packet_scope = tuple(packet["status"].get(key) for key in ("run_id","bus_id","connection_epoch"))
             if packet.get("retired") or packet_scope!=self.worker.current_scope:
                 continue
-            progressed |= bool(packet["samples"]) or packet["status"].get("connection") != "OP"
+            state, samples = packet["status"], packet["samples"]
+            if refresh is not None:
+                latest = samples[-1] if samples else self.bridge.latest_sample
+                state = refresh(packet_scope,state,latest)
+                if state is None:
+                    continue
+            if samples and state.get("session") is not None and state.get("connection") == "OP":
+                samples = [sample for sample in samples if sample.get("session") == state["session"]]
+            progressed |= bool(samples) or state.get("connection") != "OP"
             consumed_ns = time.perf_counter_ns()
-            for sample in packet["samples"]:
+            for sample in samples:
                 sample["consumed_ns"] = consumed_ns
                 sample["source_published_ns"] = packet.get("published_ns",sample.get("published_ns"))
                 sample["published_ns"] = sample["source_published_ns"]
-            packet["status"]["channel_profiles"] = self.settings.data["channels"]
-            self.bridge.feed(packet["status"],packet["samples"])
+            state["channel_profiles"] = self.settings.channel_profiles
+            self.bridge.feed(state,samples)
         return progressed
 
     async def source_pump(self):
@@ -807,13 +821,20 @@ class Service:
             retired = packet.get("retired") or packet_scope!=self.worker.current_scope
             if not retired:
                 current_scope = tuple(self.status.get(key) for key in _worker_scope_fields)
-                if packet_scope != current_scope or (state.get("event_seq",0),state.get("cycle_seq",0)) >= (
-                        self.status.get("event_seq",0),self.status.get("cycle_seq",0)):
+                capture, known = status_order(state), status_order(self.status)
+                if packet_scope != current_scope or capture > known or capture == known and not capture[1]:
                     self.status = state
-                if self._select_telemetry_scope(packet_scope,self.status["session"]):
+                session = self.status.get("session")
+                if self._select_telemetry_scope(packet_scope,session):
                     current.clear()
-                current.extend(packet["samples"])
-                self._observe_op_telemetry(now,packet["samples"])
+                identity = (*packet_scope,session)
+                ui_samples = [sample for sample in packet["samples"]
+                              if tuple(sample.get(key) for key in _ui_sample_scope_fields) == identity]
+                if (capture == known and self.status["connection"] == "STALE" and state["connection"] == "OP"
+                        and any(sample["cycle_seq"] > self.last_ui_cycle for sample in ui_samples)):
+                    self.status = state
+                current.extend(ui_samples)
+                self._observe_op_telemetry(now,ui_samples)
             for sample in packet["samples"]:
                 sample["telemetry_published_ns"] = packet.get("published_ns",sample.get("published_ns"))
                 sample["published_ns"] = sample["telemetry_published_ns"]

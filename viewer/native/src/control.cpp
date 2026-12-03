@@ -270,27 +270,29 @@ std::vector<std::size_t> Control::channel_indices(const json& args) const {
 
 Control::Card Control::read_card(const json& args, std::vector<bool>& reserved) const {
     Card card;
-    card.id = string_value(field(args, "id"));
-    if (card.id.empty() || card.id.size() > 256) throw std::invalid_argument("虚拟卡 ID 无效");
+    auto layout = std::make_shared<CardLayout>();
+    layout->id = string_value(field(args, "id"));
+    if (layout->id.empty() || layout->id.size() > 256) throw std::invalid_argument("虚拟卡 ID 无效");
     const auto& outputs = array_at(args, "outputs");
     if (outputs.size() > ao_.size()) throw std::invalid_argument("虚拟卡可写输出数量无效");
     for (const auto& value : outputs) {
         const auto index = bounded_integer(value, 0, ao_.size() - 1);
         if (reserved[index]) throw std::invalid_argument("虚拟卡可写输出重复");
         reserved[index] = true;
-        card.outputs.push_back(index);
+        layout->outputs.push_back(index);
     }
+    card.layout = std::move(layout);
     return card;
 }
 
 Control::Card* Control::find_card(std::string_view id) noexcept {
-    const auto found = std::find_if(cards_.begin(), cards_.end(), [id](const Card& c) { return c.active && c.id == id; });
+    const auto found = std::find_if(cards_.begin(), cards_.end(), [id](const Card& c) { return c.active && c.layout->id == id; });
     return found == cards_.end() ? nullptr : &*found;
 }
 
 const Control::Card* Control::card_owner(std::size_t channel) const noexcept {
     for (const auto& card : cards_) {
-        if (card.active && card.armed && std::find(card.outputs.begin(), card.outputs.end(), channel) != card.outputs.end()) {
+        if (card.active && card.armed && std::find(card.layout->outputs.begin(), card.layout->outputs.end(), channel) != card.layout->outputs.end()) {
             return &card;
         }
     }
@@ -426,11 +428,11 @@ void Control::bridge_command(std::string_view action, const json& args, std::uin
         } else {
             for (const auto& card : cards_) {
                 if (card.active) {
-                    for (const auto index : card.outputs) reserved[index] = true;
+                    for (const auto index : card.layout->outputs) reserved[index] = true;
                 }
             }
             auto card = read_card(field(args, "definition"), reserved);
-            if (find_card(card.id)) throw std::invalid_argument("虚拟卡 ID 重复");
+            if (find_card(card.layout->id)) throw std::invalid_argument("虚拟卡 ID 重复");
             const auto unused = std::find_if(cards_.begin(), cards_.end(), [](const Card& entry) { return !entry.active; });
             if (unused != cards_.end()) {
                 *unused = std::move(card);
@@ -443,7 +445,7 @@ void Control::bridge_command(std::string_view action, const json& args, std::uin
         return;
     }
     const auto remove = [this](Card& card) noexcept {
-        for (const auto index : card.outputs) {
+        for (const auto index : card.layout->outputs) {
             if (!ao_[index].web_generation) zero_channel(index);
         }
         if (pending_card_ && &card == &cards_[*pending_card_]) pending_card_.reset();
@@ -466,14 +468,14 @@ void Control::bridge_command(std::string_view action, const json& args, std::uin
     }
     if (!card) throw std::invalid_argument("虚拟卡未登记");
     if (action == "bridge_authorize") {
-        if (card->outputs.empty()) throw std::invalid_argument("只读虚拟卡没有可授权的输出");
+        if (card->layout->outputs.empty()) throw std::invalid_argument("只读虚拟卡没有可授权的输出");
         if (card->claimed || pending_card_) throw std::invalid_argument("请先断开该卡的控制客户端并完成待确认授权");
-        for (const auto index : card->outputs) {
+        for (const auto index : card->layout->outputs) {
             if (ao_[index].web_generation && ao_[index].web_generation != generation) {
                 throw std::invalid_argument("输出通道仍属于其他控制代次");
             }
         }
-        for (const auto index : card->outputs) {
+        for (const auto index : card->layout->outputs) {
             zero_channel(index);
             ao_[index].web_generation = 0;
             ao_[index].pending_web_grant = false;
@@ -500,11 +502,11 @@ void Control::bridge_command(std::string_view action, const json& args, std::uin
     if (action == "bridge_release") {
         const auto& safe = field(args, "safe");
         if (!safe.is_null() && boolean(safe)) {
-            for (const auto index : card->outputs) zero_channel(index);
+            for (const auto index : card->layout->outputs) zero_channel(index);
             card->armed = card->claimed = card->pending_arm = card->pending_claim = false;
             if (pending_card_ && card == &cards_[*pending_card_]) pending_card_.reset();
         } else {
-            apply_policy(FaultSource::tcp, card->id);
+            apply_policy(FaultSource::tcp, card->layout->id);
         }
         return;
     }
@@ -515,11 +517,11 @@ void Control::bridge_command(std::string_view action, const json& args, std::uin
             double target, drive;
         };
         const auto& changes = array_at(args, "changes");
-        if (changes.empty() || changes.size() > card->outputs.size()) throw std::invalid_argument("可写输出数量无效");
+        if (changes.empty() || changes.size() > card->layout->outputs.size()) throw std::invalid_argument("可写输出数量无效");
         std::vector<Change> prepared;
         const auto require_writable = [&](const json& entry) {
             const auto index = bounded_integer(field(entry, "index"), 0, ao_.size() - 1);
-            if (std::find(card->outputs.begin(), card->outputs.end(), index) == card->outputs.end()) {
+            if (std::find(card->layout->outputs.begin(), card->layout->outputs.end(), index) == card->layout->outputs.end()) {
                 throw std::invalid_argument("超出该虚拟卡的可写输出范围");
             }
             return index;
@@ -551,10 +553,10 @@ void Control::bridge_command(std::string_view action, const json& args, std::uin
     std::optional<double> shared_rate;
     if (action == "bridge_table") {
         const auto& changes = array_at(args, "changes");
-        if (changes.empty() || changes.size() > card->outputs.size()) throw std::invalid_argument("可写输出数量无效");
+        if (changes.empty() || changes.size() > card->layout->outputs.size()) throw std::invalid_argument("可写输出数量无效");
         for (const auto& entry : changes) {
             const auto index = bounded_integer(field(entry, "index"), 0, ao_.size() - 1);
-            if (std::find(card->outputs.begin(), card->outputs.end(), index) == card->outputs.end()) {
+            if (std::find(card->layout->outputs.begin(), card->layout->outputs.end(), index) == card->layout->outputs.end()) {
                 throw std::invalid_argument("超出该虚拟卡的可写输出范围");
             }
             if (std::any_of(prepared.begin(), prepared.end(), [index](const TableChange& other) { return index == other.index; })) {
@@ -579,7 +581,7 @@ void Control::bridge_command(std::string_view action, const json& args, std::uin
     } else {
         shared_rate = table_rate(field(args, "rate"));
     }
-    for (const auto index : card->outputs) {
+    for (const auto index : card->layout->outputs) {
         if (ao_[index].wave.kind == WaveKind::table &&
             std::none_of(prepared.begin(), prepared.end(), [index](const TableChange& other) { return index == other.index; })) {
             prepared.push_back({index, ao_[index].wave});
@@ -724,8 +726,8 @@ void Control::apply_policy(FaultSource source, std::string_view card_id) noexcep
         apply_web_policy(false);
     } else {
         for (auto& card : cards_) {
-            if (card.active && card.armed && (card_id.empty() || card.id == card_id)) {
-                for (const auto index : card.outputs) apply_channel_policy(index, source);
+            if (card.active && card.armed && (card_id.empty() || card.layout->id == card_id)) {
+                for (const auto index : card.layout->outputs) apply_channel_policy(index, source);
                 card.armed = card.claimed = card.pending_arm = card.pending_claim = false;
                 if (pending_card_ && &card == &cards_[*pending_card_]) pending_card_.reset();
             }
@@ -758,38 +760,52 @@ void Control::decode_ai(const std::vector<double>& raw_volts) noexcept {
     std::fill(ai_volts_.begin() + count, ai_volts_.end(), std::numeric_limits<double>::quiet_NaN());
 }
 
-json Control::snapshot() const {
-    json cards = json::object();
+ControlSnapshot Control::capture() const {
+    ControlSnapshot view;
+    view.tcp = bridge_generation_ != 0;
+    view.targets = targets_;
+    view.confirmed = confirmed_;
     for (const auto& card : cards_) {
-        if (card.active) {
-            cards[card.id] = {{"outputs", card.outputs}, {"armed", card.armed}, {"token", card.claimed}};
-        }
+        if (card.active) view.cards.push_back({card.layout,card.armed,card.claimed});
     }
-    json owners = json::array(), web_channels = json::array(), active = json::array();
-    json tasks = json::object();
-    bool armed = false;
     for (std::size_t i = 0; i < ao_.size(); ++i) {
         const auto& channel = ao_[i];
-        const auto* card = card_owner(i);
-        owners.push_back(card ? card->id : channel.web_generation ? "web" : "locked");
-        if (channel.web_generation) web_channels.push_back(i);
-        armed = armed || channel.web_generation || card;
+        if (channel.web_generation) view.web_channels.push_back(i);
         const auto& wave = channel.wave;
         if (wave.kind == WaveKind::off) continue;
-        active.push_back(i);
         const char* shape = "table";
         if (wave.kind == WaveKind::sine) shape = "sine";
         if (wave.kind == WaveKind::triangle) shape = "triangle";
         if (wave.kind == WaveKind::square) shape = "square";
-        tasks[std::to_string(i)] = {
-            {"shape", shape}, {"frequency", wave.frequency()}, {"peak", wave.kind == WaveKind::table ? json() : json(wave.peak)}
-        };
+        view.waves.push_back({i,shape,wave.frequency(),wave.kind == WaveKind::table ? std::nullopt : std::optional<double>{wave.peak}});
     }
-    return {
-        {"armed", armed}, {"control_mode", bridge_generation_ ? "TCP" : "WEB"},
-        {"output_owners", owners}, {"web_channels", web_channels}, {"bridge_cards", cards},
-        {"targets", targets_}, {"ao", confirmed_}, {"wave", active}, {"wave_tasks", tasks}
-    };
+    return view;
 }
+
+json ControlSnapshot::render() const {
+    std::vector<std::string> owners(targets.size(),"locked");
+    bool armed = !web_channels.empty();
+    for (auto i : web_channels) owners[i] = "web";
+    auto card_map = json::object();
+    for (const auto& card : cards) {
+        const auto& layout = *card.layout;
+        card_map[layout.id] = {{"outputs",layout.outputs},{"armed",card.armed},{"token",card.claimed}};
+        if (card.armed) {
+            for (auto i : layout.outputs) owners[i] = layout.id;
+            armed |= !layout.outputs.empty();
+        }
+    }
+    auto active = json::array(), tasks = json::object();
+    for (const auto& wave : waves) {
+        active.push_back(wave.channel);
+        tasks[std::to_string(wave.channel)] = {{"shape",wave.shape},{"frequency",wave.frequency},
+                                              {"peak",wave.peak ? json(*wave.peak) : json(nullptr)}};
+    }
+    return {{"armed",armed},{"control_mode",tcp ? "TCP" : "WEB"},{"output_owners",std::move(owners)},
+            {"web_channels",web_channels},{"bridge_cards",std::move(card_map)},{"targets",targets},{"ao",confirmed},
+            {"wave",std::move(active)},{"wave_tasks",std::move(tasks)}};
+}
+
+json Control::snapshot() const { return capture().render(); }
 
 } // namespace viewer

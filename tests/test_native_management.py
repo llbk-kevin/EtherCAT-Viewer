@@ -167,6 +167,50 @@ def test_invalid_device_mode_and_unknown_duration_preserve_evidence():
     assert cache.snapshot()["diagnostic"]["unknown_device_durations"] == 1
 
 
+def test_deferred_summary_keeps_original_observation_and_cannot_mark_the_field_fresh():
+    from viewer.native.service_view import NativeServiceView
+
+    _, config, description = setup_cache()
+    view = NativeServiceView("run", config)
+    scope = dict(run_id="run", bus_id="bench", connection_epoch="epoch")
+    view.before_hello_ack(scope)
+    initial = dict(description, **scope, connection="OP", session=1, status_revision=1,
+                   cycle_seq=1, ready=False, health="RECOVERING")
+    view.adopt_status(initial)
+    first = event(10, "state", "al", "1/al", 1, 0x0130, None, 6, status="deferred")
+    first["details"].update(raw_wkc=1, raw_value=[8, 0, 0, 0, 0, 0], deadline_missed=True)
+    view.management_event(first)
+
+    # A newer status counts real attempts; it is not a new field observation.
+    counters = dict(observed=19, reported=1, pending=18, unreported_at_rotation=0, coalesced=18)
+    view.adopt_status(dict(initial, status_revision=2, cycle_seq=90,
+                           management_deferred_events=counters))
+    waiting = view.status()
+    old_field = waiting["management_status"]["state"]
+    assert waiting["management_deferred_events"] == counters
+    assert old_field["time_ns"] == first["details"]["time_ns"]
+    assert old_field["occurred_ns"] == first["occurred_ns"]
+    assert old_field["status"] == "deferred" and old_field["op"] is None
+    assert old_field["value"] is None and not waiting["ready"]
+
+    closed = event(20, "state", "al", "1/al", 1, 0x0130, None, 6, status="deferred")
+    summary = dict(count=18, first_cycle_seq=55, last_cycle_seq=100,
+                   first_occurred_ns=first["occurred_ns"] + 1,
+                   last_occurred_ns=closed["occurred_ns"], max_lateness_ns=800_000,
+                   path="1/al", part_index=0, raw_wkc=1, deadline_missed=True)
+    closed["details"].update(raw_wkc=1, raw_value=[8, 0, 0, 0, 0, 0],
+                              deadline_missed=True, deferred_summary=[summary])
+    view.management_event(closed)
+    published = view.status()["management_status"]["state"]
+    assert published["deferred_summary"] == [summary]
+    assert published["cycle_seq"] == closed["cycle_seq"]
+    assert published["time_ns"] == closed["details"]["time_ns"]
+    assert published["op"] is None and published["freshness"] == "unknown"
+    summary["count"] = -1
+    assert view.status()["management_status"]["state"]["deferred_summary"][0]["count"] == 18
+    assert old_field["time_ns"] == first["details"]["time_ns"]
+
+
 def test_each_native_ao_accepts_sm2_registers_and_retains_failed_readback():
     _, config, desc = setup_cache()
     config["topology"]["modules"].append(dict(id="ao2", kind="ao", name="EL4134", position=6))

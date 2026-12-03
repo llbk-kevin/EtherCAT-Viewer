@@ -1,8 +1,10 @@
 import asyncio
 import json
+from queue import Queue
 import socket
 import struct
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -65,6 +67,53 @@ def sample(seq, stamp, voltage=.5, **fields):
                             dict(id="temp", value=None, valid=False)]), **fields)
 
 
+@pytest.mark.parametrize("changed_field,new_value",[("connection_epoch","next-epoch"),("session",2)])
+def test_bridge_waits_for_new_source_scope_and_does_not_fill_from_old_ai(changed_field,new_value):
+    actions = []
+
+    async def request(action,args):
+        actions.append(action)
+
+    bridge, (session, _) = bridge_with_cards(request=request)
+    session.card.authorized = session.card.ever_authorized = True
+    old = dict(bridge.source_status,session=1,status_revision=10,wkc=3,expected_wkc=3,cycle_seq=2)
+    new = dict(old,status_revision=11,wkc=None,cycle_seq=0,**{changed_field:new_value})
+    session.start_stream([0],100_000)
+    start = session.stream_started_ns + 1000
+    previous_rows = [sample(1,start,9),sample(2,start + 10_000_000,9)]
+    bridge.feed(old,previous_rows)
+    assert bridge.status()["source"]["live"] and bridge.native_hz == 100
+    assert session.block and session.pending_data
+
+    bridge.feed(new,[])
+    status = bridge.status()
+    assert not status["source"]["live"] and status["source"]["age_ms"] is None
+    assert not bridge.latest_sample and not bridge.last_source_ns and not bridge.samples and bridge.native_hz is None
+    assert bridge.suspended and not session.card.authorized and not session.card.ever_authorized
+    assert session.sampler is None and not session.block and not session.pending_data and not actions
+
+    bridge.feed(old,previous_rows)
+    bridge.feed(dict(old,connection_epoch="unseen-epoch",status_revision=9),[])
+    bridge.feed(new,previous_rows)
+    assert bridge.source_status is new and not bridge.status()["source"]["live"]
+    assert not bridge.latest_sample and session.queue.empty()
+
+    first = sample(1,start + 20_000_000,**{changed_field:new_value})
+    new = dict(new,wkc=3,cycle_seq=1)
+    bridge.feed(new,[first])
+    assert bridge.status()["source"]["live"] and bridge.latest_sample is first and len(bridge.samples) == 1
+    assert bridge.suspended and not session.card.authorized and not actions
+
+    asyncio.run(bridge.resume(new))
+    assert actions == ["bridge_setup"] and not session.card.authorized
+    session.start_stream([0],100_000)
+    start = max(first["time_ns"],session.stream_started_ns) + 1000
+    bridge.feed(new,[sample(2,start,**{changed_field:new_value})])
+    assert not session.block and not session.pending_data
+    bridge.feed(dict(new,cycle_seq=3),[sample(3,start + 10_000_000,**{changed_field:new_value})])
+    assert bytes(session.block) == protocol.legacy_adc(1,struct.pack("<720h",*([1638]*720)))
+
+
 def test_source_gap_policy_defaults_for_existing_legacy_cards_and_accepts_strict():
     data = preset(catalog(), "topology", "legacy", "line")
     card = data["cards"][0]
@@ -75,6 +124,65 @@ def test_source_gap_policy_defaults_for_existing_legacy_cards_and_accepts_strict
     card["source_gap_policy"] = None
     with pytest.raises(ValueError, match="源缺口策略"):
         validate_config(data, catalog(), "topology", ["127.0.0.1"])
+
+
+@pytest.mark.parametrize("profile", ["extended", "legacy"])
+def test_source_profile_cache_preserves_adc_frames_and_refreshes_live(tmp_path, monkeypatch, profile):
+    from viewer.server import Service
+    from viewer.settings import BusSettings, Settings, bus_defaults, stored_bus
+
+    monkeypatch.setattr("viewer.settings.settings_path", lambda: tmp_path/"settings.json")
+    store = Settings()
+    document = store.data
+    candidate = bus_defaults("line")
+    candidate["topology"]["channels"] = catalog()
+    candidate["channels"]["ai1"] = dict(name="入口压力",calibration=dict(enabled=True,gain=2),
+                                         engineering=dict(enabled=True,unit="kPa"),
+                                         measurements=[dict(type="two_point",x1=0,y1=0,x2=1,y2=2)])
+    document["buses"] = [stored_bus(candidate)]
+    store.save(document,document["revision"])
+
+    bridge, (session, *_) = bridge_with_cards(profile)
+    service = Service.__new__(Service)
+    service.settings = BusSettings(store,"line")
+    service.worker = SimpleNamespace(current_scope=("run","line","epoch"))
+    service.source, service.bridge = Queue(), bridge
+    state = bridge.source_status.copy()
+    session.start_stream([0],100_000 if profile == "legacy" else 1_000)
+    start = session.stream_started_ns + 1_000
+
+    def feed(*rows):
+        service.source.put(dict(status=state.copy(),samples=list(rows)))
+        assert service.consume_source() and not session.failed
+        session.flush()
+        return session.queue.get_nowait()[1]
+
+    first = feed(sample(1,start),sample(2,start + 10_000_000))
+    assert bridge.source_status["channel_profiles"] is service.settings.channel_profiles
+    if profile == "legacy":
+        assert first == protocol.legacy_adc(1,struct.pack("<720h",*([1638]*720)))
+        return
+
+    async def verify_extended(frame):
+        reader = asyncio.StreamReader()
+        reader.feed_data(frame)
+        reader.feed_eof()
+        opcode, payload = await protocol.read_extended(reader)
+        assert opcode == protocol.DATA
+        header_len = struct.unpack_from("<I",payload)[0]
+        meta = json.loads(payload[4:4 + header_len])
+        plain_profiles = service.settings.data["channels"]
+        expected = {ident:plain_profiles[ident] for ident in session.card.config["ai"] if ident}
+        assert meta["channel_profiles"] == expected and meta["engineering"] == [1.0]
+        assert frame == protocol.data_frame(dict(meta,channel_profiles=expected),payload[4 + header_len:])
+
+    asyncio.run(verify_extended(first))
+    changed = service.settings.data
+    changed["channels"]["ai1"]["calibration"]["gain"] = 3
+    changed["channels"]["ai1"]["engineering"]["unit"] = "bar"
+    service.settings.save(changed,changed["revision"])
+    second = feed(sample(3,start + 20_000_000))
+    asyncio.run(verify_extended(second))
 
 
 @pytest.mark.parametrize("interruption", ["missing_batch", "invalid", "recovering", "duplicate", "scheduled"])

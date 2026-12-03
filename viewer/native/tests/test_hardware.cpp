@@ -1,4 +1,5 @@
 #include "hardware.hpp"
+#include "trace.hpp"
 #include "ipc.hpp"
 #include <ethercat.h>
 #include <algorithm>
@@ -194,9 +195,12 @@ struct SdoReply {
 using SdoKey = std::tuple<uint16_t,uint16_t,uint8_t>;
 struct SimBus {
     bool opened = false, request_op = false, corrupt_mapping = false, corrupt_readback = false;
+    ecx_portt* port=nullptr;
     int wkc = 2, reads = 0, receives = 0, expected_receive_us = 420, ao_count = 1;
     bool fail_watchdog_read = false;
     bool reject_send = false, fail_receive = false;
+    int esc_wkc=1;
+    bool invalid_esc=false, dc_observed=false;
     uint16_t state = EC_STATE_INIT;
     uint32_t product = 0x10263052, revision = 0x03fd0000;
     uint16_t watchdog_ticks = 0, second_watchdog_ticks = 0, port_links = 0;
@@ -205,10 +209,12 @@ struct SimBus {
     std::map<std::pair<uint16_t,uint16_t>,int> read_wkc;
     std::map<uint16_t,std::deque<int>> write_wkc;
     std::map<SdoKey,SdoReply> sdo_read_replies, sdo_write_replies;
+    std::map<SdoKey,unsigned> sdo_read_counts;
     std::deque<ec_errort> soem_errors;
     std::vector<ec_errort> map_errors;
     int map_calls = 0, map_output_bytes = 8, map_output_bits = 64, map_output_offset = 0;
     std::optional<int> map_image_bytes;
+    bool map_segment_overflow=false, map_excess_frames=false;
     bool last_config_read = false;
     std::array<int16_t,4> last_frame{};
 } sim;
@@ -235,7 +241,7 @@ json config_for(json rows) {
 }
 
 extern "C" {
-int ecx_init(ecx_contextt*, const char*) { sim.opened = true; return 1; }
+int ecx_init(ecx_contextt* ctx, const char*) { sim.port=ctx->port; sim.opened = true; return 1; }
 void ecx_close(ecx_contextt*) { sim.opened = false; }
 int ecx_config_init(ecx_contextt* ctx,uint8) {
     *ctx->slavecount = 1 + sim.ao_count;
@@ -264,7 +270,8 @@ int ecx_writestate(ecx_contextt* ctx,uint16) {
     return *ctx->slavecount;
 }
 uint16 ecx_statecheck(ecx_contextt*,uint16,uint16,int) { return sim.state; }
-int ecx_FPRD(ecx_portt*,uint16 pos,uint16 addr,uint16 size,void* data,int) {
+int ecx_FPRD(ecx_portt* port,uint16 pos,uint16 addr,uint16 size,void* data,int) {
+    expect(!port->pdo_trace && !port->pdo_esc_read,"fixed register read inherited an ordinary PDO attachment");
     ++sim.reads;
     if (const auto reply = sim.read_wkc.find({pos,addr}); reply != sim.read_wkc.end())
         return reply->second;
@@ -300,7 +307,9 @@ boolean ecx_poperror(ecx_contextt*,ec_errort* error) {
 }
 int ecx_SDOread(ecx_contextt*,uint16 pos,uint16 index,uint8 sub,boolean,int* size,void* data,int) {
     ++sim.reads;
-    if (auto it = sim.sdo_read_replies.find({pos,index,sub}); it != sim.sdo_read_replies.end()) {
+    const SdoKey key{pos,index,sub};
+    ++sim.sdo_read_counts[key];
+    if (auto it = sim.sdo_read_replies.find(key); it != sim.sdo_read_replies.end()) {
         const auto& reply = it->second;
         sim.soem_errors.insert(sim.soem_errors.end(),reply.errors.begin(),reply.errors.end());
         if (reply.size_out) *size = *reply.size_out;
@@ -343,18 +352,49 @@ int ecx_config_map_group(ecx_contextt* ctx,void* map,uint8) {
     }
     ctx->grouplist[0].outputsWKC = uint16_t(sim.ao_count);
     ctx->grouplist[0].Obytes = sim.map_output_bytes*sim.ao_count;
+    ctx->grouplist[0].outputs=static_cast<uint8_t*>(map);
+    ctx->grouplist[0].nsegments=sim.map_excess_frames ? EC_MAXBUF+1 : 1;
+    ctx->grouplist[0].IOsegment[ctx->grouplist[0].nsegments-1]=ctx->grouplist[0].Obytes;
+    if (sim.map_excess_frames) {
+        ctx->grouplist[0].Obytes=EC_MAXBUF+1;
+        std::fill_n(ctx->grouplist[0].IOsegment,EC_MAXBUF+1,1);
+    }
+    if (sim.map_segment_overflow) {
+        ctx->port->pdo_map_segment_overflow=1;
+        return 0;
+    }
     return sim.map_image_bytes.value_or(ctx->grouplist[0].Obytes);
 }
 boolean ecx_configdc(ecx_contextt*) { return TRUE; }
 void ecx_dcsync01(ecx_contextt*,uint16,boolean,uint32,uint32,int32) {}
 void ecx_dcsync0(ecx_contextt*,uint16,boolean,uint32,int32) {}
 int ecx_send_processdata(ecx_contextt* ctx) {
+    if (auto* read=ctx->port->pdo_esc_read) {
+        read->state=ECV_ESC_APPENDED;
+        LARGE_INTEGER stamp{}; QueryPerformanceCounter(&stamp); read->send_qpc=stamp.QuadPart;
+    }
+    if (auto* raw=ctx->port->pdo_trace) {
+        raw->flags|=SOEM_PDO_TRACE_ACTIVE;
+        ++raw->tx_count;
+        raw->tx_result[0]=-1; // Independent of this model's outer SOEM return.
+    }
     if (sim.reject_send) return 0;
     std::memcpy(sim.last_frame.data(),ctx->slavelist[2].outputs,8);
     return 1;
 }
-int ecx_receive_processdata(ecx_contextt*,int timeout) {
+int ecx_receive_processdata(ecx_contextt* ctx,int timeout) {
+    if (auto* raw=ctx->port->pdo_trace) ++raw->rx_zero;
     if (sim.fail_receive) throw std::runtime_error("test receive fault");
+    ctx->port->pdo_dc_valid=sim.dc_observed;
+    if (auto* read=ctx->port->pdo_esc_read) {
+        if (sim.wkc!=EC_NOFRAME) {
+            LARGE_INTEGER stamp{}; QueryPerformanceCounter(&stamp); read->receive_qpc=stamp.QuadPart;
+            read->state=sim.invalid_esc ? ECV_ESC_INVALID : ECV_ESC_RECEIVED;
+            read->wkc=static_cast<uint16_t>(sim.esc_wkc);
+            if (read->address==0x0420) std::memcpy(read->data,&sim.watchdog_ticks,2);
+            else read->data[0]=8;
+        }
+    }
     expect(timeout == sim.expected_receive_us,"lost configured receive timeout");
     ++sim.receives;
     return sim.wkc;
@@ -408,10 +448,22 @@ void hardware_tests() {
            sim.reads == before, "out-of-budget SDO accessed device");
     expect(hw.management_read(2,0x0814,-1,1,now,now+100000000)["value"] == json::array({0x44}),
            "single ESC access");
-    const auto& first = hw.exchange({1,2,3,4});
+    TraceExchange completed{}; soem_pdo_trace_t ordinary{};
+    const auto& first = hw.exchange({1,2,3,4},&completed,&ordinary);
     expect(first.wkc == 2 && !first.zero_ack && first.receive_ns >= first.send_ns, "PDO receipt");
+    expect(completed.phases==(send_entered|send_returned|receive_entered|receive_returned) &&
+           completed.send_begin_ns==first.send_ns && completed.receive_end_ns==first.receive_ns &&
+           completed.send_begin_ns<=completed.send_end_ns && completed.send_end_ns<=completed.receive_begin_ns &&
+           completed.receive_begin_ns<=completed.receive_end_ns && completed.wkc==2 && completed.send_result==1 &&
+           !sim.port->pdo_trace && ordinary.flags==SOEM_PDO_TRACE_ACTIVE && ordinary.tx_count==1 &&
+           ordinary.tx_result[0]==-1 && ordinary.rx_zero==1,
+           "trace did not bracket the real SOEM call sites");
     sim.fail_receive = true;
-    rejects([&] { hw.exchange(zeros); });
+    TraceExchange receive_fault{}; soem_pdo_trace_t partial{};
+    rejects([&] { hw.exchange(zeros,&receive_fault,&partial); });
+    expect(receive_fault.phases==(send_entered|send_returned|receive_entered) && receive_fault.receive_end_ns==0 &&
+           !sim.port->pdo_trace && partial.tx_count==1 && partial.rx_zero==1 && ordinary.tx_count==1,
+           "throwing SOEM receive fabricated a return");
     auto evidence = hw.failed_exchange();
     expect(evidence.send_ns > 0 && evidence.receive_ns == 0 && !evidence.wkc,
            "exception in receive lost send evidence or inherited previous WKC");
@@ -420,7 +472,11 @@ void hardware_tests() {
     evidence = hw.failed_exchange();
     expect(!evidence.send_ns && !evidence.receive_ns && !evidence.wkc,"validation failure inherited send evidence");
     sim.reject_send = true;
-    rejects([&] { hw.exchange(zeros); });
+    TraceExchange send_fault{}; soem_pdo_trace_t send_only{};
+    rejects([&] { hw.exchange(zeros,&send_fault,&send_only); });
+    expect(send_fault.phases==(send_entered|send_returned) && send_fault.send_result==0 && send_fault.receive_begin_ns==0 &&
+           !sim.port->pdo_trace && send_only.tx_count==1 && send_only.rx_zero==0,
+           "rejected send fabricated a receive");
     sim.reject_send = false;
     expect(!hw.failed_exchange().send_ns && !hw.failed_exchange().wkc,"rejected send reported an on-wire exchange");
     rejects([&] { hw.set_timing(2000000,0); });
@@ -434,8 +490,56 @@ void hardware_tests() {
     expect(hw.exchange(zeros).zero_ack && hw.management_read(2,0x1c32,1,2,now,now+100000000,true)["value"] == 1,
            "zero receipt/maintenance");
     hw.exchange({1,2,3,4});
-    expect(hw.close() && sim.last_frame[0] == dac_raw(-.5) && sim.last_frame[1] == 0 &&
+    expect(hw.close() && ordinary.tx_count==1 && partial.tx_count==1 && send_only.tx_count==1 &&
+           sim.last_frame[0] == dac_raw(-.5) && sim.last_frame[1] == 0 &&
            sim.state == EC_STATE_INIT && !sim.opened, "physical-zero exit sequence");
+}
+
+void attached_hardware_tests() {
+    sim={};
+    Hardware bus(adapter);
+    const std::vector<double> zeros{-.5,0,0,0}, substitute{-.5,0,1.5,0};
+    bus.configure(config_for(bus.scan()),zeros,substitute);
+    const int base_reads=sim.reads;
+    auto request=[](int address,int size) {
+        PdoEscRead r; r.position=2; r.address=address; r.size=size;
+        r.queued_ns=monotonic_ns(); r.deadline_ns=r.queued_ns+1'000'000'000; return r;
+    };
+    auto wd=request(0x0420,2);
+    sim.wkc=1; sim.dc_observed=true;
+    const auto& first=bus.exchange(zeros,nullptr,nullptr,&wd);
+    expect(first.wkc==1 && !first.zero_ack && first.dc_present && wd.wkc==1 && wd.status==PdoEscStatus::ok &&
+           wd.receive_ns>=wd.send_ns && wd.send_ns>0 && wd.verified_watchdog_timeout_ns==600'000'000 &&
+           !sim.port->pdo_esc_read,"independent attached watchdog reply or ordinary PDO receipt was lost");
+    expect(bus.attached_management_result(wd).at("status")=="ok" && sim.reads==base_reads,
+           "attached management formatting issued another device access");
+    sim.wkc=2; sim.esc_wkc=0; sim.dc_observed=false;
+    auto al=request(0x0130,6);
+    const auto& second=bus.exchange(zeros,nullptr,nullptr,&al);
+    expect(second.wkc==2 && second.zero_ack && !second.dc_present && !second.dc_time_ns &&
+           al.wkc==0 && al.status==PdoEscStatus::error && bus.attached_management_result(al).at("value").is_null(),
+           "bad attached WKC corrupted ordinary output confirmation or reused old DC/data");
+    sim.invalid_esc=true; sim.esc_wkc=1;
+    bus.exchange(zeros,nullptr,nullptr,&al);
+    expect(al.status==PdoEscStatus::unknown && !al.wkc && !sim.port->pdo_esc_read,
+           "malformed attached read inherited an earlier receipt");
+    sim.invalid_esc=false; sim.fail_receive=true;
+    rejects([&]{bus.exchange(zeros,nullptr,nullptr,&al);});
+    expect(al.status==PdoEscStatus::unknown && !al.wkc && !al.receive_ns && !sim.port->pdo_esc_read,
+           "throwing receive left an attached pointer or a fictitious reply");
+    sim.fail_receive=false; sim.watchdog_ticks=0;
+    bus.exchange(zeros,nullptr,nullptr,&wd);
+    expect(wd.status==PdoEscStatus::ok && wd.verified_watchdog_timeout_ns==0,"raw unsafe watchdog not retained");
+    wd.deadline_ns=wd.send_ns; // Delayed management consumer; do not refresh a stale part.
+    auto late=bus.attached_management_result(wd);
+    expect(late.at("deadline_missed")==true && late.at("value")==json::array({0,0}) &&
+           bus.describe().at("watchdog_readback").at("state")=="unknown",
+           "stale readback refreshed the watchdog cache or erased the unsafe raw evidence");
+    bus.exchange(zeros,nullptr,nullptr,&wd);
+    expect(wd.status==PdoEscStatus::deferred && !wd.wkc && !wd.verified_watchdog_timeout_ns &&
+           bus.attached_management_result(wd).at("status")=="deferred" && sim.reads==base_reads,
+           "expired job attached, claimed an ACK or issued a separate FPRD");
+    expect(bus.close() && !sim.port->pdo_esc_read,"close retained an ordinary attachment");
 }
 
 void watchdog_tests() {
@@ -653,8 +757,163 @@ void sdo_access_evidence_tests() {
            "successful SDO read left ring entries to contaminate the next access");
 }
 
+void identity_verification_tests() {
+    using Failure = IdentityVerificationFailure;
+    const std::vector<double> zeros{-.5,0,0,0}, substitute{-.5,0,1.5,0};
+    const auto reject = [&](Hardware& bus, const json& config, Failure failure, const char* detail) {
+        bool rejected = false;
+        try { bus.configure(config,zeros,substitute); }
+        catch (const IdentityVerificationError& e) {
+            rejected = e.failure==failure && std::string(e.what()).find(detail)!=std::string::npos;
+        }
+        expect(rejected && !sim.opened && !sim.request_op && sim.state==EC_STATE_INIT &&
+               sim.map_calls==0 && sim.receives==0,
+               "identity rejection misclassified the evidence or attempted OP/PDO");
+    };
+    const SdoKey assignment{2,0x1c12,1};
+    for (const auto& reply : {SdoReply{EC_NOFRAME,std::nullopt,{}}, SdoReply{1,1,{}}}) {
+        sim = {};
+        Hardware bus(adapter);
+        const auto config = config_for(bus.scan());
+        const auto reads = sim.sdo_read_counts.at(assignment);
+        sim.sdo_read_replies[assignment] = reply;
+        reject(bus,config,Failure::unreadable,"0x1C12:0x01");
+        const auto errors = bus.take_setup_access_errors();
+        const auto& row = errors.at(0);
+        expect(errors.size()==1 && row.at("stage")=="verify_identity" && row.at("position")==2 &&
+               row.at("index")==0x1c12 && row.at("sub")==1 && row.at("raw_wkc")==reply.wkc &&
+               row.at("expected_size")==2 &&
+               row.at("actual_size")== (reply.size_out ? json(*reply.size_out) : json(nullptr)) &&
+               !row.contains("actual_value") && sim.sdo_read_counts.at(assignment)==reads+1,
+               "unreadable PDO lost original access evidence or was silently retried");
+    }
+    sim = {};
+    {
+        Hardware bus(adapter);
+        const auto config = config_for(bus.scan());
+        sim.corrupt_mapping = true;
+        reject(bus,config,Failure::changed,"pdo");
+        expect(bus.take_setup_access_errors().empty(),"a valid different PDO fabricated a read failure");
+    }
+    sim = {};
+    {
+        Hardware bus(adapter);
+        const auto config = config_for(bus.scan());
+        sim.revision = 0;
+        reject(bus,config,Failure::unreadable,"SII");
+        expect(bus.take_setup_access_errors().empty(),"an incomplete SII value fabricated a register receipt");
+    }
+    sim = {};
+    {
+        Hardware bus(adapter);
+        const auto config = config_for(bus.scan());
+        sim.read_wkc[{2,0x0012}] = EC_NOFRAME;
+        reject(bus,config,Failure::unreadable,"0x0012");
+        const auto row = bus.take_setup_access_errors().at(0);
+        expect(row.at("operation")=="FPRD" && row.at("stage")=="verify_identity" &&
+               row.at("raw_wkc")==EC_NOFRAME,"failed alias read lost raw evidence");
+    }
+    const SdoKey serial{2,0x1018,4};
+    for (const auto abort : {0x06020000U,0x06090011U}) {
+        const SdoReply absent{0,std::nullopt,{sdo_error(2,0x1018,4,abort)}};
+        sim = {};
+        {
+            Hardware bus(adapter);
+            sim.sdo_read_replies[serial] = absent;
+            const auto config = config_for(bus.scan());
+            expect(config.at("topology").at("modules").at(1).at("serial").is_null(),"optional serial is present");
+            bus.configure(config,zeros,substitute);
+            const auto errors = bus.take_setup_access_errors();
+            expect(sim.request_op && errors.size()==1 && errors.at(0).at("stage")=="verify_identity" &&
+                   errors.at(0).at("soem_errors").at(0).at("abort_code")==abort,
+                   "station with confirmed optional serial absence lost compatibility or its abort evidence");
+        }
+        sim = {};
+        {
+            Hardware bus(adapter);
+            sim.sdo_read_replies[serial] = absent;
+            const auto config = config_for(bus.scan());
+            sim.sdo_read_replies[serial] = {EC_NOFRAME,std::nullopt,{}};
+            reject(bus,config,Failure::unreadable,"0x1018:0x04");
+        }
+        sim = {};
+        {
+            Hardware bus(adapter);
+            const auto config = config_for(bus.scan());
+            sim.sdo_read_replies[serial] = absent;
+            reject(bus,config,Failure::unreadable,"serial");
+        }
+    }
+}
+
+void final_pdo_identity_verification_tests() {
+    using Failure = IdentityVerificationFailure;
+    const std::vector<double> zeros{-.5,0,0,0}, substitute{-.5,0,1.5,0};
+    const SdoKey assignment{2,0x1c12,1};
+    for (const bool unreadable : {false,true}) {
+        sim = {};
+        bool injected = false;
+        Hardware bus(adapter,[&] {
+            if (sim.map_calls && !injected) {
+                if (unreadable) sim.sdo_read_replies[assignment] = {EC_NOFRAME,std::nullopt,{}};
+                else sim.corrupt_mapping = true;
+                injected = true;
+            }
+            return false;
+        });
+        const auto config = config_for(bus.scan());
+        bool rejected = false;
+        try { bus.configure(config,zeros,substitute); }
+        catch (const IdentityVerificationError& e) {
+            rejected = e.failure==(unreadable ? Failure::unreadable : Failure::changed) &&
+                       std::string(e.what()).find("0x1C12")!=std::string::npos;
+        }
+        expect(rejected && injected && !sim.opened && !sim.request_op && sim.state==EC_STATE_INIT &&
+               sim.map_calls==1 && sim.receives==0 && sim.sdo_read_counts.at(assignment)==3,
+               "final PDO recheck was misclassified, retried the read, or sent data before rejection");
+        const auto errors = bus.take_setup_access_errors();
+        const auto& map = errors.at(0);
+        expect(errors.size()==(unreadable ? 2 : 1) && map.at("operation")=="ecx_config_map_group" &&
+               map.at("reason")== (unreadable ? "pdo_assignment_unreadable" : "pdo_assignment_changed") &&
+               map.at("failed_position")==2 && map.at("failed_direction")=="output" &&
+               map.at("mapped_image_bytes")==8 && !map.contains("raw_wkc"),
+               "final PDO recheck lost process image evidence or fabricated a frame count");
+        if (unreadable) {
+            const auto& readback = errors.at(1);
+            expect(readback.at("stage")=="configure_readback" && readback.at("index")==0x1c12 &&
+                   readback.at("sub")==1 && readback.at("raw_wkc")==EC_NOFRAME &&
+                   readback.at("actual_size").is_null() && readback.at("expected_size")==2 &&
+                   !readback.contains("actual_value"),"final PDO recheck lost the original SDO evidence");
+        }
+    }
+}
+
 void process_image_evidence_tests() {
     const std::vector<double> zeros{-.5,0,0,0}, substitute{-.5,0,1.5,0};
+    for (bool coupler_only : {false,true}) {
+        sim={}; sim.ao_count=coupler_only ? 0 : 1; sim.map_image_bytes=0;
+        Hardware bus(adapter);
+        const auto config=config_for(bus.scan());
+        const std::vector<double> empty;
+        rejects([&]{bus.configure(config,coupler_only ? empty : zeros,coupler_only ? empty : substitute);});
+        const auto report=bus.take_setup_access_errors().at(0);
+        expect(report.at("reason")==(coupler_only ? "no_cyclic_process_data" : "group_size_invalid") &&
+               report.at("mapped_image_bytes")==0 && !sim.opened && !sim.request_op && !sim.receives,
+               "failed zero-byte map confused with a verified topology without cyclic data");
+    }
+    for (bool table_full : {false,true}) {
+        sim={};
+        Hardware bus(adapter);
+        const auto config=config_for(bus.scan());
+        sim.map_segment_overflow=table_full; sim.map_excess_frames=!table_full;
+        rejects([&]{bus.configure(config,zeros,substitute);});
+        const auto report=bus.take_setup_access_errors().at(0);
+        expect(!sim.opened && !sim.request_op && !sim.receives &&
+               report.at("reason")== (table_full ? "segment_table_full" : "pdo_slot_capacity") &&
+               (table_full ? report.at("mapped_image_bytes")==0 && report.at("segment_capacity")==EC_MAXIOSEGMENTS :
+                report.at("required_pdo_frames")==EC_MAXBUF+1 && report.at("pdo_slot_capacity")==EC_MAXBUF),
+               "unrepresentable mapping entered OP, sent PDOs or lost the exact capacity failure");
+    }
     sim = {};
     {
         bool inserted_before_map = false;
@@ -730,8 +989,8 @@ void process_image_evidence_tests() {
 }
 
 int main() {
-    try { codec_tests(); hardware_tests(); watchdog_tests(); esc_access_evidence_tests(); sdo_access_evidence_tests();
-          process_image_evidence_tests(); }
+    try { codec_tests(); hardware_tests(); attached_hardware_tests(); watchdog_tests(); esc_access_evidence_tests(); sdo_access_evidence_tests();
+          identity_verification_tests(); final_pdo_identity_verification_tests(); process_image_evidence_tests(); }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
     return 0;
 }

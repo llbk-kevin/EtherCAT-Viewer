@@ -1,0 +1,264 @@
+SOEM Windows PDO observation, local to EtherCAT Viewer.
+Base: PySOEM 1.1.13 SOEM gitlink f8cb60b05f74e2329e2153640948bb2cef882449.
+The modified SOEM files retain their original GPL-2.0 linking exception.
+All transport decisions are unchanged. A null observer disables evidence collection.
+soem/oshw/win32/nicdrv.c
+  before 7f8a201fb7ac4553eea59bfa80d2f519b8936baa81a0a408c689ef4e93585a5a
+  after  7a5e4122e8f6a60bce332b8ab9dc37b02bc307e8edc133880148d3f3e0d1b0c7
+soem/oshw/win32/nicdrv.h
+  before dba08f2d233bde2a891c235a054d5748f0a97d883a24ee61aebc1e0e65457d46
+  after  9a6e63683c8b053d09ee576281535b299119592494f8b8fa64e3e77469ef2975
+
+diff --git a/soem/oshw/win32/nicdrv.c b/soem/oshw/win32/nicdrv.c
+--- a/soem/oshw/win32/nicdrv.c
++++ b/soem/oshw/win32/nicdrv.c
+@@ -72,6 +72,111 @@ const uint16 secMAC[3] = { 0x0404, 0x0404, 0x0404 };
+ 
+ static char errbuf[PCAP_ERRBUF_SIZE];
+ 
++/* Optional evidence only. Keep the original transport's decisions and results. */
++static uint64_t pdo_trace_qpc(void)
++{
++   LARGE_INTEGER now;
++   QueryPerformanceCounter(&now);
++   return (uint64_t)now.QuadPart;
++}
++
++static void pdo_trace_send(soem_pdo_trace_t *trace, uint8 idx, int result)
++{
++   uint32_t entry = trace->tx_count++;
++   trace->flags |= SOEM_PDO_TRACE_ACTIVE;
++   if (entry < SOEM_PDO_TRACE_TX_CAPACITY)
++   {
++      trace->tx_index[entry] = idx;
++      trace->tx_result[entry] = result;
++   }
++   else
++   {
++      trace->flags |= SOEM_PDO_TRACE_TX_OVERFLOW;
++   }
++}
++
++static void pdo_trace_poll(soem_pdo_trace_t *trace, int result)
++{
++   if (result == 0)
++   {
++      ++trace->rx_zero;
++   }
++   else if (result < 0)
++   {
++      ++trace->rx_negative;
++      trace->rx_last_negative = result;
++      if (result == PCAP_ERROR)
++         ++trace->rx_pcap_errors;
++   }
++   else
++   {
++      ++trace->rx_positive;
++   }
++}
++
++/* Inspect only the actual captured bytes. This does not validate or reject the
++ * frame on behalf of the original SOEM receive path. Ethernet padding is not
++ * part of the length comparison. */
++static void pdo_trace_frame(soem_pdo_trace_t *trace, ec_stackT *stack, uint8 requested,
++                            const struct pcap_pkthdr *header, const u_char *data)
++{
++   const size_t captured = header->caplen < header->len ? header->caplen : header->len;
++   uint32_t length_flags = 0;
++   if (header->caplen < header->len)
++      length_flags |= SOEM_PDO_TRACE_RX_TRUNCATED;
++   if (header->caplen > header->len || captured < ETH_HEADERSIZE)
++      length_flags |= SOEM_PDO_TRACE_RX_BAD_ENVELOPE;
++
++   if (captured >= ETH_HEADERSIZE)
++   {
++      const uint16 ether_type = ((uint16)data[12] << 8) | data[13];
++      if (ether_type != ETH_P_ECAT)
++      {
++         ++trace->rx_wrong_ethertype;
++      }
++      else if (captured < ETH_HEADERSIZE + EC_HEADERSIZE)
++      {
++         length_flags |= SOEM_PDO_TRACE_RX_BAD_ENVELOPE;
++      }
++      else
++      {
++         const u_char *frame = data + ETH_HEADERSIZE;
++         const uint16 declared = frame[0] | ((uint16)(frame[1] & 0x0f) << 8);
++         const uint8 incoming = frame[EC_CMDOFFSET + 1];
++         if (incoming != requested)
++            ++trace->rx_wrong_index;
++         if (declared < EC_HEADERSIZE || declared + EC_WKCSIZE > captured - ETH_HEADERSIZE)
++            length_flags |= SOEM_PDO_TRACE_RX_BAD_ENVELOPE;
++         if (incoming < EC_MAXBUF &&
++             (incoming == requested || (*stack->rxbufstat)[incoming] == EC_BUF_TX))
++         {
++            const int tx_length = (*stack->txbuflength)[incoming];
++            if (tx_length >= ETH_HEADERSIZE + EC_HEADERSIZE + EC_WKCSIZE)
++            {
++               if (declared != tx_length - ETH_HEADERSIZE - EC_WKCSIZE)
++                  length_flags |= SOEM_PDO_TRACE_RX_LENGTH_MISMATCH;
++               if (frame[EC_CMDOFFSET] != (*stack->txbuf)[incoming][ETH_HEADERSIZE + EC_CMDOFFSET])
++                  ++trace->rx_wrong_cmd;
++            }
++         }
++      }
++   }
++   if (length_flags)
++   {
++      ++trace->rx_bad_length;
++      trace->flags |= length_flags;
++   }
++}
++
++static void pdo_trace_match(soem_pdo_trace_t *trace, int buffered)
++{
++   ++trace->rx_match;
++   trace->last_match_qpc = pdo_trace_qpc();
++   trace->flags &= ~SOEM_PDO_TRACE_LAST_MATCH_BUFFERED;
++   if (buffered)
++      trace->flags |= SOEM_PDO_TRACE_LAST_MATCH_BUFFERED;
++}
++
+ static void ecx_clear_rxbufstat(int *rxbufstat)
+ {
+    int i;
+@@ -123,6 +228,7 @@ int ecx_setupnic(ecx_portt *port, const char *ifname, int secondary)
+       InitializeCriticalSection(&(port->rx_mutex));
+       port->sockhandle        = NULL;
+       port->lastidx           = 0;
++      port->pdo_trace         = NULL;
+       port->redstate          = ECT_RED_NONE;
+       port->stack.sock        = &(port->sockhandle);
+       port->stack.txbuf       = &(port->txbuf);
+@@ -269,6 +375,8 @@ int ecx_outframe(ecx_portt *port, uint8 idx, int stacknumber)
+    lp = (*stack->txbuflength)[idx];
+    (*stack->rxbufstat)[idx] = EC_BUF_TX;
+    rval = pcap_sendpacket(*stack->sock, (*stack->txbuf)[idx], lp);
++   if (port->pdo_trace)
++      pdo_trace_send(port->pdo_trace, idx, rval);
+    if (rval == PCAP_ERROR)
+    {
+       (*stack->rxbufstat)[idx] = EC_BUF_EMPTY;
+@@ -286,7 +394,7 @@ int ecx_outframe_red(ecx_portt *port, uint8 idx)
+ {
+    ec_comt *datagramP;
+    ec_etherheadert *ehp;
+-   int rval;
++   int rval, secondary_result;
+ 
+    ehp = (ec_etherheadert *)&(port->txbuf[idx]);
+    /* rewrite MAC source address 1 to primary */
+@@ -305,7 +413,10 @@ int ecx_outframe_red(ecx_portt *port, uint8 idx)
+       ehp->sa1 = htons(secMAC[1]);
+       /* transmit over secondary socket */
+       port->redport->rxbufstat[idx] = EC_BUF_TX;
+-      if (pcap_sendpacket(port->redport->sockhandle, (u_char const *)&(port->txbuf2), port->txbuflength2) == PCAP_ERROR)
++      secondary_result = pcap_sendpacket(port->redport->sockhandle, (u_char const *)&(port->txbuf2), port->txbuflength2);
++      if (port->pdo_trace)
++         pdo_trace_send(port->pdo_trace, idx, secondary_result);
++      if (secondary_result == PCAP_ERROR)
+       {
+          port->redport->rxbufstat[idx] = EC_BUF_EMPTY;
+       }
+@@ -320,7 +431,7 @@ int ecx_outframe_red(ecx_portt *port, uint8 idx)
+  * @param[in] stacknumber = 0=primary 1=secondary stack
+  * @return >0 if frame is available and read
+  */
+-static int ecx_recvpkt(ecx_portt *port, int stacknumber)
++static int ecx_recvpkt(ecx_portt *port, uint8 requested, int stacknumber)
+ {
+    int lp, bytesrx;
+    ec_stackT *stack;
+@@ -339,6 +450,12 @@ static int ecx_recvpkt(ecx_portt *port, int stacknumber)
+    lp = sizeof(port->tempinbuf);
+ 
+    res = pcap_next_ex(*stack->sock, &header, &pkt_data);
++   if (port->pdo_trace)
++   {
++      pdo_trace_poll(port->pdo_trace, res);
++      if (res > 0)
++         pdo_trace_frame(port->pdo_trace, stack, requested, header, pkt_data);
++   }
+    if (res <=0 )
+    {
+      port->tempinbufs = 0;
+@@ -398,12 +515,14 @@ int ecx_inframe(ecx_portt *port, uint8 idx, int stacknumber)
+       rval = ((*rxbuf)[l] + ((uint16)(*rxbuf)[l + 1] << 8));
+       /* mark as completed */
+       (*stack->rxbufstat)[idx] = EC_BUF_COMPLETE;
++      if (port->pdo_trace)
++         pdo_trace_match(port->pdo_trace, 1);
+    }
+    else
+    {
+       EnterCriticalSection(&(port->rx_mutex));
+       /* non blocking call to retrieve frame from socket */
+-      if (ecx_recvpkt(port, stacknumber))
++      if (ecx_recvpkt(port, idx, stacknumber))
+       {
+          rval = EC_OTHERFRAME;
+          ehp =(ec_etherheadert*)(stack->tempbuf);
+@@ -424,6 +543,8 @@ int ecx_inframe(ecx_portt *port, uint8 idx, int stacknumber)
+                (*stack->rxbufstat)[idx] = EC_BUF_COMPLETE;
+                /* store MAC source word 1 for redundant routing info */
+                (*stack->rxsa)[idx] = ntohs(ehp->sa1);
++               if (port->pdo_trace)
++                  pdo_trace_match(port->pdo_trace, 0);
+             }
+             else
+             {
+@@ -470,7 +591,13 @@ static int ecx_waitinframe_red(ecx_portt *port, uint8 idx, osal_timert *timer)
+    int wkc  = EC_NOFRAME;
+    int wkc2 = EC_NOFRAME;
+    int primrx, secrx;
++   soem_pdo_trace_t *trace = port->pdo_trace;
+ 
++   if (trace)
++   {
++      trace->flags |= SOEM_PDO_TRACE_ACTIVE;
++      trace->last_wait_begin_qpc = pdo_trace_qpc();
++   }
+    /* if not in redundant mode then always assume secondary is OK */
+    if (port->redstate == ECT_RED_NONE)
+       wkc2 = 0;
+@@ -488,6 +615,18 @@ static int ecx_waitinframe_red(ecx_portt *port, uint8 idx, osal_timert *timer)
+       }
+    /* wait for both frames to arrive or timeout */
+    } while (((wkc <= EC_NOFRAME) || (wkc2 <= EC_NOFRAME)) && !osal_timer_is_expired(timer));
++   if (trace)
++   {
++      uint64_t elapsed;
++      trace->last_wait_end_qpc = pdo_trace_qpc();
++      if (wkc <= EC_NOFRAME || wkc2 <= EC_NOFRAME)
++      {
++         ++trace->rx_timeout;
++         elapsed = trace->last_wait_end_qpc - trace->last_wait_begin_qpc;
++         if (elapsed > trace->max_timeout_elapsed_qpc)
++            trace->max_timeout_elapsed_qpc = elapsed;
++      }
++   }
+    /* only do redundant functions when in redundant mode */
+    if (port->redstate != ECT_RED_NONE)
+    {
+
+diff --git a/soem/oshw/win32/nicdrv.h b/soem/oshw/win32/nicdrv.h
+--- a/soem/oshw/win32/nicdrv.h
++++ b/soem/oshw/win32/nicdrv.h
+@@ -20,6 +20,7 @@ extern "C"
+ 
+ #include <pcap.h>
+ #include <Packet32.h>
++#include "soem_pdo_trace.h"
+ 
+ /** pointer structure to Tx and Rx stacks */
+ typedef struct
+@@ -87,6 +88,7 @@ typedef struct
+    CRITICAL_SECTION getindex_mutex;
+    CRITICAL_SECTION tx_mutex;
+    CRITICAL_SECTION rx_mutex;
++   soem_pdo_trace_t *pdo_trace; /* Non-NULL only for an observed owner-thread PDO. */
+ } ecx_portt;
+ 
+ extern const uint16 priMAC[3];

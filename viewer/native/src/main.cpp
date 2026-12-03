@@ -1,8 +1,10 @@
 #include "engine.hpp"
+#include "trace.hpp"
 
 #include <windows.h>
 #include <algorithm>
 #include <atomic>
+#include <exception>
 #include <filesystem>
 #include <iostream>
 #include <map>
@@ -45,6 +47,10 @@ struct Port final : EnginePort {
     uint64_t write_generation() const override { return ipc.write_generation(); }
     std::optional<Frame> receive() override { return ipc.try_receive(); }
     bool send(Frame frame) override { return ipc.try_send(std::move(frame)); }
+    bool send_status(StatusTask task, StatusStamp stamp) override {
+        return ipc.try_send_status(std::move(task),std::move(stamp));
+    }
+    uint64_t status_build_failures() const override { return ipc.status_build_failures(); }
     void change_scope(Scope s) override { ipc.change_scope(std::move(s)); }
     bool offer(uint64_t n,const void* data,size_t len) override { return ipc.offer(n,data,len); }
     void notify_samples() override { ipc.notify_samples(); }
@@ -80,12 +86,16 @@ void append_shutdown(const fs::path& path, json record) {
         written != line.size() || !FlushFileBuffers(file.value)) throw std::runtime_error("writing shutdown log failed");
 }
 
-void wait_until(HANDLE timer, uint64_t when) {
-    const auto now = monotonic_ns();
-    if (when <= now) return;
-    LARGE_INTEGER due; due.QuadPart = -static_cast<LONGLONG>((when-now+99)/100);
-    if (!SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE) || WaitForSingleObject(timer,INFINITE) != WAIT_OBJECT_0)
-        throw std::runtime_error("scheduler timer failed");
+void wait_until(HANDLE timer, uint64_t when, TraceStep* trace, uint32_t spin_tail_us, const Engine& engine) {
+    auto arm=[timer](int64_t relative_due) {
+        LARGE_INTEGER due; due.QuadPart=relative_due;
+        return SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE)!=FALSE;
+    };
+    auto wait=[timer]{return WaitForSingleObject(timer,INFINITE)==WAIT_OBJECT_0;};
+    if (spin_tail_us && engine.is_pdo_deadline(when)) {
+        wait_for_pdo_ns(when,spin_tail_us,trace,monotonic_ns,arm,wait,
+            [&engine](uint64_t now){return engine.wait_priority_requested(now);},[]{YieldProcessor();});
+    } else wait_until_ns(when,trace,monotonic_ns,arm,wait);
 }
 } // namespace
 
@@ -100,7 +110,8 @@ int wmain(int argc, wchar_t* argv[]) {
         for (int i=1;i<argc;i+=2) {
             const std::wstring key = argv[i];
             if ((key != L"--token" && key != L"--run-id" && key != L"--bus-id" &&
-                 key != L"--parent-pid" && key != L"--shutdown-log") || i+1 == argc ||
+                 key != L"--parent-pid" && key != L"--shutdown-log" && key != L"--timing-trace" &&
+                 key != L"--trace-capacity" && key != L"--spin-tail-us" && key != L"--soem-trace") || i+1 == argc ||
                 !args.emplace(key,argv[i+1]).second) throw std::invalid_argument("invalid native core arguments");
         }
         const auto run = utf8(args.at(L"--run-id")), bus_id = utf8(args.at(L"--bus-id"));
@@ -112,6 +123,18 @@ int wmain(int argc, wchar_t* argv[]) {
         fs::path log;
         if (args.count(L"--shutdown-log")) log = log_path(args.at(L"--shutdown-log"));
         const Scope scope{run,bus_id,run};
+        const uint32_t spin_tail_us=args.count(L"--spin-tail-us") ? parse_spin_tail_us(args.at(L"--spin-tail-us")) : 0;
+        size_t capacity=TimingTrace::default_capacity;
+        if (args.count(L"--trace-capacity")) {
+            const auto& value=args.at(L"--trace-capacity");
+            if (!args.count(L"--timing-trace") || value.empty() || value.find_first_not_of(L"0123456789")!=std::wstring::npos)
+                throw std::invalid_argument("trace capacity requires --timing-trace and an unsigned integer");
+            capacity=std::stoull(value);
+        }
+        std::unique_ptr<TimingTrace> trace;
+        const bool timing=args.count(L"--timing-trace")!=0;
+        const bool soem=args.count(L"--soem-trace") && parse_soem_trace(args.at(L"--soem-trace"),timing);
+        if (timing) trace=std::make_unique<TimingTrace>(args.at(L"--timing-trace"),capacity,scope,soem);
         constexpr uint32_t slots = 1024, slot_bytes = 32768;
         IpcEndpoint ipc(args.at(L"--token"),{scope,slots,slot_bytes},uint32_t(pid));
         Port port(ipc);
@@ -123,26 +146,60 @@ int wmain(int argc, wchar_t* argv[]) {
         } handler;
         SetConsoleCtrlHandler(stop_handler,TRUE);
         Handle timer{CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS)};
+        const bool high_resolution=timer.value!=nullptr;
         if (!timer.value) timer.value = CreateWaitableTimerW(nullptr,FALSE,nullptr);
         if (!timer.value) throw std::runtime_error("creating scheduler timer failed");
-        Engine engine(scope,port,slot_bytes,[](const std::string& name,Cancelled cancel) {
-            return std::make_unique<Hardware>(name,std::move(cancel));
-        });
-        ipc.start();
-        int code = 0;
-        try { while (auto next = engine.step()) wait_until(timer.value,next); }
-        catch (const std::exception& e) {
-            engine.shutdown("engine_error");
-            std::cerr << "ethercat-core: " << e.what() << "\n"; code = 1;
-        }
+        json record;
+        std::exception_ptr run_error, cleanup_error, record_error;
+        {
+            Engine engine(scope,port,slot_bytes,[](const std::string& name,Cancelled cancel) {
+                return std::make_unique<Hardware>(name,std::move(cancel));
+            });
+            try {
+                ipc.start();
+                for (;;) {
+                    const auto slot=trace ? trace->begin_step() : TraceSlot{};
+                    const auto next=engine.step(slot.step,slot.soem);
+                    if (!next) break;
+                    wait_until(timer.value,next,slot.step,spin_tail_us,engine);
+                }
+            } catch (...) {
+                run_error=std::current_exception();
+                try { engine.shutdown("engine_error"); }
+                catch (...) { cleanup_error=std::current_exception(); }
+            }
+            try { record=engine.shutdown_record(); }
+            catch (...) { record_error=std::current_exception(); }
+        } // Release any device left in an interrupted shutdown before draining IPC or doing file I/O.
         const bool received = ipc.flush_for(100);
-        if (!log.empty()) {
-            auto record=engine.shutdown_record();
+        ipc.close();
+        int code = 0;
+        if (!record.is_object()) {
+            record={{"event","native_cleanup_incomplete"},{"run_id",run},{"bus_id",bus_id},{"reason",nullptr},
+                    {"was_online",nullptr},{"zero_requested",nullptr},{"zero_acknowledged",nullptr},{"control_event_queued",false}};
+            code=1;
+        }
+        auto report_error=[&](const char* field,const std::exception_ptr& error) {
+            if (!error) return;
+            code=1;
+            try { std::rethrow_exception(error); }
+            catch (const std::exception& e) { record[field]=e.what(); }
+            catch (...) { record[field]="unknown exception"; }
+            std::cerr<<"ethercat-core: "<<field<<": "<<record.at(field).get_ref<const std::string&>()<<"\n";
+        };
+        report_error("engine_error",run_error);
+        report_error("shutdown_error",cleanup_error);
+        report_error("shutdown_record_error",record_error);
+        if (!log.empty() || trace) {
+            record["status_build_failures"]=ipc.status_build_failures();
+            record["status_transport"]=ipc.terminal_status_delivery();
             record["control_delivery"]=received && record.value("control_event_queued",false) ? "received" : "unknown";
             record["ipc_error"]=ipc.io_error(); record["ipc_disconnected"]=ipc.disconnected();
-            append_shutdown(log,std::move(record));
+            if (!log.empty()) try { append_shutdown(log,record); }
+            catch (const std::exception& e) { std::cerr<<"ethercat-core: "<<e.what()<<"\n"; code=1; }
+            if (trace) trace->write(high_resolution,record,code,spin_tail_us);
         }
-        ipc.close(); return code;
+        return code;
     } catch (const std::exception& e) {
         std::cerr << "ethercat-core: " << e.what() << "\n"; return 1;
     }

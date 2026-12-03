@@ -30,6 +30,72 @@ class Writer:
         return ("127.0.0.1", 1234) if key == "peername" else None
 
 
+def test_slow_readonly_extended_session_leaves_same_card_peer_receiving_new_source_cycles():
+    """Exercise both production senders and the close callback without network or hardware."""
+    class TestWriter(Writer):
+        def __init__(self, blocked):
+            self.blocked = blocked
+            self.writes = []
+            self.closed = asyncio.Event()
+            self.flushed = asyncio.Event()
+
+        def write(self, payload):
+            self.writes.append(payload)
+
+        async def drain(self):
+            if self.blocked:
+                await asyncio.Event().wait()
+            self.flushed.set()
+
+        def close(self):
+            self.closed.set()
+
+        async def wait_closed(self):
+            await self.closed.wait()
+
+    async def exercise():
+        initial = session()
+        card, bridge = initial.card, initial.bridge
+        card.config.update(backlog_ms=100, ao_writable=[False]*len(card.config["ao"]))
+        bridge.active = True
+        bridge.cards[card.config["id"]] = card
+        slow, fast = [Session(bridge,card,None,TestWriter(blocked)) for blocked in (True,False)]
+        tasks = []
+        for client in (slow,fast):
+            card.sessions.add(client)
+            client.start_typed_stream(["b/count"],None)
+            client.send_task = asyncio.create_task(client.sender())
+            client.send_task.add_done_callback(client.sender_done)
+            tasks.append(client.send_task)
+        try:
+            stamp = time.perf_counter_ns()
+            for seq in (1,2,3):
+                row = sample(seq,stamp+seq*10_000_000)
+                for client in (slow,fast):
+                    client.feed_typed([row])
+                    client.flush_typed()
+            await asyncio.wait_for(slow.writer.closed.wait(),1)
+            assert card.sessions=={fast} and not card.authorized and not slow.owner and not fast.owner
+            fast.writer.flushed.clear()
+            fast.feed_typed([sample(4,stamp+40_000_000)])
+            fast.flush_typed()
+            await asyncio.wait_for(fast.writer.flushed.wait(),1)
+            reader = asyncio.StreamReader()
+            reader.feed_data(b"".join(fast.writer.writes))
+            reader.feed_eof()
+            sequences = []
+            while not reader.at_eof():
+                opcode,payload = await p.read_extended(reader)
+                assert opcode==p.TYPED_DATA
+                sequences.append(json.loads(payload)["cycle_seq"])
+            assert sequences==[1,2,3,4]
+        finally:
+            await fast.close("测试结束")
+            await asyncio.gather(*tasks,return_exceptions=True)
+            await asyncio.gather(*bridge.close_tasks,return_exceptions=True)
+    asyncio.run(exercise())
+
+
 def session():
     async def request(*args):
         raise AssertionError("只读采集不能发送硬件命令")

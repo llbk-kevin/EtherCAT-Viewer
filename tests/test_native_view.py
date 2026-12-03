@@ -212,6 +212,51 @@ def test_review_exposes_eight_discovered_devices_and_the_failed_pdo_read():
     assert view.adopt_status(dict(reported, connection="DISCONNECTED", event_seq=3))["discovery"] is None
 
 
+@pytest.mark.parametrize("earlier_cycle,versioned", [(100,True),(101,True),(100,False)])
+def test_same_scope_status_keeps_newer_owner_when_older_capture_arrives(earlier_cycle, versioned):
+    view = NativeServiceView("run-a", catalog_config())
+    scope = raw_sample().scope
+    view.before_hello_ack(raw_sample().identity.as_dict())
+    base = dict(run_id=scope[0],bus_id=scope[1],connection_epoch=scope[2],session=1,
+                connection="OP",devices=[],hardware_details=[],event_seq=83)
+    old = dict(base,cycle_seq=earlier_cycle,output_owners=["web"],targets=[1],status_captured_ns=100)
+    new = dict(base,cycle_seq=101,output_owners=["locked"],targets=[0],status_captured_ns=200)
+    if versioned:
+        old["status_revision"],new["status_revision"] = 51,52
+    view.adopt_status(new)
+    former_receipt = view.adopt_status(old)
+    assert former_receipt["cycle_seq"] == earlier_cycle and former_receipt["targets"] == [1]
+    assert view.status()["cycle_seq"] == 101 and view.status()["output_owners"] == ["locked"]
+    assert view.status()["targets"] == [0]
+    if versioned:
+        view.adopt_status(dict(old,status_revision=52,event_seq=83))
+        assert view.status()["targets"] == [0]
+
+
+def test_source_status_takes_only_later_pdo_from_the_authoritative_session():
+    view = NativeServiceView("run-a", catalog_config())
+    identity = raw_sample().identity.as_dict()
+    scope = raw_sample().scope
+    view.before_hello_ack(identity)
+    view.adopt_status(dict(identity,session=1,status_revision=10,cycle_seq=3,connection="OP",ready=False,
+                           health="RECOVERING",devices=[],hardware_details=[],wkc=None,expected_wkc=7,
+                           ao=[0],output_confirmation={"state":"unknown"}))
+    same, higher = view.samples([raw_sample(seq=3),raw_sample(seq=4)])
+    assert view.source_status(scope,same)["output_confirmation"]["state"] == "unknown"
+    assert view.source_status(scope,dict(higher,session=0))["cycle_seq"] == 3
+    assert view.source_status(scope,dict(higher,connection_epoch="retired"))["cycle_seq"] == 3
+    state = view.source_status(scope,higher)
+    assert state["cycle_seq"] == 4 and state["wkc"] == 7 and not state["ready"]
+
+    terminal = dict(identity,session=1,status_revision=11,cycle_seq=4,connection="DISCONNECTED",
+                    ready=False,wkc=None,ao=[0],output_confirmation={"state":"unknown"})
+    view.adopt_status(terminal)
+    tail, = view.samples([raw_sample(seq=4)])
+    assert tail["session"] == 1
+    state = view.source_status(scope,tail,previous=state)
+    assert state["connection"] == "DISCONNECTED" and state["wkc"] is None
+
+
 def test_unreadable_management_field_is_counted_and_only_warns_once(monkeypatch):
     class Undecodable:
         def __init__(self, *_args, **_kwargs):
