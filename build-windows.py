@@ -1,4 +1,4 @@
-"""Build the Windows x64 one-file app and verify its native payload before publishing."""
+"""Build the Windows x64 one-file app and verify its native and Vue payloads."""
 from contextlib import contextmanager
 import hashlib
 from importlib.metadata import version
@@ -11,13 +11,16 @@ import sys
 import tempfile
 
 from viewer import __version__
+from viewer.frontend import build as frontend_build
 from viewer.native.build import patch_inputs
 from viewer.native.paths import ATOMIC_NAME, BUNDLE_DIR, CORE_NAME
+from viewer.paths import FRONTEND_BUNDLE_DIR
 
 
 ROOT = Path(__file__).resolve().parent
 ASSET = f"EtherCAT-Viewer-v{__version__}-windows-x64.exe"
 MANIFEST = f"{BUNDLE_DIR}/native-manifest.json"
+FRONTEND_MANIFEST = f"{FRONTEND_BUNDLE_DIR}/{frontend_build.MANIFEST_NAME}"
 NPCAP_DLLS = {"packet.dll", "wpcap.dll"}
 
 
@@ -65,11 +68,14 @@ def application_inputs(root):
     files = [root / name for name in ("launch.py", "build-windows.py", "EtherCAT-Viewer.spec",
                                       "requirements.txt", "THIRD-PARTY-NOTICES.md")]
     reference_only = {viewer / "hardware.py", viewer / "worker.py"}
-    files.extend(path for path in viewer.rglob("*.py")
-                 if "tests" not in path.relative_to(viewer).parts and path not in reference_only)
+    for directory, children, names in viewer.walk():
+        children[:] = [name for name in children if name not in {"__pycache__", "frontend", "node_modules", "static", "tests"}]
+        files.extend(directory / name for name in names if name.endswith(".py") and directory / name not in reference_only)
+    if (root / FRONTEND_BUNDLE_DIR).exists():
+        raise ValueError("源码静态资源目录不得包含已有的 Vue 构建产物。")
     for assets in (viewer / "static", root / "licenses"):
         files.extend(path for path in assets.rglob("*") if path.is_file())
-    return {path.relative_to(root).as_posix(): file_hash(path) for path in sorted(files)}
+    return {path.relative_to(root).as_posix(): file_hash(path) for path in sorted(files)} | frontend_build.source_hashes(root)
 
 
 def git_head(root):
@@ -163,14 +169,40 @@ def verify_python_modules(reader):
         raise ValueError(f"单文件 EXE 含旧 Python 主站模块：{', '.join(sorted(legacy))}")
 
 
-def publish(staging, dist, manifest, application):
+def verify_frontend(reader, expected):
+    prefix = f"{FRONTEND_BUNDLE_DIR}/"
+    names = {}
+    for name in reader.toc:
+        path = PureWindowsPath(name)
+        key = path.as_posix()
+        if "node_modules" in {part.casefold() for part in path.parts} or path.name.casefold() in {"node.exe", "npm.cmd"}:
+            raise ValueError(f"单文件 EXE 含前端构建工具或依赖目录：{name}")
+        if key.casefold().startswith(prefix):
+            if key in names:
+                raise ValueError(f"单文件 EXE 含重复的前端资源：{name}")
+            names[key] = name
+    files = {prefix + name: record for name, record in expected["files"].items()}
+    if names.keys() != files.keys() | {FRONTEND_MANIFEST}:
+        raise ValueError("单文件 EXE 的前端资源与本轮构建清单不一致。")
+    if json.loads(reader.extract(names[FRONTEND_MANIFEST])) != expected:
+        raise ValueError("单文件 EXE 内的前端清单与本轮构建输入不符。")
+    for name, record in files.items():
+        data = reader.extract(names[name])
+        if len(data) != record["size_bytes"] or hashlib.sha256(data).hexdigest() != record["sha256"]:
+            raise ValueError(f"单文件 EXE 内嵌前端资源的长度或 SHA-256 不符：{name}")
+
+
+def publish(staging, dist, manifest, application, *, frontend=None):
     asset = staging / ASSET
     digest = file_hash(asset)
     checksum = asset.with_suffix(".exe.sha256")
     sidecar = asset.with_suffix(".exe.manifest.json")
     checksum.write_text(f"{digest}  {asset.name}\n", encoding="utf-8")
-    write_json(sidecar, {"schema_version": 1, "asset": {"name": ASSET, "size_bytes": asset.stat().st_size,
-                          "sha256": digest}, "application": application, "native": manifest})
+    report = {"schema_version": 1, "asset": {"name": ASSET, "size_bytes": asset.stat().st_size, "sha256": digest},
+              "application": application, "native": manifest}
+    if frontend is not None:
+        report["frontend"] = frontend
+    write_json(sidecar, report)
     dist.mkdir(parents=True, exist_ok=True)
     installed = []
     backups = {}
@@ -207,6 +239,10 @@ def assemble():
         app_sources = application_inputs(ROOT)
         application = {"git_head": git_head(ROOT), "source_sha256": app_sources,
                        "python": sys.version.split()[0], "pyinstaller": version("pyinstaller")}
+        payload = staging / "payload"
+        frontend = frontend_build.build(ROOT, payload / FRONTEND_BUNDLE_DIR)
+        if any(app_sources.get(name) != digest for name, digest in frontend["source_sha256"].items()):
+            raise RuntimeError("前端源码在准备打包期间发生变化，请重新构建。")
         # A clean native build from a private snapshot also leaves the tested Release binaries usable.
         checkout = staging / "src"
         shutil.copytree(ROOT / BUNDLE_DIR, checkout / BUNDLE_DIR, ignore=shutil.ignore_patterns("__pycache__"))
@@ -216,7 +252,6 @@ def assemble():
         subprocess.run([sys.executable, "-P", "-X", "utf8", checkout / BUNDLE_DIR / "build.py",
                         "--source-cache", ROOT / ".tooling/native-core/sources",
                         "--target", "ethercat-core", "viewer-atomic"], cwd=checkout, check=True)
-        payload = staging / "payload"
         manifest = stage_native(ROOT, checkout / "build/native", payload, sources)
         archive_dir = staging / "dist"
         subprocess.run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean",
@@ -226,10 +261,11 @@ def assemble():
                             "PYINSTALLER_CONFIG_DIR": str(staging / "pyinstaller-cache")})
         archive = CArchiveReader(archive_dir / ASSET)
         verify_embedded(archive, manifest)
+        verify_frontend(archive, frontend)
         verify_python_modules(archive)
         if source_hashes(ROOT) != sources or application_inputs(ROOT) != app_sources:
             raise RuntimeError("源码或打包资源在构建期间发生变化，请重新构建。")
-        publish(archive_dir, ROOT / "dist", manifest, application)
+        publish(archive_dir, ROOT / "dist", manifest, application, frontend=frontend)
     workspace.cleanup()
 
 

@@ -329,6 +329,41 @@ def ui_packet(epoch, event_seq, *, connection="OP", session=1, sequence=0, with_
     return dict(status=state,samples=rows)
 
 
+def test_page_observation_revision_precedes_queue_and_survives_compaction(ui_telemetry_service):
+    import json
+    from fastapi import Request
+    from viewer.server import HELLO_MAX_BYTES, page_message, status as status_route
+
+    service, clock = ui_telemetry_service
+    service.worker.current_scope = ("run", "bus", "epoch")
+    packet = ui_packet("epoch", 1, sequence=100, with_sample=True)
+    packet["status"]["output_owners"] = ["web"]
+    packet["status"]["status_revision"] = 9
+    service.controller = "page"
+    service.telemetry.put(packet)
+    service.consume_worker_updates()
+    queued = service.status_for("page", incremental=True)
+    assert queued["connection"] == "OP" and queued["controller"] and queued["output_owners"] == ["web"]
+
+    # Management ownership and host-observed stale state change without any new PDO.
+    service.controller = None
+    service.status["output_owners"][0] = "locked"
+    clock.now += 5
+    manager = SimpleNamespace(runtime=lambda _id: service)
+    req = Request(dict(type="http", app=SimpleNamespace(state=SimpleNamespace(service=manager)),
+                       headers=[(b"x-viewer-session", b"page")], query_string=b"bus_id=bus"))
+    latest = json.loads(asyncio.run(status_route(req)).body)
+    assert latest["page_revision"] > queued["page_revision"]
+    assert latest["connection"] == "STALE" and not latest["ready"] and not latest["controller"]
+    assert latest["status_revision"] == 9
+
+    # A delayed/oversized frame keeps the revision captured before the GET.
+    wire, _ = page_message("samples", dict(queued, output_owners=["x" * HELLO_MAX_BYTES]), iter(()), 0, incremental=True)
+    reduced = json.loads(wire)["status"]
+    assert reduced["page_revision"] == queued["page_revision"] and reduced["controller"]
+    assert "output_owners" not in reduced and queued["output_owners"] == ["web"]
+
+
 def test_late_status_and_same_revision_receipts_do_not_rewind_live_ui(ui_telemetry_service):
     from viewer.requests import update_worker_status
 

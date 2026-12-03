@@ -13,7 +13,7 @@ import secrets
 import time
 import uuid
 import zipfile
-from itertools import islice
+from itertools import count, islice
 from urllib.parse import urlencode
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -41,6 +41,9 @@ from .system import login_status, set_login, open_config_directory
 from .timing import TimingWindow
 
 STATIC = Path(__file__).resolve().parent/"static"
+# Assigned during synchronous observation on the management loop, before queuing or
+# off-thread serialization. All buses in this service process share the same clock.
+_page_revisions = count(1)
 HELLO_MAX_BYTES = 1024 * 1024
 HELLO_MAX_SAMPLES = 128
 STATUS_MAX_BYTES = 32 * HELLO_MAX_BYTES
@@ -569,9 +572,13 @@ class Service:
         snapshot = dict(self.status,bus_id=config.get("id"),bus_name=config.get("name"),app_version=__version__,controller=self.controller==token,controller_busy=bool(self.controller),
                     recording=self.recording is not None,recording_state=record_state,export=self.last_recording is not None,record_error=self.record_error,
                     record_stop_reason=getattr(self,"record_stop_reason",None),
-                    viewer_drops=self.viewer_drops.get(token,0),config_revision=config["revision"],operation=self.operation,
+                    viewer_drops=self.viewer_drops.get(token,0),config_revision=config["revision"],operation=deepcopy(self.operation),
                     journal_error=self.journal.error,manual_lock=self.manual_lock,service_error=self.service_error,
-                    authorization_available=self.can_authorize())
+                    authorization_available=self.can_authorize(),page_revision=next(_page_revisions))
+        for field in ("output_owners", "targets", "output_confirmation", "ordinary_output_confirmation",
+                      "last_exchange_confirmation", "safety_receipt"):
+            if field in snapshot:
+                snapshot[field] = deepcopy(snapshot[field])
         if incremental:
             return page_status_fields(snapshot, _page_live_fields)
         return dict(snapshot,buses=self.hub.summaries() if self.hub else [],timing=self.timing_summary,bridge=self.bridge.status(),
@@ -939,6 +946,8 @@ async def lifespan(app):
 
 app = FastAPI(lifespan=lifespan)
 app.add_middleware(TrustedHostMiddleware,allowed_hosts=["127.0.0.1"])
+from .paths import frontend_root
+app.mount("/static/ui",StaticFiles(directory=frontend_root(),check_dir=False),name="frontend")
 app.mount("/static",StaticFiles(directory=STATIC),name="static")
 
 @app.middleware("http")
@@ -950,7 +959,10 @@ async def revalidate_ui(request, call_next):
 
 @app.get("/")
 async def index():
-    return FileResponse(STATIC/"index.html")
+    entry = frontend_root()/"index.html"
+    if not entry.is_file():
+        raise HTTPException(503,"网页资源尚未构建，请通过 start.ps1 启动或运行 python -m viewer.frontend.build --ensure")
+    return FileResponse(entry)
 
 @app.get("/api/status")
 async def status(request:Request):
@@ -1052,10 +1064,11 @@ async def bridge_network():
 
 @app.get("/api/config")
 async def config(request:Request):
+    from .drivers.catalog import module_catalog
     service = request.app.state.service.runtime(request.query_params.get("bus_id"))
     return dict(document=request.app.state.service.settings.data,buses=request.app.state.service.summaries(),selected_bus_id=service.settings.data["id"],config=service.settings.data,error=service.settings.error,login=await asyncio.to_thread(login_status),
                 path=str(service.settings.path),backup=str(service.settings.path.with_suffix(".backup.json")),
-                readback=service.status.get("parameter_readback",{}),capabilities=service.status.get("hardware_details",[]))
+                readback=service.status.get("parameter_readback",{}),capabilities=service.status.get("hardware_details",[]),module_catalog=module_catalog())
 
 @app.get("/api/diagnostics/history")
 async def history(request:Request,start:float|None=None,end:float|None=None,limit:int=4000):
@@ -1309,7 +1322,7 @@ _status_serializers = asyncio.Semaphore(2)
 _page_serializers = asyncio.Semaphore(2)
 _page_json = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 _scope_fields = ("run_id", "connection_epoch", "session")
-_page_minimal_fields = (*_scope_fields, "bus_id", "config_revision", "controller", "controller_busy",
+_page_minimal_fields = (*_scope_fields, "bus_id", "page_revision", "config_revision", "controller", "controller_busy",
                         "connection", "health", "ready", "armed", "ao_valid")
 _page_live_fields = (*_page_minimal_fields, "bus_name", "app_version", "interface", "fingerprint", "period_ms",
                      "wkc", "expected_wkc", "reason", "zero", "errors", "missed", "source_drops", "dropped",

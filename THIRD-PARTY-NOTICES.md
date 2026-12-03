@@ -21,7 +21,20 @@ P0/P1 对照版本使用 MIT 许可的 PySOEM 1.1.13；其 Windows wheel 静态�
 
 ## 二、网页和打包依赖
 
-仪表盘内置 uPlot 1.6.32，版权和许可见 [uPlot 许可证](viewer/static/vendor/LICENSE)。刷新图标使用 Lucide 的 rotate-cw SVG，按 ISC 许可证提供，原图和完整许可保存在 [vendor/lucide](viewer/static/vendor/lucide/)，来源为 [Lucide 官方源码](https://github.com/lucide-icons/lucide/blob/main/icons/rotate-cw.svg)。EXE 解包时包含 Python 与随包收集到的依赖许可，许可文件位于运行资源的 `licenses/` 目录。
+网页运行依赖及构建工具的固定版本见 [package.json](viewer/frontend/package.json)，传递依赖和下载完整性由 [package-lock.json](viewer/frontend/package-lock.json) 固定。
+
+| 组件 | 用途 | 许可及来源 |
+| --- | --- | --- |
+| Vue 3 | 页面与组件运行时 | MIT。[Vue 上游许可](https://github.com/vuejs/core/blob/main/LICENSE) |
+| Pinia | 页面业务状态 | MIT。[Pinia 上游许可](https://github.com/vuejs/pinia/blob/v3/LICENSE) |
+| Element Plus | 网页组件 | MIT。[Element Plus 上游许可](https://github.com/element-plus/element-plus/blob/dev/LICENSE) |
+| uPlot | 波形和诊断图表 | MIT。[uPlot 上游许可](https://github.com/leeoniya/uPlot/blob/master/LICENSE) · [仓库许可副本](viewer/static/vendor/LICENSE) |
+| Vite | 构建工具 | MIT。[Vite 上游许可](https://github.com/vitejs/vite/blob/main/LICENSE) |
+| TypeScript | 类型检查和编译工具 | Apache-2.0。[TypeScript 上游许可](https://github.com/microsoft/TypeScript/blob/main/LICENSE.txt) |
+
+Vite 生成 `.vite/license.md`，收录实际打包进网页产物的依赖许可。源码构建产物中的路径为 `build/frontend/.vite/license.md`，单文件 EXE 解包后位于 `viewer/static/ui/.vite/license.md`。构建清单记录该文件的 SHA-256。Python 和随包收集的 Python 依赖许可位于 EXE 运行资源的 `licenses/` 目录。
+
+刷新图标使用 Lucide 的 `rotate-cw.svg`，按 ISC 许可证提供。原图与完整许可保存在仓库中。 [项目内 SVG 与许可](viewer/static/vendor/lucide/) · [Lucide 官方源码](https://github.com/lucide-icons/lucide/blob/main/icons/rotate-cw.svg)
 
 ## 三、系统驱动
 
