@@ -25,6 +25,7 @@ namespace {
 constexpr uint64_t ms = 1'000'000, second = 1000 * ms;
 constexpr uint64_t lease_timeout = 2 * second;
 constexpr uint64_t watchdog_read_max_age = 10 * second;
+constexpr uint64_t deferred_report_interval = 500 * ms;
 constexpr char waiting_for_zero_cycles[] = "等待连续有效的零输出周期";
 constexpr size_t ledger_capacity = 256, history_epochs = 4;
 
@@ -152,12 +153,53 @@ struct Read {
     std::string category, field, path;
     size_t group = 0, part = 0;
 };
+using JsonRef = std::shared_ptr<const json>;
+JsonRef freeze(json value) { return std::make_shared<const json>(std::move(value)); }
+
+bool same_deferred(const json& a, const json& b) {
+    for (const auto key : {"status","part_index","read_round","reason","error","raw_wkc","raw_value",
+                           "freshness","last_success_ns","deadline_missed","watchdog_readback",
+                           "verified_watchdog_timeout_ns","maintenance_pending"}) {
+        const auto left = a.find(key), right = b.find(key);
+        if ((left == a.end()) != (right == b.end()) || (left != a.end() && *left != *right)) return false;
+    }
+    return true;
+}
+
+struct DeferredBatch {
+    uint64_t count = 0, first_cycle = 0, last_cycle = 0, first_ns = 0, last_ns = 0, max_lateness = 0;
+    uint64_t changes = 0;
+    JsonRef last;
+
+    void add(JsonRef details, uint64_t cycle, uint64_t occurred, bool repeat) {
+        if (!count) { first_cycle = cycle; first_ns = occurred; }
+        else if (!repeat && !same_deferred(*last,*details)) ++changes;
+        ++count; last_cycle = cycle; last_ns = occurred;
+        max_lateness = std::max(max_lateness,details->at("lateness_ns").get<uint64_t>());
+        last = std::move(details);
+    }
+    json summary() const {
+        json result = {{"count",count},{"first_cycle_seq",first_cycle},{"last_cycle_seq",last_cycle},
+            {"first_occurred_ns",first_ns},{"last_occurred_ns",last_ns},{"max_lateness_ns",max_lateness},
+            {"signature_changes",changes}};
+        for (const auto key : {"path","field","category","position","part_index","address","read_round",
+                               "reason","error","raw_wkc","raw_value","freshness","deadline_missed"}) {
+            if (const auto value = last->find(key); value != last->end()) result[key] = *value;
+        }
+        return result;
+    }
+};
+
 struct ReadGroup {
     size_t count = 0, next_part = 0;
     uint64_t due = 0, updated = 0, round = 1, retry_after = 0;
     uint64_t first_part_ns = 0;
     bool maintenance = false;
     json values = json::array(), last_values = nullptr;
+    // One slot per registered register/subindex. Never retain a list of retries.
+    std::vector<DeferredBatch> deferred;
+    uint64_t pending_events = 0, report_due = 0, event_cycle = 0, event_ns = 0;
+    JsonRef event;
 };
 struct ReadSelection {
     size_t index, part;
@@ -174,12 +216,13 @@ struct ReadHazard {
     const char* message = nullptr;
     const char* cause = nullptr;
 };
-struct PriorityReadEvidence {
+struct AttachedFaultEvidence {
     PdoEscRead read;
     uint64_t round;
     size_t part;
     const char* cause;
     const char* stop_cause;
+    bool priority;
 };
 
 bool recognized_al(unsigned al_status) {
@@ -201,13 +244,18 @@ ReadHazard trusted_read_hazard(const PdoEscRead& read, uint64_t watchdog_require
     return {};
 }
 
-json priority_read_details(const PriorityReadEvidence& evidence) {
+json attached_fault_details(const AttachedFaultEvidence& evidence) {
     const auto& read = evidence.read;
+    const bool received = read.status==PdoEscStatus::ok && read.wkc==1 && read.send_ns && read.receive_ns &&
+        read.size>0 && size_t(read.size)<=read.bytes.size();
     return {{"transport","pdo_fprd"},{"cause",evidence.cause},{"position",read.position},
             {"station_address",read.station_address},{"address",read.address},{"size",read.size},
             {"read_round",evidence.round},{"part_index",evidence.part},
             {"send_ns",read.send_ns},{"return_ns",read.receive_ns},{"deadline_ns",read.deadline_ns},
-            {"raw_wkc",*read.wkc},{"raw_value",std::vector<uint8_t>(read.bytes.begin(),read.bytes.begin()+read.size)},
+            {"priority_at_read",evidence.priority},{"return_after_deadline",read.receive_ns ? json(read.receive_ns>read.deadline_ns) : json(nullptr)},
+            {"return_lateness_ns",read.receive_ns ? json(read.receive_ns-std::min(read.receive_ns,read.deadline_ns)) : json(nullptr)},
+            {"raw_wkc",read.wkc ? json(*read.wkc) : json(nullptr)},
+            {"raw_value",received ? json(std::vector<uint8_t>(read.bytes.begin(),read.bytes.begin()+read.size)) : json(nullptr)},
             {"watchdog_timeout_ns",read.verified_watchdog_timeout_ns ? json(*read.verified_watchdog_timeout_ns) : json(nullptr)}};
 }
 
@@ -269,8 +317,15 @@ const char* receipt_name(SampleReceipt r) {
     default: return "unknown";
     }
 }
-using JsonRef = std::shared_ptr<const json>;
-JsonRef freeze(json value) { return std::make_shared<const json>(std::move(value)); }
+struct DeferredCounters {
+    uint64_t observed = 0, coalesced = 0, reported = 0, retired = 0;
+    JsonRef last_unreported_epoch = freeze(nullptr);
+    json render() const {
+        return {{"observed",observed},{"coalesced",coalesced},{"reported",reported},
+                {"pending",observed-reported-retired},{"unreported_at_rotation",retired},
+                {"last_unreported_epoch",*last_unreported_epoch}};
+    }
+};
 
 // Only these owned values and immutable revisions cross the owner/writer boundary.
 // The SOEM device, event queues, live Control, command ledger and clock stay in Impl.
@@ -286,6 +341,7 @@ struct StatusFields {
     JsonRef config = freeze(nullptr), discovery = freeze(json::array()), hardware = freeze(json::object());
     JsonRef watchdog_readback = freeze(nullptr), protection = freeze(nullptr);
     std::map<std::string,JsonRef> management_status;
+    DeferredCounters deferred_counts;
     SampleHeader last;
     bool desired = false, dc_enabled = false;
     uint64_t period = 10 * ms, seq = 0, scheduled = 0, missed = 0, bad_since = 0;
@@ -339,7 +395,7 @@ struct Engine::Impl : StatusFields {
     json shutdown_data;
     bool shutdown_was_online = false, shutdown_close_started = false;
     JsonRef shutdown_protection;
-    std::optional<PriorityReadEvidence> shutdown_read;
+    std::optional<AttachedFaultEvidence> shutdown_read;
     std::vector<Read> reads;
     std::vector<ReadGroup> groups;
     std::vector<FaultRead> fault_reads;
@@ -366,6 +422,7 @@ struct Engine::Impl : StatusFields {
     bool waiting_hello = false;
     mutable uint64_t status_revision = 0; // Single owner, globally increasing within this run.
     uint64_t next_management = 0;
+    uint64_t next_deferred_report = UINT64_MAX;
     uint64_t management_cost = 0, command_cost = 0, max_bad_time = 500 * ms;
     unsigned max_bad = 10, retry_index = 0;
     int64_t dc_integral = 0;
@@ -456,8 +513,16 @@ struct Engine::Impl : StatusFields {
     std::vector<size_t> affected_outputs(const std::string& action, const json& args) const;
     void rotate() {
         require(!pending && protections.empty(),"scope changed with a pending PDO");
+        flush_deferred(clock(),true);
+        const auto outstanding = deferred_counts.observed-deferred_counts.reported-deferred_counts.retired;
+        auto undelivered = outstanding ? freeze(unreported_deferred()) : JsonRef{};
         if (dirty_samples) { port.notify_samples(); dirty_samples = false; }
         auto s = scope; s.connection_epoch = new_epoch(); port.change_scope(s); scope = std::move(s);
+        if (outstanding) {
+            deferred_counts.last_unreported_epoch = std::move(undelivered);
+            deferred_counts.retired += outstanding;
+        }
+        next_deferred_report = UINT64_MAX;
         // new_epoch() returns exactly 32 hexadecimal digits; the initial epoch is stored in metadata.
         std::copy_n(scope.connection_epoch.data(),current_trace_epoch.size(),current_trace_epoch.begin());
         waiting_hello = !port.ready(); scope_opened = clock();
@@ -488,7 +553,7 @@ struct Engine::Impl : StatusFields {
     void zero(const std::string& why);
     void shutdown(std::string cause);
     void fault(const std::string& message, const char* cause, uint64_t occurred, uint64_t anchor,
-               bool pending_acknowledged = false);
+               bool pending_acknowledged = false, const AttachedFaultEvidence* attached = nullptr);
     void capture_fault_snapshot(FaultSnapshot& snapshot);
     json fault_snapshot_details(FaultSnapshot& snapshot) const;
     json safety_exchange(const char* kind, bool track = true);
@@ -500,7 +565,10 @@ struct Engine::Impl : StatusFields {
     bool current_management(const ReadSelection& selection) const;
     bool management_reachable(const Read& job) const;
     ReadOutcome apply_management(const Read& job, json result, uint64_t occurred, bool attached = false);
-    void publish_management(const Read& job, ReadOutcome result, uint64_t anchor);
+    void publish_management(const Read& job, ReadOutcome result, uint64_t anchor, bool ordinary);
+    void report_management(ReadGroup& group, uint64_t now);
+    void flush_deferred(uint64_t now, bool all);
+    json unreported_deferred() const;
     void read_one(const Read& job, uint64_t deadline, bool maintenance);
     json maintenance(const json& args, uint64_t deadline);
     uint64_t step(TraceStep* trace, soem_pdo_trace_t* soem_trace);
@@ -531,7 +599,8 @@ json StatusSnapshot::render() const {
         {"recovery_intent",intent},{"desired_connected",desired},
         {"reconnect_at_ns",retry_at},{"connection_errors",connection_errors},{"recovery",observation.stats()},
         {"bad_count",bad},{"bad_duration_ms",bad ? double(now-bad_since)/ms : 0},
-        {"management_status",std::move(management)},{"status_cost_ns",status_cost},
+        {"management_status",std::move(management)},{"management_deferred_events",deferred_counts.render()},
+        {"status_cost_ns",status_cost},
         {"status_captured_ns",now},{"status_revision",revision},{"status_enqueue_drops",lost_status},
         {"status_build_failures",assembly_failures},
         {"status_capture_failures",status_capture_failures},
@@ -729,6 +798,7 @@ void Engine::Impl::build_reads() {
             fault_reads.push_back({p,reg});
     }
     reachable.assign(config->at("topology").at("modules").size(),1);
+    for (auto& group : groups) group.deferred.resize(group.count);
     next_management = now;
 }
 
@@ -1227,7 +1297,7 @@ json Engine::Impl::fault_snapshot_details(FaultSnapshot& snapshot) const {
 }
 
 void Engine::Impl::fault(const std::string& message, const char* cause, uint64_t occurred, uint64_t anchor,
-                         bool pending_acknowledged) {
+                         bool pending_acknowledged, const AttachedFaultEvidence* attached) {
     auto ordinary = confirmation(true);
     auto owners = control.snapshot().at("output_owners");
     // Protect before queueing any notification or issuing a diagnostic read.
@@ -1256,11 +1326,13 @@ void Engine::Impl::fault(const std::string& message, const char* cause, uint64_t
     end_protections(false,"保护策略已取代在途的控制请求");
     reason = last_error = message; intent = cause; connection = health = "FAULT";
     zero_status = "已请求故障保护；断开后当前输出状态无法确认";
-    emit("diagnostic",{{"category","runtime"},{"severity","error"},{"message",message},{"owners",owners},
+    json details = {{"category","runtime"},{"severity","error"},{"message",message},{"owners",owners},
          {"wkc",anchor && (last.flags & sample_wkc_present) ? json(last.wkc) : json(nullptr)},{"expected_wkc",expected},
          {"timing",anchor ? json{{"planned_ns",last.planned_ns},{"send_ns",last.send_ns},{"return_ns",last.receive_ns},
                     {"finished_ns",last.finished_ns}} : json(nullptr)},{"output_confirmation",ordinary},
-         {"safety_receipt",protected_output},{"recovery_intent",intent}},occurred,anchor);
+         {"safety_receipt",protected_output},{"recovery_intent",intent}};
+    if (attached) details["attached_fault_evidence"] = attached_fault_details(*attached);
+    emit("diagnostic",std::move(details),occurred,anchor);
     if (following)
         emit("diagnostic",{{"category","runtime"},{"severity","info"},{"message","保护动作后的从站状态读取"},
                           {"access_stage","post_protection"},{"device_diagnostic",fault_snapshot_details(*following)}},
@@ -1427,8 +1499,8 @@ std::optional<ReadSelection> Engine::Impl::cycle(uint64_t now, TraceStep* trace,
     if (stop_with_evidence) {
         // Retain only the fixed-size input until the ordinary frame is offered.
         // Shutdown then performs the first protection before formatting it.
-        shutdown_read = PriorityReadEvidence{attached,selected->round,selected->part,
-                                             raw_hazard.cause,stop_with_evidence};
+        shutdown_read = AttachedFaultEvidence{attached,selected->round,selected->part,
+                                              raw_hazard.cause,stop_with_evidence,true};
     } else if (watchdog_gap) {
         ++errors; observation.observe(2,now);
         last.error=SampleError::link_lost;
@@ -1438,21 +1510,15 @@ std::optional<ReadSelection> Engine::Impl::cycle(uint64_t now, TraceStep* trace,
             ++errors;
             observation.observe(last.error == SampleError::wkc_mismatch ? 0 : 2,now);
         }
-        if (raw_hazard.cause) {
-            const auto ticket = port.emergency_generation();
-            fault(raw_hazard.message,raw_hazard.cause,attached.receive_ns,seq,output_ack);
-            if (ticket != emergency && !stop_reason(clock())) {
-                emergency = ticket;
-                output_generation_floor = std::max(output_generation_floor,port.write_generation());
-                port.acknowledge_emergency(ticket);
-            }
-            if (priority) {
-                const PriorityReadEvidence evidence{attached,selected->round,selected->part,raw_hazard.cause,nullptr};
-                emit("diagnostic",{{"category","runtime"},{"severity","error"},{"message","优先清零时保留的 PDO 附读证据"},
-                                   {"attached_fault_evidence",priority_read_details(evidence)}},attached.receive_ns,seq);
-            }
-        } else {
-            fault(management->fault_message,management->fault_cause,management->occurred_ns,seq,output_ack);
+        const auto cause = raw_hazard.cause ? raw_hazard.cause : management->fault_cause;
+        const AttachedFaultEvidence evidence{attached,selected->round,selected->part,cause,nullptr,priority};
+        const auto ticket = port.emergency_generation();
+        fault(raw_hazard.cause ? raw_hazard.message : management->fault_message,cause,
+              raw_hazard.cause ? attached.receive_ns : management->occurred_ns,seq,output_ack,&evidence);
+        if (raw_hazard.cause && ticket != emergency && !stop_reason(clock())) {
+            emergency = ticket;
+            output_generation_floor = std::max(output_generation_floor,port.write_generation());
+            port.acknowledge_emergency(ticket);
         }
     } else if (!ok) {
         ++errors; if (!bad++) bad_since = now; good_since = 0;
@@ -1507,7 +1573,7 @@ std::optional<ReadSelection> Engine::Impl::cycle(uint64_t now, TraceStep* trace,
         end_protections(ok,"本轮保护目标缺少回执，设备可能已收到请求");
     if (management) {
         const auto started = clock();
-        publish_management(*read,std::move(*management),seq);
+        publish_management(*read,std::move(*management),seq,!raw_hazard.cause && !watchdog_gap && online());
         management_cost += clock()-started;
     }
     last.health = health == "NORMAL" ? SampleHealth::healthy : health == "TOLERATING" ? SampleHealth::degraded :
@@ -1639,13 +1705,78 @@ ReadOutcome Engine::Impl::apply_management(const Read& job, json r, uint64_t tim
             else it->timer_read_ns=g.updated;
         }
     }
+    if (state == "deferred") {
+        // Time by which the owner had classified the observation, before fault protection or publication.
+        const auto observed = std::max(timestamp,clock()), deadline = r.at("deadline_ns").get<uint64_t>();
+        r["lateness_ns"] = observed-std::min(observed,deadline);
+    }
     outcome.details = std::move(r);
     return outcome;
 }
 
-void Engine::Impl::publish_management(const Read& job, ReadOutcome outcome, uint64_t anchor) {
-    management_status[job.category] = freeze(outcome.details);
-    emit("management",std::move(outcome.details),outcome.occurred_ns,anchor);
+void Engine::Impl::publish_management(const Read& job, ReadOutcome outcome, uint64_t anchor, bool ordinary) {
+    auto details = freeze(std::move(outcome.details));
+    management_status[job.category] = details;
+    auto& group = groups[job.group];
+    const bool deferred = ordinary && !outcome.fault_cause && details->at("status") == "deferred";
+    const bool repeat = deferred && group.event && same_deferred(*group.event,*details);
+    if (deferred) {
+        ++deferred_counts.observed;
+        ++group.pending_events;
+        group.deferred[job.part].add(details,anchor,outcome.occurred_ns,repeat);
+    }
+    if (!group.pending_events) {
+        group.event.reset();
+        emit("management",*details,outcome.occurred_ns,anchor);
+        return;
+    }
+    group.event = std::move(details);
+    group.event_cycle = anchor;
+    group.event_ns = outcome.occurred_ns;
+    const auto now = clock();
+    if (repeat && now < group.report_due) {
+        ++deferred_counts.coalesced;
+        next_deferred_report = std::min(next_deferred_report,group.report_due);
+        return;
+    }
+    report_management(group,now);
+}
+
+void Engine::Impl::report_management(ReadGroup& group, uint64_t now) {
+    // Carry the closed interval on the newest real read, including a recovery or error.
+    // This uses one queue slot and cannot replay an older part over the newer field state.
+    auto row = *group.event;
+    auto& summary = row["deferred_summary"] = json::array();
+    for (const auto& batch : group.deferred) if (batch.count) summary.push_back(batch.summary());
+    group.report_due = now+deferred_report_interval;
+    if (emit("management",std::move(row),group.event_ns,group.event_cycle)) {
+        deferred_counts.reported += group.pending_events;
+        group.pending_events = 0;
+        for (auto& batch : group.deferred) batch = {};
+    } else {
+        next_deferred_report = std::min(next_deferred_report,group.report_due);
+    }
+}
+
+void Engine::Impl::flush_deferred(uint64_t now, bool all) {
+    if (!all && now < next_deferred_report) return;
+    next_deferred_report = UINT64_MAX;
+    bool sent = false;
+    for (auto& group : groups) {
+        if (!group.pending_events) continue;
+        if (all || (!sent && group.report_due <= now)) {
+            report_management(group,now);
+            sent = true;
+        }
+        if (group.pending_events) next_deferred_report = std::min(next_deferred_report,group.report_due);
+    }
+}
+
+json Engine::Impl::unreported_deferred() const {
+    auto rows = json::array();
+    for (const auto& group : groups)
+        for (const auto& batch : group.deferred) if (batch.count) rows.push_back(batch.summary());
+    return {{"connection_epoch",scope.connection_epoch},{"fields",std::move(rows)}};
 }
 
 void Engine::Impl::read_one(const Read& job, uint64_t deadline, bool maintenance_mode) {
@@ -1660,7 +1791,7 @@ void Engine::Impl::read_one(const Read& job, uint64_t deadline, bool maintenance
     }
     auto outcome = apply_management(job,std::move(result),clock());
     if (outcome.fault_cause) fault(outcome.fault_message,outcome.fault_cause,outcome.occurred_ns,seq);
-    publish_management(job,std::move(outcome),seq);
+    publish_management(job,std::move(outcome),seq,!maintenance_mode && online());
 }
 
 bool Engine::Impl::current_management(const ReadSelection& selected) const {
@@ -1750,14 +1881,16 @@ void Engine::Impl::shutdown(std::string cause) {
     end_pending("unknown",why);
     end_protections(false,why);
     if (dirty_samples) { port.notify_samples(); dirty_samples = false; }
+    flush_deferred(clock(),true);
     shutdown_data = identity(scope);
     shutdown_data.update(json{{"event","native_cleanup"},{"reason",why},{"session",session},{"cycle_seq",seq},
         {"occurred_ns",clock()},{"was_online",shutdown_was_online},{"protection",*protection},{"zero",zero_status},
         {"zero_requested",shutdown_was_online},{"zero_acknowledged",shutdown_was_online ? json(protection->at("state") == "acknowledged") : json(nullptr)},
         {"source_drops",drops},{"lost_results",lost_results},{"lost_events",lost_events},
+        {"management_deferred_events",deferred_counts.render()},{"unreported_deferred",unreported_deferred()},
         {"status_enqueue_drops",lost_status},{"status_capture_failures",status_capture_failures},
         {"status_build_failures",port.status_build_failures()}});
-    if (shutdown_read) shutdown_data["attached_fault_evidence"] = priority_read_details(*shutdown_read);
+    if (shutdown_read) shutdown_data["attached_fault_evidence"] = attached_fault_details(*shutdown_read);
     const bool queued=emit("shutdown",shutdown_data,clock());
     shutdown_data["control_event_queued"]=queued;
 }
@@ -1857,6 +1990,11 @@ uint64_t Engine::Impl::step(TraceStep* trace, soem_pdo_trace_t* soem_trace) {
             last_status_drop_epoch=scope.connection_epoch;
         }
         next_status = now+50*ms;
+    }
+    if (now >= next_deferred_report && !interrupted()) {
+        const auto started = clock();
+        flush_deferred(started,false);
+        management_cost += clock()-started;
     }
     // After any overrun, advance past elapsed deadlines before sleeping.
     now = clock();

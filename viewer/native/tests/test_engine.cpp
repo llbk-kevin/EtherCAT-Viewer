@@ -52,6 +52,7 @@ struct FakePort final : EnginePort {
     bool hold_status = false;
     StatusTask delayed_status;
     std::function<void(const Frame&)> on_event;
+    std::function<bool(const Frame&)> reject_event;
     SampleHeader latest{};
     SampleAo last_ao{};
     std::vector<uint8_t> last_wire;
@@ -72,6 +73,7 @@ struct FakePort final : EnginePort {
             if (result_full) return false;
             results.push_back(std::move(f));
         } else if (f.payload.at("name") != "status") {
+            if (reject_event && reject_event(f)) return false;
             if (on_event) on_event(f);
             significant.push_back(std::move(f));
         }
@@ -222,8 +224,10 @@ struct FakeBus final : BusDevice {
         json result = {{"status",status},{"value",std::move(value)},{"transport","pdo_fprd"},
                        {"position",read.position},{"address",read.address},{"sub",nullptr},{"size",read.size},
                        {"time_ns",time},{"queued_ns",read.queued_ns},{"deadline_ns",read.deadline_ns},
+                       {"raw_wkc",read.wkc ? json(*read.wkc) : json(nullptr)},
                        {"deadline_missed",time > read.deadline_ns},{"device_ns",read.receive_ns && read.send_ns ?
                         read.receive_ns-read.send_ns : 0},{"wait_ns",time >= read.queued_ns ? time-read.queued_ns : 0}};
+        if (read.reason) result["reason"]=read.reason;
         if (read.status == PdoEscStatus::error || read.status == PdoEscStatus::unknown) {
             auto evidence = esc_error("management",read.address,read.size,read.wkc.value_or(-1),time);
             if (!read.wkc) evidence["raw_wkc"] = nullptr;
@@ -1051,9 +1055,169 @@ const json& management_event(const Fixture& f, const char* field) {
     throw std::runtime_error("management event missing");
 }
 
+const json& attached_fault_event(const Fixture& f) {
+    for (auto i=f.port.significant.rbegin();i!=f.port.significant.rend();++i)
+        if (i->payload.at("name")=="diagnostic" && i->payload.at("details").contains("attached_fault_evidence"))
+            return i->payload;
+    throw std::runtime_error("critical attached fault event missing");
+}
+
 void approach_next_al_read(Fixture& f) {
     const auto due=management_event(f,"al").at("details").at("time_ns").get<uint64_t>()+100*ms;
     while (f.port.now+ms < due) f.tick();
+}
+
+struct LateAl {
+    Fixture f;
+    unsigned attempts = 0;
+    std::function<void(PdoEscRead&)> change;
+    LateAl() {
+        f.open();
+        f.hw.on_attached_read = [this](PdoEscRead& read) {
+            if (read.address != 0x0130) return;
+            ++attempts;
+            read.receive_ns = read.deadline_ns+attempts;
+            if (change) change(read);
+        };
+    }
+    void next() {
+        const auto start = attempts;
+        for (unsigned i=0; i<160 && attempts==start; ++i) f.tick();
+        expect(attempts==start+1,"expected scheduled AL read");
+    }
+    json counts() const { return f.engine.status().at("management_deferred_events"); }
+    json latest() const { return f.engine.status().at("management_status").at("state"); }
+    const json& event() const { return management_event(f,"al"); }
+    void reject_al() {
+        f.port.reject_event=[](const Frame& frame) {
+            return frame.payload.at("name")=="management" && frame.payload.at("details").at("field")=="al";
+        };
+    }
+};
+
+void test_deferred_management_window_and_transitions() {
+    LateAl model;
+    model.next();
+    const auto first=model.event();
+    const auto& raw=first.at("details");
+    expect(raw.at("deferred_summary").at(0).at("count")==1 && raw.at("raw_wkc")==1 &&
+           raw.at("value").is_null() && raw.at("raw_value").at(0)==8 &&
+           first.at("cycle_seq")==model.f.port.latest.cycle_seq,"first late read was hidden or marked valid");
+    model.next();
+    const auto second_cycle=model.f.port.latest.cycle_seq;
+    const auto second_time=model.latest().at("time_ns");
+    expect(model.event()==first && second_time>first.at("occurred_ns") && model.counts().at("pending")==1 &&
+           !model.latest().contains("deferred_summary"),"suppressed event also suppressed the real latest read");
+    for (unsigned i=0; i<520 && model.event()==first; ++i) model.f.tick();
+    const auto& interval=model.event();
+    const auto& range=interval.at("details").at("deferred_summary").at(0);
+    expect(range.at("count")==model.attempts-1 && range.at("count")>=3 &&
+           range.at("first_cycle_seq")==second_cycle && range.at("last_cycle_seq")==interval.at("cycle_seq") &&
+           range.at("first_occurred_ns")==second_time && range.at("last_occurred_ns")==interval.at("occurred_ns") &&
+           range.at("max_lateness_ns")==model.attempts && range.at("signature_changes")==0 &&
+           model.counts().at("reported")==model.attempts && model.counts().at("pending")==0,
+           "periodic summary lost actual cycles, counts, times or worst lateness");
+    model.next();
+    const auto before_error=model.f.port.latest.cycle_seq;
+    model.change=[](PdoEscRead& r) { r.status=PdoEscStatus::error; r.wkc=0; };
+    model.next();
+    const auto& error=model.event().at("details");
+    expect(error.at("status")=="error" && error.at("raw_wkc")==0 &&
+           error.at("deferred_summary").at(0).at("last_cycle_seq")==before_error &&
+           model.event().at("cycle_seq")==model.f.port.latest.cycle_seq && model.counts().at("pending")==0,
+           "error transition lost its identity or the earlier interval");
+    model.change={}; model.next(); model.next();
+    model.change=[](PdoEscRead& r) { r.receive_ns=r.send_ns+10; };
+    model.next();
+    expect(model.event().at("details").at("status")=="ok" &&
+           model.event().at("details").at("deferred_summary").at(0).at("count")==1 &&
+           model.event().at("details").at("freshness")=="fresh","recovery hid the preceding deferred interval");
+    model.next();
+    expect(!model.event().at("details").contains("deferred_summary") &&
+           model.event().at("cycle_seq")==model.f.port.latest.cycle_seq,"ordinary successful read was coalesced");
+}
+
+void test_deferred_management_refusals_and_boundaries() {
+    LateAl model;
+    const auto original=model.event();
+    model.reject_al();
+    int wkc=1; const char* reason="model_no_room";
+    model.change=[&](PdoEscRead& r) { r.status=PdoEscStatus::deferred; r.wkc=wkc; r.reason=reason; };
+    model.next(); model.next();
+    reason="model_changed_reason"; model.next();
+    wkc=0; model.next();
+    expect(model.event()==original && model.counts().at("observed")==4 && model.counts().at("pending")==4 &&
+           model.counts().at("reported")==0 && model.counts().at("coalesced")==1 &&
+           model.f.engine.status().at("lost_events")==3,"first result, reason or WKC transition did not try the queue");
+    model.f.port.reject_event={};
+    wkc=2; model.next();
+    const auto& mixed=model.event().at("details").at("deferred_summary").at(0);
+    expect(mixed.at("count")==5 && mixed.at("signature_changes")==3 && mixed.at("raw_wkc")==2 &&
+           model.counts().at("pending")==0 && model.f.engine.status().at("lost_events")==3,
+           "queue recovery lost deferred receipts or erased the original queue refusals");
+    model.next();
+    ++model.f.port.urgent;
+    model.f.tick();
+    expect(model.f.port.urgent_ack==model.f.port.urgent && model.f.port.latest.safety==SampleReceipt::acknowledged &&
+           model.f.hw.drives.back()==0,"pending ordinary report delayed emergency zero");
+    const auto epoch=model.f.port.scope.connection_epoch;
+    model.f.send(model.f.make("disconnect")); model.f.send(model.f.make("scan",{{"interface","adapter"}}));
+    expect(model.f.port.scope.connection_epoch!=epoch && model.event().at("connection_epoch")==epoch &&
+           model.counts().at("reported")==6 && model.counts().at("unreported_at_rotation")==0,
+           "scope rotation dropped pending rows or relabeled old cycles with the new epoch");
+
+    LateAl retired;
+    const auto old=retired.f.port.scope.connection_epoch;
+    retired.reject_al(); retired.next(); retired.next();
+    retired.f.send(retired.f.make("disconnect")); retired.f.send(retired.f.make("scan",{{"interface","adapter"}}));
+    const auto totals=retired.counts();
+    expect(totals.at("unreported_at_rotation")==2 && totals.at("pending")==0 &&
+           totals.at("last_unreported_epoch").at("connection_epoch")==old &&
+           totals.at("last_unreported_epoch").at("fields").at(0).at("count")==2,
+           "persistent rejection during rotation erased or retagged evidence");
+
+    LateAl stopping;
+    stopping.next(); stopping.next(); stopping.reject_al();
+    stopping.f.engine.shutdown("requested");
+    const auto cleanup=stopping.f.engine.shutdown_record();
+    expect(cleanup.at("zero_acknowledged")==true && cleanup.at("lost_events")==1 &&
+           cleanup.at("management_deferred_events").at("pending")==1 &&
+           cleanup.at("unreported_deferred").at("connection_epoch")==stopping.f.port.scope.connection_epoch &&
+           cleanup.at("unreported_deferred").at("fields").at(0).at("last_cycle_seq")==stopping.f.port.latest.cycle_seq,
+           "shutdown under queue pressure lost its unresolved interval or zero receipt");
+}
+
+void test_deferred_management_late_hazard() {
+    for (const bool reject : {false,true}) {
+        LateAl model; model.next(); model.next();
+        const auto pending_cycle=model.f.port.latest.cycle_seq;
+        model.f.port.reject_event=[reject](const Frame& frame) { return reject && frame.payload.at("name")=="management"; };
+        model.f.port.on_event=[&](const Frame& frame) {
+            if (frame.payload.at("details").contains("attached_fault_evidence"))
+                expect(!model.f.hw.closes.empty() && model.f.hw.drives.back()==-0.5,"published AL evidence before protection");
+        };
+        model.change=[](PdoEscRead& r) { r.bytes[0]=4; };
+        model.next();
+        const auto& sample=model.f.port.latest;
+        const auto& event=attached_fault_event(model.f);
+        const auto& evidence=event.at("details").at("attached_fault_evidence");
+        expect(model.f.engine.status().at("connection")=="FAULT" && sample.wkc==3 &&
+               sample.output==SampleReceipt::acknowledged && sample.safety==SampleReceipt::acknowledged &&
+               event.at("cycle_seq")==sample.cycle_seq && event.at("occurred_ns")==evidence.at("return_ns") &&
+               event.at("details").at("wkc")==3 && evidence.at("raw_wkc")==1 && evidence.at("raw_value").at(0)==4 &&
+               evidence.at("address")==0x0130 && evidence.at("send_ns")==sample.send_ns &&
+               evidence.at("return_after_deadline")==true && evidence.at("return_lateness_ns")==model.attempts &&
+               model.counts().at("observed")==2,"critical late AL evidence lost bytes, timing, cycle or separate PDO receipts");
+        if (reject) {
+            expect(model.event().at("cycle_seq")<pending_cycle && model.counts().at("pending")==1 &&
+                   model.f.engine.status().at("lost_events")==1,"ordinary refusal counted the hazard as a repeated read");
+        } else {
+            const auto& raw=model.event().at("details");
+            expect(raw.at("status")=="deferred" && raw.at("raw_value").at(0)==4 &&
+                   raw.at("deferred_summary").at(0).at("last_cycle_seq")==pending_cycle,
+                   "ordinary late AL read lost its raw result or included the hazard in the earlier interval");
+        }
+    }
 }
 
 void test_attached_management_freshness() {
@@ -1187,6 +1351,7 @@ void test_attached_management_protection() {
            "trusted attached watchdog change did not force zero and lock out reconnect");
 
     Fixture late;
+    late.port.reject_event=[](const Frame& frame) { return frame.payload.at("name")=="management"; };
     late.hw.on_attached_read=[](PdoEscRead& read) {
         if (read.address==0x0814) {
             read.receive_ns=read.deadline_ns+1;
@@ -1201,14 +1366,20 @@ void test_attached_management_protection() {
     late.send(late.make("connect",{{"interface","adapter"}}));
     late.tick(30);
     const auto& late_sample=late.port.latest;
-    const auto& evidence=management_event(late,"sm2_control").at("details");
+    const auto evidence=late.engine.status().at("management_status").at("diagnostic");
+    const auto& fault=attached_fault_event(late);
+    const auto& raw=fault.at("details").at("attached_fault_evidence");
     expect(late.port.urgent==0 && late.engine.status().at("connection")=="FAULT" &&
            late.engine.status().at("recovery_intent")=="watchdog_changed" &&
            late.engine.status().at("desired_connected")==false && late.hw.drives.back()==0 &&
            late_sample.wkc==3 && late_sample.output==SampleReceipt::acknowledged &&
            late_sample.safety==SampleReceipt::acknowledged && evidence.at("status")=="deferred" &&
            evidence.at("watchdog_readback").at("state")=="unknown" &&
-           evidence.at("verified_watchdog_timeout_ns")==0 && evidence.at("raw_value").at(0)==0,
+           evidence.at("verified_watchdog_timeout_ns")==0 && evidence.at("raw_value").at(0)==0 &&
+           fault.at("cycle_seq")==late_sample.cycle_seq && fault.at("occurred_ns")==raw.at("return_ns") &&
+           raw.at("raw_wkc")==1 && raw.at("watchdog_timeout_ns")==0 && raw.at("address")==0x0814 &&
+           raw.at("raw_value").at(0)==0 && raw.at("send_ns")==late_sample.send_ns &&
+           raw.at("return_after_deadline")==true && raw.at("return_lateness_ns")==1,
            "credible late watchdog failure was suppressed by stale management presentation or changed ordinary WKC");
 }
 
@@ -1270,7 +1441,8 @@ void test_attached_management_obeys_pdo_and_urgent_boundaries() {
            watchdog.engine.status().at("connection")=="FAULT" &&
            watchdog.engine.status().at("recovery_intent")=="watchdog_changed" &&
            watchdog.engine.status().at("desired_connected")==false && watchdog.hw.drives.back()==0 &&
-           watchdog.port.significant.back().payload.at("details").at("attached_fault_evidence").at("watchdog_timeout_ns")==0,
+           attached_fault_event(watchdog).at("details").at("attached_fault_evidence").at("watchdog_timeout_ns")==0 &&
+           attached_fault_event(watchdog).at("details").at("attached_fault_evidence").at("priority_at_read")==true,
            "urgent zero discarded a trusted disabled watchdog or allowed automatic reconnect");
 
     for (const bool parent_exit : {false,true}) {
@@ -1487,6 +1659,8 @@ int main(int argc, char* argv[]) {
         test_setup_access_evidence(); test_identity_rejection_does_not_reconnect(false);
         test_identity_rejection_does_not_reconnect(true); test_attached_management_freshness();
         test_attached_watchdog_round_expires();
+        test_deferred_management_window_and_transitions(); test_deferred_management_refusals_and_boundaries();
+        test_deferred_management_late_hazard();
         test_attached_management_protection(); test_attached_management_obeys_pdo_and_urgent_boundaries();
         test_runtime_access_evidence();
         test_fault_snapshot_order_and_receipts(); test_fault_snapshot_limits();
