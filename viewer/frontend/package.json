@@ -1,0 +1,31 @@
+{
+  "name": "ethercat-viewer-ui",
+  "version": "0.4.0-dev.5",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.15.0 <25"
+  },
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "vue-tsc --noEmit && vite build",
+    "typecheck": "vue-tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "vue": "3.5.47",
+    "pinia": "3.0.4",
+    "element-plus": "2.14.9",
+    "uplot": "1.6.32"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "6.1.1",
+    "@types/node": "24.19.4",
+    "@vue/test-utils": "2.6.0",
+    "happy-dom": "21.0.4",
+    "typescript": "5.9.3",
+    "vite": "8.4.1",
+    "vitest": "5.1.2",
+    "vue-tsc": "3.3.14"
+  }
+}

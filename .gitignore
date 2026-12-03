@@ -12,3 +12,9 @@ recordings/
 # Windows 单文件构建目录和发布文件
 /build/
 /dist/
+
+# Vue 前端依赖和开发缓存；生产静态产物统一进入根目录 build/
+/viewer/frontend/node_modules/
+/viewer/frontend/.vite/
+/viewer/frontend/coverage/
+*.tsbuildinfo

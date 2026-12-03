@@ -1,0 +1,24 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "useDefineForClassFields": true,
+    "module": "ESNext",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "skipLibCheck": true,
+    "types": ["vite/client", "element-plus/global", "node"],
+    "moduleResolution": "Bundler",
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "verbatimModuleSyntax": true,
+    "noEmit": true,
+    "strict": true
+    ,"paths": {
+      "vue": ["./node_modules/vue"],
+      "pinia": ["./node_modules/pinia"],
+      "vitest": ["./node_modules/vitest"],
+      "@vue/test-utils": ["./node_modules/@vue/test-utils"]
+    }
+  },
+  "include": ["src/**/*.ts", "src/**/*.vue", "vite.config.ts", "vitest.config.ts", "../../tests/frontend/**/*.ts"]
+}

@@ -2,7 +2,9 @@
 
 在 Windows 上连接 Beckhoff EK1100、EL3104、EL4134、EL5152 和 EL3202，支持多网卡独立总线、多组耦合器、电压、温度和编码器模块、波形发生器、通信诊断，以及中瑞采集卡 TCP 协议桥接。仪表盘运行在本机浏览器中。
 
-当前开发分支由 Python 管理服务配合每总线独立的 C++/SOEM 通信进程运行。原生接入进度、实测范围和待验收项统一见 [第 08 篇](docs/08-原生通信内核与性能对比.md)；GitHub 已发布版本与开发分支的能力以各自发行说明为准。
+当前源码由 Python 管理服务、每总线独立的 C++/SOEM 通信进程和 Vue 管理界面组成。原生内核的实测范围与限制见 [第 08 篇](docs/08-原生通信内核与性能对比.md)；本台架的 1 ms 验收未通过。GitHub 已发布版本的能力以其发行说明为准。
+
+以下配图保留自 v0.3.0，用于介绍设备与页面功能；当前 Vue 界面的整页截图尚待补充。新版的操作和验收范围见 [第 02 篇](docs/02-实机接线与仪表盘操作.md)及 [第 05 篇](docs/05-现场现状与验收记录.md#十五2026-12-03-vue-迁移与-dev5-交付验收)。
 
 ![多耦合器拓扑与总线选择](docs/images/ethercat-topology.png)
 
@@ -14,11 +16,11 @@
 
 ## 一、下载 EXE 启动
 
-从 [GitHub Releases](https://github.com/llbk-kevin/EtherCAT-Viewer/releases/latest) 下载 Windows x64 单文件 EXE。双击运行，控制台提示服务就绪后自动打开 [仪表盘](http://127.0.0.1:8765/)。运行已打包 EXE 无需安装 Git、Python 或 MSVC 编译工具。连接实机要先安装 [Npcap](https://npcap.com/#download)，勾选 **Install Npcap in WinPcap API-compatible Mode**。
+从 [GitHub Releases](https://github.com/llbk-kevin/EtherCAT-Viewer/releases/latest) 下载 Windows x64 单文件 EXE。双击运行，控制台提示服务就绪后按启动设置打开 [仪表盘](http://127.0.0.1:8765/)。运行已打包 EXE 无需安装 Git、Python、Node.js 或编译工具。连接实机要先安装 [Npcap](https://npcap.com/#download)，勾选 **Install Npcap in WinPcap API-compatible Mode**。
 
 ## 二、从源码启动
 
-安装 [Git for Windows](https://git-scm.com/download/win)、[Python 3.12 x64](https://www.python.org/downloads/windows/) 和 [第 01 篇列出的固定原生构建工具链](docs/01-安装与首次启动.md)。确保 `python.exe` 在 PATH 中；访问受限副本时按 Git Credential Manager 提示登录。
+安装 [Git for Windows](https://git-scm.com/download/win)、[Python 3.12 x64](https://www.python.org/downloads/windows/) 和 [第 01 篇列出的固定原生及 Node.js 构建工具链](docs/01-安装与首次启动.md)。确保 `python.exe` 在 PATH 中；访问受限副本时按 Git Credential Manager 提示登录。
 
 ```powershell
 git clone https://github.com/llbk-kevin/EtherCAT-Viewer.git
@@ -27,7 +29,7 @@ python viewer/native/build.py --test
 .\start-viewer.cmd
 ```
 
-先构建原生通信进程，再启动管理服务；启动脚本会创建 Python 环境并安装管理服务依赖，不替代原生构建。更新原生代码后需重新构建。
+先构建原生通信进程，再启动管理服务。启动脚本会创建 Python 环境、核对前端源码与资源哈希，并在首次运行或前端变更后按锁定依赖构建 Vue 页面；已有资源一致时可离线复用。更新原生代码后仍需重新构建内核。
 
 ## 三、连接 EtherCAT 实机
 
