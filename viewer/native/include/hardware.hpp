@@ -3,6 +3,7 @@
 #include "json.hpp"
 #include "module_codec.hpp"
 #include "soem_pdo_trace.h"
+#include <array>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -17,7 +18,7 @@ struct CycleData {
     int wkc = -1, expected_wkc = 0;
     uint64_t send_ns = 0, receive_ns = 0;
     int64_t dc_time_ns = 0;
-    bool zero_ack = false, dc_enabled = false;
+    bool zero_ack = false, dc_enabled = false, dc_present = false;
     std::vector<AnalogSample> ai;
     std::vector<TypedSample> typed;
 };
@@ -27,6 +28,20 @@ struct CycleData {
 struct ExchangeEvidence {
     uint64_t send_ns = 0, receive_ns = 0;
     std::optional<int> wkc;
+};
+
+enum class PdoEscStatus { not_attempted, deferred, unknown, error, ok };
+struct PdoEscRead {
+    int position=0, address=0, size=0;
+    uint64_t queued_ns=0, deadline_ns=0, attempt_ns=0, send_ns=0, receive_ns=0;
+    PdoEscStatus status=PdoEscStatus::not_attempted;
+    std::optional<int> wkc;
+    std::array<uint8_t,16> bytes{};
+    std::optional<uint64_t> verified_watchdog_timeout_ns;
+    const char* reason=nullptr;
+    uint16_t station_address=0;
+    std::optional<uint16_t> captured, declared;
+    std::optional<uint32_t> caplen, wirelen;
 };
 
 enum class IdentityVerificationFailure { unreadable, changed };
@@ -46,7 +61,9 @@ public:
     virtual json scan() = 0;
     virtual void configure(const json&, const std::vector<double>&, const std::vector<double>&) = 0;
     virtual const CycleData& exchange(const std::vector<double>& drive, TraceExchange* trace = nullptr,
-                                      soem_pdo_trace_t* soem_trace = nullptr) = 0;
+                                      soem_pdo_trace_t* soem_trace = nullptr, PdoEscRead* attached = nullptr) = 0;
+    // Complete a previously selected read using only its ordinary PDO record.
+    virtual json attached_management_result(const PdoEscRead& attached) = 0;
     // On the owner thread, collect immediately after an exception and before
     // any subsequent exchange, including protection or close.
     virtual ExchangeEvidence failed_exchange() const noexcept { return {}; }
@@ -75,7 +92,8 @@ public:
     void configure(const json& bus_config, const std::vector<double>& zero_drive,
                    const std::vector<double>& bus_failure_drive) override;
     const CycleData& exchange(const std::vector<double>& drive, TraceExchange* trace = nullptr,
-                              soem_pdo_trace_t* soem_trace = nullptr) override;
+                              soem_pdo_trace_t* soem_trace = nullptr, PdoEscRead* attached = nullptr) override;
+    json attached_management_result(const PdoEscRead& attached) override;
     ExchangeEvidence failed_exchange() const noexcept override;
     void set_timing(uint64_t period_ns, int receive_timeout_us) override;
     void request_counter(const std::string& channel_id, int64_t value) override;

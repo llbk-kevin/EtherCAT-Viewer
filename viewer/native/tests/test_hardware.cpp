@@ -199,6 +199,8 @@ struct SimBus {
     int wkc = 2, reads = 0, receives = 0, expected_receive_us = 420, ao_count = 1;
     bool fail_watchdog_read = false;
     bool reject_send = false, fail_receive = false;
+    int esc_wkc=1;
+    bool invalid_esc=false, dc_observed=false;
     uint16_t state = EC_STATE_INIT;
     uint32_t product = 0x10263052, revision = 0x03fd0000;
     uint16_t watchdog_ticks = 0, second_watchdog_ticks = 0, port_links = 0;
@@ -212,6 +214,7 @@ struct SimBus {
     std::vector<ec_errort> map_errors;
     int map_calls = 0, map_output_bytes = 8, map_output_bits = 64, map_output_offset = 0;
     std::optional<int> map_image_bytes;
+    bool map_segment_overflow=false, map_excess_frames=false;
     bool last_config_read = false;
     std::array<int16_t,4> last_frame{};
 } sim;
@@ -268,7 +271,7 @@ int ecx_writestate(ecx_contextt* ctx,uint16) {
 }
 uint16 ecx_statecheck(ecx_contextt*,uint16,uint16,int) { return sim.state; }
 int ecx_FPRD(ecx_portt* port,uint16 pos,uint16 addr,uint16 size,void* data,int) {
-    expect(!port->pdo_trace,"fixed register read inherited ordinary PDO tracing");
+    expect(!port->pdo_trace && !port->pdo_esc_read,"fixed register read inherited an ordinary PDO attachment");
     ++sim.reads;
     if (const auto reply = sim.read_wkc.find({pos,addr}); reply != sim.read_wkc.end())
         return reply->second;
@@ -349,12 +352,27 @@ int ecx_config_map_group(ecx_contextt* ctx,void* map,uint8) {
     }
     ctx->grouplist[0].outputsWKC = uint16_t(sim.ao_count);
     ctx->grouplist[0].Obytes = sim.map_output_bytes*sim.ao_count;
+    ctx->grouplist[0].outputs=static_cast<uint8_t*>(map);
+    ctx->grouplist[0].nsegments=sim.map_excess_frames ? EC_MAXBUF+1 : 1;
+    ctx->grouplist[0].IOsegment[ctx->grouplist[0].nsegments-1]=ctx->grouplist[0].Obytes;
+    if (sim.map_excess_frames) {
+        ctx->grouplist[0].Obytes=EC_MAXBUF+1;
+        std::fill_n(ctx->grouplist[0].IOsegment,EC_MAXBUF+1,1);
+    }
+    if (sim.map_segment_overflow) {
+        ctx->port->pdo_map_segment_overflow=1;
+        return 0;
+    }
     return sim.map_image_bytes.value_or(ctx->grouplist[0].Obytes);
 }
 boolean ecx_configdc(ecx_contextt*) { return TRUE; }
 void ecx_dcsync01(ecx_contextt*,uint16,boolean,uint32,uint32,int32) {}
 void ecx_dcsync0(ecx_contextt*,uint16,boolean,uint32,int32) {}
 int ecx_send_processdata(ecx_contextt* ctx) {
+    if (auto* read=ctx->port->pdo_esc_read) {
+        read->state=ECV_ESC_APPENDED;
+        LARGE_INTEGER stamp{}; QueryPerformanceCounter(&stamp); read->send_qpc=stamp.QuadPart;
+    }
     if (auto* raw=ctx->port->pdo_trace) {
         raw->flags|=SOEM_PDO_TRACE_ACTIVE;
         ++raw->tx_count;
@@ -367,6 +385,16 @@ int ecx_send_processdata(ecx_contextt* ctx) {
 int ecx_receive_processdata(ecx_contextt* ctx,int timeout) {
     if (auto* raw=ctx->port->pdo_trace) ++raw->rx_zero;
     if (sim.fail_receive) throw std::runtime_error("test receive fault");
+    ctx->port->pdo_dc_valid=sim.dc_observed;
+    if (auto* read=ctx->port->pdo_esc_read) {
+        if (sim.wkc!=EC_NOFRAME) {
+            LARGE_INTEGER stamp{}; QueryPerformanceCounter(&stamp); read->receive_qpc=stamp.QuadPart;
+            read->state=sim.invalid_esc ? ECV_ESC_INVALID : ECV_ESC_RECEIVED;
+            read->wkc=static_cast<uint16_t>(sim.esc_wkc);
+            if (read->address==0x0420) std::memcpy(read->data,&sim.watchdog_ticks,2);
+            else read->data[0]=8;
+        }
+    }
     expect(timeout == sim.expected_receive_us,"lost configured receive timeout");
     ++sim.receives;
     return sim.wkc;
@@ -465,6 +493,53 @@ void hardware_tests() {
     expect(hw.close() && ordinary.tx_count==1 && partial.tx_count==1 && send_only.tx_count==1 &&
            sim.last_frame[0] == dac_raw(-.5) && sim.last_frame[1] == 0 &&
            sim.state == EC_STATE_INIT && !sim.opened, "physical-zero exit sequence");
+}
+
+void attached_hardware_tests() {
+    sim={};
+    Hardware bus(adapter);
+    const std::vector<double> zeros{-.5,0,0,0}, substitute{-.5,0,1.5,0};
+    bus.configure(config_for(bus.scan()),zeros,substitute);
+    const int base_reads=sim.reads;
+    auto request=[](int address,int size) {
+        PdoEscRead r; r.position=2; r.address=address; r.size=size;
+        r.queued_ns=monotonic_ns(); r.deadline_ns=r.queued_ns+1'000'000'000; return r;
+    };
+    auto wd=request(0x0420,2);
+    sim.wkc=1; sim.dc_observed=true;
+    const auto& first=bus.exchange(zeros,nullptr,nullptr,&wd);
+    expect(first.wkc==1 && !first.zero_ack && first.dc_present && wd.wkc==1 && wd.status==PdoEscStatus::ok &&
+           wd.receive_ns>=wd.send_ns && wd.send_ns>0 && wd.verified_watchdog_timeout_ns==600'000'000 &&
+           !sim.port->pdo_esc_read,"independent attached watchdog reply or ordinary PDO receipt was lost");
+    expect(bus.attached_management_result(wd).at("status")=="ok" && sim.reads==base_reads,
+           "attached management formatting issued another device access");
+    sim.wkc=2; sim.esc_wkc=0; sim.dc_observed=false;
+    auto al=request(0x0130,6);
+    const auto& second=bus.exchange(zeros,nullptr,nullptr,&al);
+    expect(second.wkc==2 && second.zero_ack && !second.dc_present && !second.dc_time_ns &&
+           al.wkc==0 && al.status==PdoEscStatus::error && bus.attached_management_result(al).at("value").is_null(),
+           "bad attached WKC corrupted ordinary output confirmation or reused old DC/data");
+    sim.invalid_esc=true; sim.esc_wkc=1;
+    bus.exchange(zeros,nullptr,nullptr,&al);
+    expect(al.status==PdoEscStatus::unknown && !al.wkc && !sim.port->pdo_esc_read,
+           "malformed attached read inherited an earlier receipt");
+    sim.invalid_esc=false; sim.fail_receive=true;
+    rejects([&]{bus.exchange(zeros,nullptr,nullptr,&al);});
+    expect(al.status==PdoEscStatus::unknown && !al.wkc && !al.receive_ns && !sim.port->pdo_esc_read,
+           "throwing receive left an attached pointer or a fictitious reply");
+    sim.fail_receive=false; sim.watchdog_ticks=0;
+    bus.exchange(zeros,nullptr,nullptr,&wd);
+    expect(wd.status==PdoEscStatus::ok && wd.verified_watchdog_timeout_ns==0,"raw unsafe watchdog not retained");
+    wd.deadline_ns=wd.send_ns; // Delayed management consumer; do not refresh a stale part.
+    auto late=bus.attached_management_result(wd);
+    expect(late.at("deadline_missed")==true && late.at("value")==json::array({0,0}) &&
+           bus.describe().at("watchdog_readback").at("state")=="unknown",
+           "stale readback refreshed the watchdog cache or erased the unsafe raw evidence");
+    bus.exchange(zeros,nullptr,nullptr,&wd);
+    expect(wd.status==PdoEscStatus::deferred && !wd.wkc && !wd.verified_watchdog_timeout_ns &&
+           bus.attached_management_result(wd).at("status")=="deferred" && sim.reads==base_reads,
+           "expired job attached, claimed an ACK or issued a separate FPRD");
+    expect(bus.close() && !sim.port->pdo_esc_read,"close retained an ordinary attachment");
 }
 
 void watchdog_tests() {
@@ -815,6 +890,30 @@ void final_pdo_identity_verification_tests() {
 
 void process_image_evidence_tests() {
     const std::vector<double> zeros{-.5,0,0,0}, substitute{-.5,0,1.5,0};
+    for (bool coupler_only : {false,true}) {
+        sim={}; sim.ao_count=coupler_only ? 0 : 1; sim.map_image_bytes=0;
+        Hardware bus(adapter);
+        const auto config=config_for(bus.scan());
+        const std::vector<double> empty;
+        rejects([&]{bus.configure(config,coupler_only ? empty : zeros,coupler_only ? empty : substitute);});
+        const auto report=bus.take_setup_access_errors().at(0);
+        expect(report.at("reason")==(coupler_only ? "no_cyclic_process_data" : "group_size_invalid") &&
+               report.at("mapped_image_bytes")==0 && !sim.opened && !sim.request_op && !sim.receives,
+               "failed zero-byte map confused with a verified topology without cyclic data");
+    }
+    for (bool table_full : {false,true}) {
+        sim={};
+        Hardware bus(adapter);
+        const auto config=config_for(bus.scan());
+        sim.map_segment_overflow=table_full; sim.map_excess_frames=!table_full;
+        rejects([&]{bus.configure(config,zeros,substitute);});
+        const auto report=bus.take_setup_access_errors().at(0);
+        expect(!sim.opened && !sim.request_op && !sim.receives &&
+               report.at("reason")== (table_full ? "segment_table_full" : "pdo_slot_capacity") &&
+               (table_full ? report.at("mapped_image_bytes")==0 && report.at("segment_capacity")==EC_MAXIOSEGMENTS :
+                report.at("required_pdo_frames")==EC_MAXBUF+1 && report.at("pdo_slot_capacity")==EC_MAXBUF),
+               "unrepresentable mapping entered OP, sent PDOs or lost the exact capacity failure");
+    }
     sim = {};
     {
         bool inserted_before_map = false;
@@ -890,7 +989,7 @@ void process_image_evidence_tests() {
 }
 
 int main() {
-    try { codec_tests(); hardware_tests(); watchdog_tests(); esc_access_evidence_tests(); sdo_access_evidence_tests();
+    try { codec_tests(); hardware_tests(); attached_hardware_tests(); watchdog_tests(); esc_access_evidence_tests(); sdo_access_evidence_tests();
           identity_verification_tests(); final_pdo_identity_verification_tests(); process_image_evidence_tests(); }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
     return 0;

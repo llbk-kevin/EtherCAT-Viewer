@@ -42,8 +42,9 @@ public:
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
 
-    // Complete due protection, at most one PDO, one command and one budgeted
-    // management access. Returns the next wake time, or zero after cleanup.
+    // Complete due protection, at most one scheduled PDO, one command, and
+    // one management item. An ESC read can travel with the scheduled PDO.
+    // Returns the next wake time, or zero after cleanup.
     uint64_t step(TraceStep* trace = nullptr, soem_pdo_trace_t* soem_trace = nullptr);
     bool is_pdo_deadline(uint64_t wake_ns) const;
     bool wait_priority_requested(uint64_t now_ns) const;

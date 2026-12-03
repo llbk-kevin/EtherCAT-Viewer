@@ -113,6 +113,10 @@ struct DeviceTrace {
     bool* device_destroyed = nullptr;
     std::optional<int> al_read_wkc;
     std::function<void(json&)> on_management_read;
+    std::function<void(PdoEscRead&)> on_attached_read;
+    std::function<void(json&)> on_attached_result;
+    std::vector<PdoEscRead> attached_reads;
+    unsigned standalone_esc_reads = 0;
     uint64_t last_send = 0;
 };
 
@@ -142,7 +146,7 @@ struct FakeBus final : BusDevice {
         return result;
     }
     const CycleData& exchange(const std::vector<double>& drive, TraceExchange* times=nullptr,
-                              soem_pdo_trace_t* raw=nullptr) override {
+                              soem_pdo_trace_t* raw=nullptr, PdoEscRead* read=nullptr) override {
         failed={};
         trace.drives.push_back(drive.at(0)); int wkc = 3;
         if (!trace.replies.empty()) { wkc = trace.replies.front(); trace.replies.pop_front(); }
@@ -168,6 +172,23 @@ struct FakeBus final : BusDevice {
             throw std::runtime_error("model failed after send");
         }
         cycle.receive_ns = cycle.send_ns+10; cycle.wkc = wkc;
+        if (read) {
+            read->attempt_ns = read->send_ns = cycle.send_ns;
+            read->receive_ns = cycle.receive_ns;
+            if (wkc < 0) {
+                read->status = PdoEscStatus::unknown;
+            } else {
+                read->wkc = read->address == 0x0130 ? trace.al_read_wkc.value_or(1) : 1;
+                read->status = read->wkc == 1 ? PdoEscStatus::ok : PdoEscStatus::error;
+                if (read->status == PdoEscStatus::ok) read->bytes = esc_values(read->address);
+            }
+            if (trace.on_attached_read) trace.on_attached_read(*read);
+            if (read->receive_ns > cycle.receive_ns) {
+                cycle.receive_ns = read->receive_ns;
+                port.now = std::max(port.now,read->receive_ns);
+            }
+            trace.attached_reads.push_back(*read);
+        }
         if (trace.counter_pending && wkc == 3) ++trace.counter_cycles;
         return cycle;
     }
@@ -185,14 +206,39 @@ struct FakeBus final : BusDevice {
             {"min_timeout_ns",uint64_t(600*ms)},{"modules",json::array({json{{"state","enabled"},{"position",1},
             {"timeout_ns",600*ms}}})}}}};
     }
+    std::array<uint8_t,16> esc_values(int address) const {
+        if (address == 0x0130) return {uint8_t(trace.esc_nonop ? 4 : 8)};
+        if (address == 0x0814) return {0x44};
+        if (address == 0x0400) return {0xc2,0x09}; // (2498+2)*40ns = 100 us
+        if (address == 0x0420) return {0x70,0x17}; // 6000 ticks = 600 ms
+        return {};
+    }
+    json attached_management_result(const PdoEscRead& read) override {
+        const char* status = read.status == PdoEscStatus::ok ? "ok" :
+            read.status == PdoEscStatus::deferred || read.status == PdoEscStatus::not_attempted ? "deferred" : "error";
+        const auto time = read.receive_ns ? read.receive_ns : port.now;
+        json value = read.status == PdoEscStatus::ok ?
+            json(std::vector<int>(read.bytes.begin(),read.bytes.begin()+read.size)) : json(nullptr);
+        json result = {{"status",status},{"value",std::move(value)},{"transport","pdo_fprd"},
+                       {"position",read.position},{"address",read.address},{"sub",nullptr},{"size",read.size},
+                       {"time_ns",time},{"queued_ns",read.queued_ns},{"deadline_ns",read.deadline_ns},
+                       {"deadline_missed",time > read.deadline_ns},{"device_ns",read.receive_ns && read.send_ns ?
+                        read.receive_ns-read.send_ns : 0},{"wait_ns",time >= read.queued_ns ? time-read.queued_ns : 0}};
+        if (read.status == PdoEscStatus::error || read.status == PdoEscStatus::unknown) {
+            auto evidence = esc_error("management",read.address,read.size,read.wkc.value_or(-1),time);
+            if (!read.wkc) evidence["raw_wkc"] = nullptr;
+            result["access_errors"] = json::array({std::move(evidence)});
+            result["error"] = "model ESC read failure";
+        }
+        if (trace.on_attached_result) trace.on_attached_result(result);
+        return result;
+    }
     json management_read(int position,int addr,int sub,int size,uint64_t queued,uint64_t deadline,bool maintenance) override {
         ++trace.parameter_reads;
+        if (sub < 0) ++trace.standalone_esc_reads;
         bool deferred = sub>=0 && trace.needs_window && !maintenance;
-        json value = sub<0 ? json(std::vector<int>(size,0)) : json(0);
-        if (addr == 0x130) value[0] = trace.esc_nonop ? 4 : 8;
-        if (addr == 0x814) value[0]=0x44;
-        if (addr == 0x400) value={0xc2,0x09}; // (2498+2)*40ns = 100 us
-        if (addr == 0x420) value={0x70,0x17}; // 6000 ticks = 600 ms
+        const auto bytes = esc_values(addr);
+        json value = sub<0 ? json(std::vector<int>(bytes.begin(),bytes.begin()+size)) : json(0);
         json result = {{"status",deferred ? "needs_maintenance" : "ok"},{"value",deferred ? json(nullptr) : value},
                 {"time_ns",port.now},{"size",size},{"sub",sub<0 ? json(nullptr) : json(sub)},{"position",position},
                 {"address",addr},{"queued_ns",queued},{"deadline_ns",deadline},{"device_ns",0},{"wait_ns",0}};
@@ -998,6 +1044,255 @@ void test_identity_rejection_does_not_reconnect(bool final_readback) {
     }
 }
 
+const json& management_event(const Fixture& f, const char* field) {
+    for (auto i=f.port.significant.rbegin();i!=f.port.significant.rend();++i)
+        if (i->payload.at("name")=="management" && i->payload.at("details").at("field")==field)
+            return i->payload;
+    throw std::runtime_error("management event missing");
+}
+
+void approach_next_al_read(Fixture& f) {
+    const auto due=management_event(f,"al").at("details").at("time_ns").get<uint64_t>()+100*ms;
+    while (f.port.now+ms < due) f.tick();
+}
+
+void test_attached_management_freshness() {
+    Fixture f; f.open();
+    const auto first=management_event(f,"al");
+    const auto success=first.at("details").at("last_success_ns");
+    expect(f.hw.standalone_esc_reads==0 && first.at("details").at("transport")=="pdo_fprd" &&
+           first.at("details").at("freshness")=="fresh" && first.at("details").at("read_round").get<unsigned>()>0,
+           "ordinary ESC polling used a separate hardware exchange or lost its observation identity");
+    std::vector<json> watchdog_parts;
+    for (const auto& frame : f.port.significant) {
+        const auto& event=frame.payload;
+        if (event.at("name")=="management" && event.at("details").at("field")=="watchdog_ms")
+            watchdog_parts.push_back(event.at("details"));
+    }
+    expect(watchdog_parts.size()==2 && watchdog_parts[0].at("status")=="partial" &&
+           watchdog_parts[0].at("values").is_null() && watchdog_parts[0].at("part_index")==0 &&
+           watchdog_parts[1].at("status")=="ok" && watchdog_parts[1].at("values").size()==2 &&
+           watchdog_parts[1].at("part_index")==1 &&
+           watchdog_parts[0].at("read_round")==watchdog_parts[1].at("read_round"),
+           "composite watchdog polling changed ordering or published an incomplete result as fresh");
+
+    f.hw.on_attached_read=[](PdoEscRead& read) {
+        if (read.address==0x0130) {
+            read.status=PdoEscStatus::deferred;
+            read.wkc.reset();
+            read.send_ns=read.receive_ns=0;
+        }
+    };
+    f.tick(110);
+    auto event=management_event(f,"al");
+    auto details=event.at("details");
+    expect(event.at("connection_epoch")==first.at("connection_epoch") &&
+           event.at("cycle_seq").get<uint64_t>()>first.at("cycle_seq").get<uint64_t>() &&
+           details.at("status")=="deferred" && details.at("freshness")=="stale" &&
+           details.at("raw_value").is_null() && details.at("last_success_ns")==success &&
+           f.hw.standalone_esc_reads==0 && f.engine.status().at("connection")=="OP",
+           "no-room read advanced freshness, left its scope, retried standalone or disturbed ordinary PDO");
+
+    f.hw.on_attached_read=[](PdoEscRead& read) {
+        if (read.address==0x0130) read.receive_ns=read.deadline_ns+1;
+    };
+    f.tick(110);
+    details=management_event(f,"al").at("details");
+    expect(details.at("status")=="deferred" && details.at("deadline_missed")==true &&
+           details.at("raw_value").at(0)==8 && details.at("value").is_null() &&
+           details.at("last_success_ns")==success && f.engine.status().at("connection")=="OP",
+           "late ESC receipt became fresh, lost raw evidence or changed PDO validity");
+    f.hw.on_attached_read={};
+    f.tick(110);
+    details=management_event(f,"al").at("details");
+    expect(details.at("status")=="ok" && details.at("freshness")=="fresh" &&
+           details.at("last_success_ns").get<uint64_t>()>success.get<uint64_t>() &&
+           f.hw.standalone_esc_reads==0,"in-scope attached read did not restore fresh management data");
+}
+
+void test_attached_watchdog_round_expires() {
+    Fixture f;
+    f.hw.on_attached_read=[](PdoEscRead& read) {
+        if (read.address==0x0420) {
+            read.status=PdoEscStatus::deferred;
+            read.wkc.reset();
+            read.send_ns=read.receive_ns=0;
+        }
+    };
+    f.open();
+    const auto initial=management_event(f,"watchdog_ms").at("details");
+    expect(initial.at("part_index")==1 && initial.at("status")=="deferred" &&
+           initial.at("last_success_ns").is_null(),"model did not defer the second watchdog part");
+    f.tick(10'100);
+    const auto expired=management_event(f,"watchdog_ms").at("details");
+    expect(expired.at("read_round").get<uint64_t>()>initial.at("read_round").get<uint64_t>() &&
+           expired.at("last_success_ns").is_null(),"stalled watchdog part did not restart its expired round");
+    f.hw.on_attached_read={};
+    f.tick(120);
+    const auto last=management_event(f,"watchdog_ms").at("details");
+    const auto first=std::find_if(f.port.significant.begin(),f.port.significant.end(),[&](const Frame& frame) {
+        const auto& event=frame.payload;
+        const auto& details=event.at("details");
+        return event.at("name")=="management" && details.at("field")=="watchdog_ms" &&
+               details.at("part_index")==0 && details.at("read_round")==last.at("read_round");
+    });
+    expect(first!=f.port.significant.end() && last.at("status")=="ok" && last.at("part_index")==1 &&
+           last.at("last_success_ns")==first->payload.at("details").at("time_ns") &&
+           last.at("last_success_ns").get<uint64_t>()<last.at("time_ns").get<uint64_t>(),
+           "watchdog completion used the expired divider or dated both parts from the last reply");
+}
+
+void test_attached_management_protection() {
+    Fixture f; f.open(); f.arm();
+    approach_next_al_read(f);
+    const auto target=f.make("set_output",{{"channel_id","AO"},{"voltage",1}});
+    f.send(target);
+    f.hw.esc_nonop=true;
+    f.port.on_event=[&](const Frame& event) {
+        if (event.payload.at("name")=="management" && event.payload.at("details").at("field")=="al")
+            expect(!f.hw.closes.empty() && f.hw.drives.back()==-0.5,"attached AL evidence preceded protection");
+    };
+    f.tick();
+    const auto& sample=f.port.latest;
+    const auto& receipt=f.result(f.serial);
+    const auto& management=management_event(f,"al");
+    expect(f.engine.status().at("connection")=="FAULT" && f.engine.status().at("recovery_intent")=="link_fault" &&
+           sample.wkc==3 && sample.error==SampleError::none && sample.output==SampleReceipt::acknowledged &&
+           sample.safety==SampleReceipt::acknowledged && sample.safety_cycle_seq==sample.cycle_seq &&
+           management.at("cycle_seq")==sample.cycle_seq && f.hw.drives.at(f.hw.drives.size()-2)==1 &&
+           f.hw.drives.back()==-0.5,
+           "trusted AL fault did not protect the same PDO or preserve the ordinary WKC receipt");
+    expect(receipt.at("outcome")=="unknown" &&
+           receipt.at("result").at("output_confirmation").at("last_ack")==json::array({1}) &&
+           receipt.at("result").at("safety_receipt").at("requested")==json::array({-0.5}),
+           "ordinary success raced ahead of protection or the known target was described as unconfirmed");
+
+    Fixture watchdog;
+    watchdog.hw.on_attached_result=[](json& result) {
+        if (result.at("address")==0x0814)
+            result["watchdog_readback"]={{"state","disabled"}};
+    };
+    watchdog.port.on_event=[&](const Frame& event) {
+        if (event.payload.at("name")=="management" && event.payload.at("details").at("field")=="sm2_control")
+            expect(!watchdog.hw.closes.empty() && watchdog.hw.drives.back()==0,
+                   "watchdog failure was published before the zero protection exchange");
+    };
+    watchdog.send(watchdog.make("configure",{{"config",configuration()}}));
+    watchdog.send(watchdog.make("connect",{{"interface","adapter"}}));
+    watchdog.tick(30);
+    expect(watchdog.engine.status().at("connection")=="FAULT" &&
+           watchdog.engine.status().at("recovery_intent")=="watchdog_changed" &&
+           watchdog.engine.status().at("desired_connected")==false &&
+           watchdog.port.latest.safety==SampleReceipt::acknowledged,
+           "trusted attached watchdog change did not force zero and lock out reconnect");
+
+    Fixture late;
+    late.hw.on_attached_read=[](PdoEscRead& read) {
+        if (read.address==0x0814) {
+            read.receive_ns=read.deadline_ns+1;
+            read.bytes[0]=0;
+            read.verified_watchdog_timeout_ns=0;
+        }
+    };
+    late.hw.on_attached_result=[](json& result) {
+        if (result.at("address")==0x0814) result["watchdog_readback"]={{"state","unknown"}};
+    };
+    late.send(late.make("configure",{{"config",configuration()}}));
+    late.send(late.make("connect",{{"interface","adapter"}}));
+    late.tick(30);
+    const auto& late_sample=late.port.latest;
+    const auto& evidence=management_event(late,"sm2_control").at("details");
+    expect(late.port.urgent==0 && late.engine.status().at("connection")=="FAULT" &&
+           late.engine.status().at("recovery_intent")=="watchdog_changed" &&
+           late.engine.status().at("desired_connected")==false && late.hw.drives.back()==0 &&
+           late_sample.wkc==3 && late_sample.output==SampleReceipt::acknowledged &&
+           late_sample.safety==SampleReceipt::acknowledged && evidence.at("status")=="deferred" &&
+           evidence.at("watchdog_readback").at("state")=="unknown" &&
+           evidence.at("verified_watchdog_timeout_ns")==0 && evidence.at("raw_value").at(0)==0,
+           "credible late watchdog failure was suppressed by stale management presentation or changed ordinary WKC");
+}
+
+void test_attached_management_obeys_pdo_and_urgent_boundaries() {
+    Fixture mismatch; mismatch.open();
+    approach_next_al_read(mismatch);
+    mismatch.hw.replies={1};
+    mismatch.tick();
+    const auto& valid_read=management_event(mismatch,"al");
+    expect(valid_read.at("cycle_seq")==mismatch.port.latest.cycle_seq &&
+           valid_read.at("details").at("status")=="ok" && mismatch.port.latest.wkc==1 &&
+           mismatch.port.latest.output==SampleReceipt::unknown &&
+           mismatch.port.latest.error==SampleError::wkc_mismatch &&
+           mismatch.engine.status().at("health")=="TOLERATING",
+           "a valid FPRD masked an independently bad PDO WKC");
+
+    Fixture urgent; urgent.open(); urgent.arm();
+    approach_next_al_read(urgent);
+    const auto prior=management_event(urgent,"al").at("cycle_seq");
+    urgent.send(urgent.make("set_output",{{"channel_id","AO"},{"voltage",1}}));
+    bool signaled=false, formatted=false, evidence_after_close=false;
+    urgent.hw.on_attached_result=[&](json&) { formatted=true; };
+    urgent.port.on_event=[&](const Frame& event) {
+        if (event.payload.at("details").contains("attached_fault_evidence")) {
+            const auto& raw=event.payload.at("details").at("attached_fault_evidence");
+            evidence_after_close=!urgent.hw.closes.empty() && urgent.hw.drives.back()==0 &&
+                raw.at("raw_value").at(0)==4 && raw.at("raw_wkc")==1 && raw.at("cause")=="link_fault";
+        }
+    };
+    urgent.hw.on_attached_read=[&](PdoEscRead& read) {
+        if (read.address==0x0130 && !signaled) {
+            ++urgent.port.urgent;
+            read.bytes[0]=4;
+            signaled=true;
+        }
+    };
+    urgent.tick();
+    expect(signaled && !formatted && evidence_after_close && urgent.port.urgent_ack==urgent.port.urgent &&
+           urgent.hw.drives.back()==0 && urgent.engine.status().at("connection")=="FAULT" &&
+           urgent.result(urgent.serial).at("outcome")=="unknown" &&
+           management_event(urgent,"al").at("cycle_seq")==prior,
+           "urgent AL fault lost its evidence, superseded urgent zero, or became an ordinary management update");
+    ++urgent.port.generation;
+    urgent.send(urgent.make("arm",{{"channel_ids",{"AO"}}}));
+    expect(urgent.result(urgent.serial).at("ok")==false,"new authorization bypassed a concurrently captured AL fault");
+
+    Fixture watchdog;
+    watchdog.hw.on_attached_read=[&](PdoEscRead& read) {
+        if (read.address==0x0814) {
+            read.verified_watchdog_timeout_ns=0;
+            read.bytes[0]=0;
+            ++watchdog.port.urgent;
+        }
+    };
+    watchdog.send(watchdog.make("configure",{{"config",configuration()}}));
+    watchdog.send(watchdog.make("connect",{{"interface","adapter"}}));
+    watchdog.tick(30);
+    expect(watchdog.port.urgent_ack!=0 && watchdog.port.urgent_ack==watchdog.port.urgent &&
+           watchdog.engine.status().at("connection")=="FAULT" &&
+           watchdog.engine.status().at("recovery_intent")=="watchdog_changed" &&
+           watchdog.engine.status().at("desired_connected")==false && watchdog.hw.drives.back()==0 &&
+           watchdog.port.significant.back().payload.at("details").at("attached_fault_evidence").at("watchdog_timeout_ns")==0,
+           "urgent zero discarded a trusted disabled watchdog or allowed automatic reconnect");
+
+    for (const bool parent_exit : {false,true}) {
+        Fixture stopping; stopping.open();
+        approach_next_al_read(stopping);
+        stopping.hw.on_attached_read=[&](PdoEscRead& read) {
+            if (read.address==0x0130) {
+                read.bytes[0]=4;
+                if (parent_exit) stopping.port.alive=false;
+                else stopping.port.heartbeat=0;
+            }
+        };
+        stopping.tick();
+        const auto cleanup=stopping.engine.shutdown_record();
+        expect(cleanup.at("reason")== (parent_exit ? "parent_exit" : "service_lease_lost") &&
+               cleanup.at("zero_requested")==true && cleanup.at("zero_acknowledged")==true &&
+               cleanup.at("attached_fault_evidence").at("raw_value").at(0)==4 &&
+               cleanup.at("cycle_seq")==stopping.port.latest.cycle_seq && stopping.hw.closes==std::vector<bool>{true},
+               "parent or lease exit discarded the captured hazard or lost final zero cleanup evidence");
+    }
+}
+
 void test_runtime_access_evidence() {
     Fixture f; f.open();
     f.hw.al_read_wkc=0;
@@ -1190,7 +1485,10 @@ int main(int argc, char* argv[]) {
         test_hybrid_wait(); test_hybrid_wait_owner_boundaries();
         test_trace_phase_boundaries(); test_trace_file_and_limits();
         test_setup_access_evidence(); test_identity_rejection_does_not_reconnect(false);
-        test_identity_rejection_does_not_reconnect(true); test_runtime_access_evidence();
+        test_identity_rejection_does_not_reconnect(true); test_attached_management_freshness();
+        test_attached_watchdog_round_expires();
+        test_attached_management_protection(); test_attached_management_obeys_pdo_and_urgent_boundaries();
+        test_runtime_access_evidence();
         test_fault_snapshot_order_and_receipts(); test_fault_snapshot_limits();
         test_fault_snapshot_priority(); test_fault_snapshot_invalid_responses();
         std::cout<<"native engine state machine passed\n"; return 0;

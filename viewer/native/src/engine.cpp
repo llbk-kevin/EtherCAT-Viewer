@@ -24,6 +24,7 @@ namespace {
 
 constexpr uint64_t ms = 1'000'000, second = 1000 * ms;
 constexpr uint64_t lease_timeout = 2 * second;
+constexpr uint64_t watchdog_read_max_age = 10 * second;
 constexpr char waiting_for_zero_cycles[] = "等待连续有效的零输出周期";
 constexpr size_t ledger_capacity = 256, history_epochs = 4;
 
@@ -154,9 +155,83 @@ struct Read {
 struct ReadGroup {
     size_t count = 0, next_part = 0;
     uint64_t due = 0, updated = 0, round = 1, retry_after = 0;
+    uint64_t first_part_ns = 0;
     bool maintenance = false;
     json values = json::array(), last_values = nullptr;
 };
+struct ReadSelection {
+    size_t index, part;
+    uint64_t cycle, round;
+    TraceEpoch epoch;
+};
+struct ReadOutcome {
+    json details;
+    uint64_t occurred_ns;
+    const char* fault_message = nullptr;
+    const char* fault_cause = nullptr;
+};
+struct ReadHazard {
+    const char* message = nullptr;
+    const char* cause = nullptr;
+};
+struct PriorityReadEvidence {
+    PdoEscRead read;
+    uint64_t round;
+    size_t part;
+    const char* cause;
+    const char* stop_cause;
+};
+
+bool recognized_al(unsigned al_status) {
+    const auto state = al_status & 15;
+    return state==1 || state==2 || state==3 || state==4 || state==8;
+}
+
+ReadHazard trusted_read_hazard(const PdoEscRead& read, uint64_t watchdog_required_ns, bool fresh_watchdog_round) {
+    if (read.status!=PdoEscStatus::ok || read.wkc!=1 || !read.send_ns || !read.receive_ns) return {};
+    if (read.address==0x0130 && read.size==6) {
+        const auto al = unsigned(read.bytes[0]) | unsigned(read.bytes[1]) << 8;
+        const auto code = unsigned(read.bytes[4]) | unsigned(read.bytes[5]) << 8;
+        if (recognized_al(al) && ((al & 31)!=8 || code))
+            return {"从站退出 OP 或报告 AL 错误","link_fault"};
+    }
+    if (read.verified_watchdog_timeout_ns && (!*read.verified_watchdog_timeout_ns ||
+            (fresh_watchdog_round && *read.verified_watchdog_timeout_ns<watchdog_required_ns)))
+        return {"运行中输出看门狗未启用或不足以覆盖容错窗口","watchdog_changed"};
+    return {};
+}
+
+json priority_read_details(const PriorityReadEvidence& evidence) {
+    const auto& read = evidence.read;
+    return {{"transport","pdo_fprd"},{"cause",evidence.cause},{"position",read.position},
+            {"station_address",read.station_address},{"address",read.address},{"size",read.size},
+            {"read_round",evidence.round},{"part_index",evidence.part},
+            {"send_ns",read.send_ns},{"return_ns",read.receive_ns},{"deadline_ns",read.deadline_ns},
+            {"raw_wkc",*read.wkc},{"raw_value",std::vector<uint8_t>(read.bytes.begin(),read.bytes.begin()+read.size)},
+            {"watchdog_timeout_ns",read.verified_watchdog_timeout_ns ? json(*read.verified_watchdog_timeout_ns) : json(nullptr)}};
+}
+
+bool watchdog_round_expired(const Read& job, const ReadGroup& group, uint64_t now) {
+    return job.field=="watchdog_ms" && group.next_part && group.first_part_ns &&
+           now >= group.first_part_ns && now-group.first_part_ns >= watchdog_read_max_age;
+}
+
+void restart_read_round(ReadGroup& group, uint64_t now) {
+    group.values = json::array();
+    group.next_part = 0;
+    group.first_part_ns = 0;
+    ++group.round;
+    group.due = now;
+    group.retry_after = 0;
+}
+json unattempted_management(const Read& job, uint64_t queued, uint64_t deadline, uint64_t now,
+                            const char* error = nullptr) {
+    return {{"status",error ? "error" : "unavailable"},{"error",error ? json(error) : json(nullptr)},
+            {"value",nullptr},{"position",job.position},{"address",job.address},
+            {"sub",job.sub<0 ? json(nullptr) : json(job.sub)},{"size",job.size},{"queued_ns",queued},
+            {"deadline_ns",deadline},{"time_ns",now},{"wait_ns",now >= queued ? now-queued : 0},
+            {"device_ns",error ? json(nullptr) : json(0)}};
+}
 struct FaultRegister {
     const char* field;
     int address, size;
@@ -264,6 +339,7 @@ struct Engine::Impl : StatusFields {
     json shutdown_data;
     bool shutdown_was_online = false, shutdown_close_started = false;
     JsonRef shutdown_protection;
+    std::optional<PriorityReadEvidence> shutdown_read;
     std::vector<Read> reads;
     std::vector<ReadGroup> groups;
     std::vector<FaultRead> fault_reads;
@@ -411,16 +487,21 @@ struct Engine::Impl : StatusFields {
     json fail_connect_setup(const char* operation, const std::exception& error);
     void zero(const std::string& why);
     void shutdown(std::string cause);
-    void fault(const std::string& message, const char* cause, uint64_t occurred, uint64_t anchor);
+    void fault(const std::string& message, const char* cause, uint64_t occurred, uint64_t anchor,
+               bool pending_acknowledged = false);
     void capture_fault_snapshot(FaultSnapshot& snapshot);
     json fault_snapshot_details(FaultSnapshot& snapshot) const;
     json safety_exchange(const char* kind, bool track = true);
     void handle(const Frame& f, uint64_t now);
     void execute(const Key&, const json& command, uint64_t now);
-    void cycle(uint64_t now, TraceStep* trace, soem_pdo_trace_t* soem_trace);
+    std::optional<ReadSelection> cycle(uint64_t now, TraceStep* trace, soem_pdo_trace_t* soem_trace);
     void encode_channels(const CycleData* data, bool ok);
-    void read_one(Read& job, uint64_t deadline, bool maintenance);
-    void manage(uint64_t now);
+    std::optional<ReadSelection> select_management(uint64_t now);
+    bool current_management(const ReadSelection& selection) const;
+    bool management_reachable(const Read& job) const;
+    ReadOutcome apply_management(const Read& job, json result, uint64_t occurred, bool attached = false);
+    void publish_management(const Read& job, ReadOutcome result, uint64_t anchor);
+    void read_one(const Read& job, uint64_t deadline, bool maintenance);
     json maintenance(const json& args, uint64_t deadline);
     uint64_t step(TraceStep* trace, soem_pdo_trace_t* soem_trace);
 };
@@ -1145,7 +1226,8 @@ json Engine::Impl::fault_snapshot_details(FaultSnapshot& snapshot) const {
             {"reads",std::move(rows)}};
 }
 
-void Engine::Impl::fault(const std::string& message, const char* cause, uint64_t occurred, uint64_t anchor) {
+void Engine::Impl::fault(const std::string& message, const char* cause, uint64_t occurred, uint64_t anchor,
+                         bool pending_acknowledged) {
     auto ordinary = confirmation(true);
     auto owners = control.snapshot().at("output_owners");
     // Protect before queueing any notification or issuing a diagnostic read.
@@ -1167,7 +1249,10 @@ void Engine::Impl::fault(const std::string& message, const char* cause, uint64_t
     const bool priority_zero = (following && following->priority) || interrupted();
     if (priority_zero) control.zero();
     safe_close(priority_zero);
-    end_pending("unknown","故障时控制目标缺少回执");
+    if (pending_acknowledged)
+        end_pending("unknown","本轮输出目标已有 WKC 回执，随后执行了故障保护",
+                    {{"output_confirmation",ordinary},{"safety_receipt",protected_output}});
+    else end_pending("unknown","故障时控制目标缺少回执");
     end_protections(false,"保护策略已取代在途的控制请求");
     reason = last_error = message; intent = cause; connection = health = "FAULT";
     zero_status = "已请求故障保护；断开后当前输出状态无法确认";
@@ -1220,7 +1305,7 @@ void Engine::Impl::encode_channels(const CycleData* data, bool ok) {
     }
 }
 
-void Engine::Impl::cycle(uint64_t now, TraceStep* trace, soem_pdo_trace_t* soem_trace) {
+std::optional<ReadSelection> Engine::Impl::cycle(uint64_t now, TraceStep* trace, soem_pdo_trace_t* soem_trace) {
     last = {}; last.cycle_seq = ++seq; last.scheduled_seq = ++scheduled; last.missed_slots = missed;
     last.period_ns = period; last.planned_ns = next;
     if (trace) {
@@ -1239,13 +1324,33 @@ void Engine::Impl::cycle(uint64_t now, TraceStep* trace, soem_pdo_trace_t* soem_
     const bool replaces_pending=web_protection && pending &&
         std::any_of(pending->outputs.begin(),pending->outputs.end(),[&](size_t i){return control.web_policy_replaced(i);});
     std::copy(control.targets().begin(),control.targets().end(),last_request.begin());
+    const auto select_started = clock();
+    const auto selected = need_zero || web_protection || !protections.empty() ? std::nullopt :
+        select_management(select_started);
+    const auto* read = selected ? &reads[selected->index] : nullptr;
+    const bool esc_read = read && read->sub < 0;
+    PdoEscRead attached;
+    PdoEscRead* request = nullptr;
+    if (esc_read) {
+        attached.position = read->position;
+        attached.address = read->address;
+        attached.size = read->size;
+        attached.queued_ns = groups[read->group].due;
+        // DC can advance the next slot by at most one tenth of a period.
+        attached.deadline_ns = next+period-(dc_enabled ? period/10 : 0);
+        if (management_reachable(*read)) request = &attached;
+    }
+    if (selected) management_cost += clock()-select_started;
     const CycleData* data = nullptr;
     std::string exception;
     try {
-        data = &bus->exchange(control.drives(),trace ? &trace->exchange : nullptr,soem_trace);
+        data = &bus->exchange(control.drives(),trace ? &trace->exchange : nullptr,soem_trace,request);
         last.wkc = data->wkc; last.flags |= sample_wkc_present;
         last.send_ns = data->send_ns; last.receive_ns = data->receive_ns;
-        if (data->dc_enabled && data->wkc==expected) { last.flags |= sample_dc_present; last.dc_time_ns = data->dc_time_ns; }
+        if (data->dc_enabled && data->dc_present && data->wkc==expected) {
+            last.flags |= sample_dc_present;
+            last.dc_time_ns = data->dc_time_ns;
+        }
         require(data->expected_wkc == expected && data->ai.size() == ai.size() && data->typed.size() == typed.size(),
                 "运行中 PDO 映射或期望 WKC 发生变化");
     } catch (const std::exception& e) {
@@ -1296,10 +1401,59 @@ void Engine::Impl::cycle(uint64_t now, TraceStep* trace, soem_pdo_trace_t* soem_
                                      {{"cycle",cycle_identity(seq)},{"safety_receipt",*protection}});
     if(web_protection) emit("diagnostic",{{"category","runtime"},{"severity","warning"},{"message","已执行网页失联策略"},
                                           {"safety_receipt",*protection}},occurred,seq);
-    if (watchdog_gap) {
+    // A device exchange owns its image until the next exchange. The ordinary
+    // PDO evidence above is complete before an attached read can request protection.
+    const bool current_read = esc_read && current_management(*selected);
+    const bool priority = current_read && interrupted();
+    const auto raw_hazard = current_read && request ?
+        trusted_read_hazard(attached,max_bad_time+std::max<uint64_t>(50*ms,2*period),
+            !watchdog_round_expired(*read,groups[read->group],attached.receive_ns)) : ReadHazard{};
+    const char* stop_with_evidence = priority && raw_hazard.cause ? stop_reason(clock()) : nullptr;
+    std::optional<ReadOutcome> management;
+    if (current_read && !priority) {
+        const auto started = clock();
+        json result;
+        try {
+            result = request ? bus->attached_management_result(attached) :
+                unattempted_management(*read,attached.queued_ns,attached.deadline_ns,started);
+        } catch (const std::exception& e) {
+            result = unattempted_management(*read,attached.queued_ns,attached.deadline_ns,clock(),e.what());
+        }
+        if (attached.verified_watchdog_timeout_ns)
+            result["verified_watchdog_timeout_ns"] = *attached.verified_watchdog_timeout_ns;
+        management.emplace(apply_management(*read,std::move(result),attached.receive_ns ? attached.receive_ns : clock(),true));
+        management_cost += clock()-started;
+    }
+    if (stop_with_evidence) {
+        // Retain only the fixed-size input until the ordinary frame is offered.
+        // Shutdown then performs the first protection before formatting it.
+        shutdown_read = PriorityReadEvidence{attached,selected->round,selected->part,
+                                             raw_hazard.cause,stop_with_evidence};
+    } else if (watchdog_gap) {
         ++errors; observation.observe(2,now);
         last.error=SampleError::link_lost;
         fault("PDO 间隔超过已回读的最短输出看门狗","watchdog_interval_exceeded",occurred,seq);
+    } else if (raw_hazard.cause || (management && management->fault_cause)) {
+        if (!ok) {
+            ++errors;
+            observation.observe(last.error == SampleError::wkc_mismatch ? 0 : 2,now);
+        }
+        if (raw_hazard.cause) {
+            const auto ticket = port.emergency_generation();
+            fault(raw_hazard.message,raw_hazard.cause,attached.receive_ns,seq,output_ack);
+            if (ticket != emergency && !stop_reason(clock())) {
+                emergency = ticket;
+                output_generation_floor = std::max(output_generation_floor,port.write_generation());
+                port.acknowledge_emergency(ticket);
+            }
+            if (priority) {
+                const PriorityReadEvidence evidence{attached,selected->round,selected->part,raw_hazard.cause,nullptr};
+                emit("diagnostic",{{"category","runtime"},{"severity","error"},{"message","优先清零时保留的 PDO 附读证据"},
+                                   {"attached_fault_evidence",priority_read_details(evidence)}},attached.receive_ns,seq);
+            }
+        } else {
+            fault(management->fault_message,management->fault_cause,management->occurred_ns,seq,output_ack);
+        }
     } else if (!ok) {
         ++errors; if (!bad++) bad_since = now; good_since = 0;
         observation.observe((last.error == SampleError::wkc_mismatch) ? 0 : 2,now);
@@ -1336,7 +1490,7 @@ void Engine::Impl::cycle(uint64_t now, TraceStep* trace, soem_pdo_trace_t* soem_
         const auto& targets = control.targets();
         zero_status = std::any_of(targets.begin(),targets.end(),[](double v){return v!=0.0;}) ?
                       "有非零目标" : "零目标已收到 WKC 确认";
-        if (pending) {
+        if (pending && !interrupted()) {
             if (pending->counter.empty()) end_pending("completed","",status());
             else {
                 auto counters = bus->counter_status();
@@ -1349,7 +1503,13 @@ void Engine::Impl::cycle(uint64_t now, TraceStep* trace, soem_pdo_trace_t* soem_
             }
         }
     }
-    if(!protections.empty()) end_protections(ok,"本轮保护目标缺少回执，设备可能已收到请求");
+    if(!protections.empty() && !interrupted())
+        end_protections(ok,"本轮保护目标缺少回执，设备可能已收到请求");
+    if (management) {
+        const auto started = clock();
+        publish_management(*read,std::move(*management),seq);
+        management_cost += clock()-started;
+    }
     last.health = health == "NORMAL" ? SampleHealth::healthy : health == "TOLERATING" ? SampleHealth::degraded :
                   health == "RECOVERING" ? SampleHealth::recovering : SampleHealth::fault;
     last.connection = online() ? SampleConnection::operational : SampleConnection::disconnected;
@@ -1382,47 +1542,57 @@ void Engine::Impl::cycle(uint64_t now, TraceStep* trace, soem_pdo_trace_t* soem_
     }
     if (!published) ++drops;
     dirty_samples = true;
+    return !esc_read ? selected : std::nullopt;
 }
 
-void Engine::Impl::read_one(Read& job, uint64_t deadline, bool maintenance_mode) {
-    const auto now = clock();
+bool Engine::Impl::management_reachable(const Read& job) const {
+    return job.category != "diagnostic" || reachable.at(job.position-1);
+}
+
+ReadOutcome Engine::Impl::apply_management(const Read& job, json r, uint64_t timestamp, bool attached) {
     auto& g = groups[job.group];
-    json r;
-    try {
-        if (job.category=="diagnostic" && !reachable.at(job.position-1))
-            r={{"status","unavailable"},{"value",nullptr},{"position",job.position},{"address",job.address},
-               {"sub",job.sub<0?json(nullptr):json(job.sub)},{"size",job.size},{"queued_ns",g.due},
-               {"deadline_ns",deadline},{"time_ns",now},{"wait_ns",now-g.due},{"device_ns",0}};
-        else r = bus->management_read(job.position,job.address,job.sub,job.size,g.due,deadline,maintenance_mode);
-    }
-    catch (const std::exception& e) {
-        r = {{"status","error"},{"error",e.what()},{"value",nullptr},{"position",job.position},{"address",job.address},
-             {"sub",job.sub < 0 ? json(nullptr) : json(job.sub)},{"size",job.size},{"time_ns",clock()},
-             {"device_ns",nullptr},{"queued_ns",g.due},{"deadline_ns",deadline},{"wait_ns",now-g.due}};
-    }
     auto state = r.at("status").get<std::string>();
-    const auto timestamp = clock();
+    ReadOutcome outcome{nullptr,timestamp};
     if(job.category=="state" && state=="ok") {
         const auto& raw=r.at("value");
-        int al=raw.is_array() && raw.size()==6 ? (raw.at(0).get<int>() & 15) : 0;
-        if(al!=1 && al!=2 && al!=3 && al!=4 && al!=8) {
+        const unsigned al = raw.is_array() && raw.size()==6 ?
+            raw.at(0).get<unsigned>() | raw.at(1).get<unsigned>() << 8 : 0;
+        if(!recognized_al(al)) {
             state="error"; r["error"]="从站没有返回可识别的 AL 状态";
+        } else {
+            unsigned code = raw.at(4).get<unsigned>() | raw.at(5).get<unsigned>() << 8;
+            if ((al & 31) != 8 || code) {
+                outcome.fault_message = "从站退出 OP 或报告 AL 错误";
+                outcome.fault_cause = "link_fault";
+            }
         }
     }
-    if(job.category=="state" && (state=="ok" || state=="error")) reachable.at(job.position-1)=state=="ok";
+    const bool late = attached && r.value("deadline_missed",false);
+    const bool expired = watchdog_round_expired(job,g,timestamp);
+    const bool received = state == "ok";
     r["raw_value"] = r.at("value");
+    if ((late || expired) && received) {
+        state = "deferred";
+        r["value"] = nullptr;
+        r["error"] = expired ? "看门狗复合读回已过期，需重新读取各组成项" : "PDO 附读超过本轮截止时间";
+    }
+    if(job.category=="state" && (state=="ok" || state=="error")) reachable.at(job.position-1)=state=="ok";
     r["read_round"] = g.round;
-    if (state == "ok") {
+    if (expired) {
+        restart_read_round(g,timestamp);
+    } else if (state == "ok") {
+        if (job.field=="watchdog_ms" && !g.next_part) g.first_part_ns=timestamp;
         g.values.push_back(r.at("value"));
         if (++g.next_part == g.count) {
-            g.updated = timestamp; g.last_values = std::move(g.values);
-            g.next_part = 0; g.maintenance = false;
+            g.updated = g.first_part_ns ? g.first_part_ns : timestamp;
+            g.last_values = std::move(g.values);
+            g.next_part = 0; g.first_part_ns = 0; g.maintenance = false;
         } else state = "partial";
     } else if (state == "needs_maintenance" || state == "error" || state=="unavailable") {
         // Repeat a composite from its first component after changing access mode.
-        g.next_part = 0; g.maintenance = state == "needs_maintenance";
+        g.next_part = 0; g.first_part_ns = 0; g.maintenance = state == "needs_maintenance";
     }
-    if (state == "ok" || state == "error" || state == "needs_maintenance" || state=="unavailable") {
+    if (!expired && (state == "ok" || state == "error" || state == "needs_maintenance" || state=="unavailable")) {
         g.values = json::array(); ++g.round;
     }
     r["values"] = state == "ok" ? g.last_values : json(nullptr);
@@ -1432,26 +1602,33 @@ void Engine::Impl::read_one(Read& job, uint64_t deadline, bool maintenance_mode)
                   {"freshness",state == "ok" ? "fresh" : g.updated ? "stale" : "unknown"},
                   {"last_success_ns",g.updated ? json(g.updated) : json(nullptr)},{"last_success_values",g.last_values},
                   {"maintenance_pending",g.maintenance}});
-    if (state == "ok" || state == "error" || state=="unavailable") g.due = timestamp+(job.category == "state" ? 100*ms : 5*second);
-    else if (state == "partial" || state == "needs_maintenance") g.due = timestamp;
-    g.retry_after = state == "deferred" ? timestamp+100*ms : 0;
-    const auto publish = [&] {
-        management_status[job.category] = freeze(r);
-        emit("management",std::move(r),timestamp,seq);
-    };
+    if (!expired) {
+        if (state == "ok" || state == "error" || state=="unavailable")
+            g.due = timestamp+(job.category == "state" ? 100*ms : 5*second);
+        else if (state == "partial" || state == "needs_maintenance") g.due = timestamp;
+        g.retry_after = state == "deferred" ? timestamp+100*ms : 0;
+    }
     if(r.contains("watchdog_readback")) {
         const auto& snapshot=r.at("watchdog_readback");
-        watchdog_readback=freeze(snapshot);
         const auto wd_state=snapshot.at("state").get<std::string>();
-        watchdog_known=wd_state=="enabled" || wd_state=="no_outputs";
-        if(wd_state=="enabled") min_watchdog=snapshot.at("min_timeout_ns");
-        if(wd_state=="disabled" || (wd_state=="enabled" && min_watchdog<max_bad_time+std::max<uint64_t>(50*ms,2*period))) {
-            fault("运行中输出看门狗未启用或不足以覆盖容错窗口","watchdog_changed",timestamp,seq);
-            publish();
-            return;
+        const auto timeout = wd_state=="enabled" ? snapshot.at("min_timeout_ns").get<uint64_t>() : 0;
+        const bool unsafe = wd_state=="disabled" ||
+            (!expired && wd_state=="enabled" && timeout<max_bad_time+std::max<uint64_t>(50*ms,2*period));
+        if (!late && !expired) {
+            watchdog_readback=freeze(snapshot);
+            watchdog_known=wd_state=="enabled" || wd_state=="no_outputs";
+            if(wd_state=="enabled") min_watchdog=timeout;
+        } else if (wd_state=="unknown" || unsafe) {
+            watchdog_readback=freeze(snapshot);
+            watchdog_known=false;
+        }
+        if (unsafe && (!late || received)) {
+            outcome.fault_message = "运行中输出看门狗未启用或不足以覆盖容错窗口";
+            outcome.fault_cause = "watchdog_changed";
         }
     }
-    if(state=="ok" && r.contains("watchdog_readback") && (job.field=="sm2_control" || job.field=="watchdog_ms")) {
+    if(!outcome.fault_cause && state=="ok" && r.contains("watchdog_readback") &&
+       (job.field=="sm2_control" || job.field=="watchdog_ms")) {
         auto it=std::find_if(watchdogs.begin(),watchdogs.end(),[&](const Watchdog& wd){return wd.position==job.position;});
         if(it!=watchdogs.end()) {
             for(const auto& module:r.at("watchdog_readback").at("modules")) if(module.at("position")==job.position) {
@@ -1459,35 +1636,57 @@ void Engine::Impl::read_one(Read& job, uint64_t deadline, bool maintenance_mode)
                 if(it->sm_enabled) it->timeout_ns=module.at("timeout_ns");
             }
             if(job.field=="sm2_control") it->sm_read_ns=timestamp;
-            else it->timer_read_ns=timestamp;
+            else it->timer_read_ns=g.updated;
         }
     }
-    if (job.category == "state" && state == "ok") {
-        const auto& data = r.at("value");
-        if (data.size() == 6) {
-            unsigned al = data.at(0).get<unsigned>() | data.at(1).get<unsigned>() << 8;
-            unsigned code = data.at(4).get<unsigned>() | data.at(5).get<unsigned>() << 8;
-            if ((al & 31) != 8 || code) fault("从站退出 OP 或报告 AL 错误","link_fault",timestamp,seq);
-        }
-    }
-    publish();
+    outcome.details = std::move(r);
+    return outcome;
 }
 
-void Engine::Impl::manage(uint64_t now) {
-    if (!online() || now < next_management || reads.empty() || interrupted()) return;
+void Engine::Impl::publish_management(const Read& job, ReadOutcome outcome, uint64_t anchor) {
+    management_status[job.category] = freeze(outcome.details);
+    emit("management",std::move(outcome.details),outcome.occurred_ns,anchor);
+}
+
+void Engine::Impl::read_one(const Read& job, uint64_t deadline, bool maintenance_mode) {
+    const auto queued = groups[job.group].due;
+    json result;
+    try {
+        result = management_reachable(job) ?
+            bus->management_read(job.position,job.address,job.sub,job.size,queued,deadline,maintenance_mode) :
+            unattempted_management(job,queued,deadline,clock());
+    } catch (const std::exception& e) {
+        result = unattempted_management(job,queued,deadline,clock(),e.what());
+    }
+    auto outcome = apply_management(job,std::move(result),clock());
+    if (outcome.fault_cause) fault(outcome.fault_message,outcome.fault_cause,outcome.occurred_ns,seq);
+    publish_management(job,std::move(outcome),seq);
+}
+
+bool Engine::Impl::current_management(const ReadSelection& selected) const {
+    if (selected.cycle != seq || selected.epoch != current_trace_epoch || selected.index >= reads.size()) return false;
+    const auto& job = reads[selected.index];
+    const auto& group = groups[job.group];
+    return selected.part == job.part && selected.part == group.next_part && selected.round == group.round;
+}
+
+std::optional<ReadSelection> Engine::Impl::select_management(uint64_t now) {
+    if (!online() || now < next_management || reads.empty() || interrupted(now)) return std::nullopt;
     uint64_t earliest = now+100*ms;
     for (size_t i=0;i<reads.size();++i) {
-        Read& job = reads[read_cursor]; read_cursor = (read_cursor+1)%reads.size();
+        const auto index = read_cursor;
+        read_cursor = (read_cursor+1)%reads.size();
+        const auto& job = reads[index];
         auto& g = groups[job.group];
+        if (watchdog_round_expired(job,g,now)) restart_read_round(g,now);
         if (g.maintenance || job.part != g.next_part) continue;
         auto available = std::max(g.due,g.retry_after);
         if (now < available) { earliest = std::min(earliest,available); continue; }
-        read_one(job,next,false);
-        management_cost += clock()-now;
         next_management = now+std::min(period,5*ms);
-        return;
+        return ReadSelection{index,job.part,seq,g.round,current_trace_epoch};
     }
     next_management = earliest;
+    return std::nullopt;
 }
 
 json Engine::Impl::maintenance(const json& args, uint64_t deadline) {
@@ -1509,7 +1708,8 @@ json Engine::Impl::maintenance(const json& args, uint64_t deadline) {
     auto needed=22*ms+2*exchange_budget+period;
     require(watchdog_known,"输出看门狗回读未知，无法核准维护窗口");
     for(const auto& wd:watchdogs)
-        require(wd.sm_enabled && wd.timeout_ns>needed && start-wd.timer_read_ns<10*second && start-wd.sm_read_ns<10*second,
+        require(wd.sm_enabled && wd.timeout_ns>needed && start-wd.timer_read_ns<watchdog_read_max_age &&
+                start-wd.sm_read_ns<watchdog_read_max_age,
                 "输出看门狗回读过期或最短超时不能覆盖本次维护读取");
     zero("维护读取期间输出保持锁定");
     const auto before = safety_exchange("maintenance_zero_before",false);
@@ -1557,6 +1757,7 @@ void Engine::Impl::shutdown(std::string cause) {
         {"source_drops",drops},{"lost_results",lost_results},{"lost_events",lost_events},
         {"status_enqueue_drops",lost_status},{"status_capture_failures",status_capture_failures},
         {"status_build_failures",port.status_build_failures()}});
+    if (shutdown_read) shutdown_data["attached_fault_evidence"] = priority_read_details(*shutdown_read);
     const bool queued=emit("shutdown",shutdown_data,clock());
     shutdown_data["control_event_queued"]=queued;
 }
@@ -1611,6 +1812,7 @@ uint64_t Engine::Impl::step(TraceStep* trace, soem_pdo_trace_t* soem_trace) {
         trace->schedule_check_ns=now; trace->entry_deadline_ns=next; trace->phases|=schedule_checked;
     }
     bool ran = operational && now >= next;
+    std::optional<ReadSelection> mailbox;
     if (ran) {
         // Missing slots are counted, never replayed. Preserve a normally late
         // wake-up as the same slot until at least one complete period elapsed.
@@ -1621,7 +1823,11 @@ uint64_t Engine::Impl::step(TraceStep* trace, soem_pdo_trace_t* soem_trace) {
             observation.observe(2,now);
             good_since = 0;
         }
-        cycle(now,trace,soem_trace);
+        mailbox=cycle(now,trace,soem_trace);
+    }
+    if (shutdown_read) {
+        shutdown(shutdown_read->stop_cause);
+        return 0;
     }
     now = clock();
     if (interrupted()) return now;
@@ -1634,7 +1840,10 @@ uint64_t Engine::Impl::step(TraceStep* trace, soem_pdo_trace_t* soem_trace) {
     }
     now = clock();
     if (interrupted()) return now;
-    if (ran && online() && last.error == SampleError::none && now < next) manage(now);
+    if (mailbox && online() && last.error == SampleError::none && now < next && current_management(*mailbox)) {
+        read_one(reads[mailbox->index],next,false);
+        management_cost += clock()-now;
+    }
     now = clock();
     if (dirty_samples && (now >= next_notify || !online())) {
         port.notify_samples(); dirty_samples = false; next_notify = now+5*ms;

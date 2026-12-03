@@ -133,18 +133,19 @@ static void compare_receive(soem_pdo_trace_t *trace)
     append_frame(requested, EC_CMD_LRW, EC_HEADERSIZE + 2, 0)->packet[13] = 0;
     append_frame(buffered, EC_CMD_LRW, EC_HEADERSIZE + 2, 9);
     input = append_frame(requested, EC_CMD_BRD, EC_HEADERSIZE + 1, 10);
-    // Keep a full fake backing buffer because this fixed SOEM reads wire length.
-    // The observer must independently limit reads to the advertised caplen.
+    // A short capture cannot supply the requested WKC, even if the backing
+    // fixture happens to contain additional bytes. The following full reply can.
     input->header.caplen = ETH_HEADERSIZE + EC_HEADERSIZE + 1;
-    expect(ecx_waitinframe(&port, requested, requested_timeout_us) == 10 &&
+    append_frame(requested, EC_CMD_LRW, EC_HEADERSIZE + 2, 7);
+    expect(ecx_waitinframe(&port, requested, requested_timeout_us) == 7 &&
            port.rxbufstat[requested] == EC_BUF_COMPLETE && port.rxbufstat[buffered] == EC_BUF_RCVD &&
-           timeout_checks == 5 && poll_count == 6,
-           "the observer changed the fixed driver's matched-frame decisions");
+           timeout_checks == 6 && poll_count == 7,
+           "truncated capture supplied a WKC or valid following reply was lost");
     if (trace) {
         expect(trace->tx_count == 2 && trace->tx_index[0] == requested && trace->tx_index[1] == buffered &&
                trace->tx_result[0] == 0 && trace->tx_result[1] == 0,
                "per-frame raw send evidence is incomplete");
-        expect(trace->rx_zero == 1 && trace->rx_negative == 2 && trace->rx_positive == 3 &&
+        expect(trace->rx_zero == 1 && trace->rx_negative == 2 && trace->rx_positive == 4 &&
                trace->rx_last_negative == PCAP_ERROR_BREAK && trace->rx_pcap_errors == 1 &&
                trace->rx_wrong_ethertype == 1 && trace->rx_wrong_index == 1 && trace->rx_wrong_cmd == 1 &&
                trace->rx_match == 1 && trace->rx_bad_length == 1 && trace->rx_timeout == 0,
@@ -155,7 +156,7 @@ static void compare_receive(soem_pdo_trace_t *trace)
                trace->last_wait_end_qpc >= trace->last_match_qpc,
                "matching QPC or distinct length flags are missing");
     }
-    expect(ecx_waitinframe(&port, buffered, requested_timeout_us) == 9 && poll_count == 6 && timeout_checks == 0,
+    expect(ecx_waitinframe(&port, buffered, requested_timeout_us) == 9 && poll_count == 7 && timeout_checks == 0,
            "an already buffered reply started another pcap poll");
     if (trace)
         expect(trace->rx_match == 2 && (trace->flags & SOEM_PDO_TRACE_LAST_MATCH_BUFFERED) &&
