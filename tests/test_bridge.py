@@ -365,13 +365,14 @@ def test_backend_lease_survives_browser_detach_during_tcp():
     service = Service.__new__(Service)
     service.clients, service.viewer_drops = {"page": None}, {"page": 0}
     service.controller, service.generation = "page", 123
-    service.lease = mp.Array("q", 2)
+    calls=[]
+    service.worker = SimpleNamespace(heartbeat=lambda generation,progress:calls.append((generation,progress)))
     service.bridge = SimpleNamespace(active=True)
     service.detach("page")
-    assert service.controller is None and service.lease[0] == 123
+    assert service.controller is None and calls[-1][0] == 123 and calls[-1][1] > 0
     service.bridge.active = False
     service.heartbeat()
-    assert list(service.lease) == [0, 0]
+    assert calls[-1][0] == 123 and calls[-1][1] >= calls[0][1]
 
 
 def test_high_rate_hold_is_bounded_and_counts_real_sources():
@@ -464,6 +465,164 @@ def test_slow_sender_timeout_revokes_only_its_card(monkeypatch):
             await manager.stop(shutdown=True)
             feeder.cancel()
             await asyncio.gather(feeder, return_exceptions=True)
+    run(check())
+
+
+def test_tcp_loss_and_manual_stop_serialize_protection_only_on_the_same_card(monkeypatch):
+    async def check():
+        worker,bridge,feeder=await fixture_bridge(monkeypatch,two=True)
+        first,second=bridge.cards.values()
+        pairs=[await asyncio.open_connection("127.0.0.1",card.config["port"]) for card in (first,second)]
+        release_started,allow_release=asyncio.Event(),asyncio.Event()
+        calls=[]
+        faults=[]
+        original=bridge.request
+        async def delayed(action,args):
+            if action=="bridge_release" and args["card"]==first.config["id"]:
+                release_started.set()
+                await allow_release.wait()
+            if action in ("bridge_disable","bridge_release"):
+                calls.append((action,args["card"]))
+            return await original(action,args)
+        bridge.request=delayed
+        bridge.fault=lambda message:faults.append(message)
+        try:
+            async with asyncio.timeout(2):
+                while not all(card.controller for card in (first,second)):
+                    await asyncio.sleep(.001)
+                await second.controller.request("bridge_output",changes=[dict(index=2,voltage=.75)])
+                pairs[0][1].close()
+                await release_started.wait()
+                stopping=asyncio.create_task(bridge.stop_card(first.config["id"]))
+                while first.config["id"] in bridge.server_cards:
+                    await asyncio.sleep(0)
+                # The independent card still services writes while the first release is pending.
+                await second.controller.request("bridge_output",changes=[dict(index=2,voltage=.5)])
+                assert not calls and worker.values[2]==.5
+                allow_release.set()
+                await stopping
+                assert calls==[("bridge_release",first.config["id"]),("bridge_disable",first.config["id"])]
+                assert not faults and bridge.active and worker.values[2]==.5 and second.controller.owner
+        finally:
+            allow_release.set()
+            await bridge.stop(shutdown=True)
+            for _,writer in pairs:
+                writer.close()
+                await writer.wait_closed()
+            feeder.cancel()
+            await asyncio.gather(feeder,return_exceptions=True)
+    run(check())
+
+
+def test_stop_card_can_retry_busy_and_unknown_without_reopening_or_touching_the_other_card(monkeypatch):
+    from fastapi import HTTPException
+    async def check():
+        worker,bridge,feeder=await fixture_bridge(monkeypatch,two=True)
+        a,b=bridge.cards.values()
+        clients=[await asyncio.open_connection("127.0.0.1",c.config["port"]) for c in (a,b)]
+        attempts=[]
+        request=bridge.request
+        async def sometimes_busy(action,args):
+            if action=="bridge_disable":
+                attempts.append(args["card"])
+                if len(attempts)==1:
+                    raise HTTPException(503,"工作进程繁忙")
+                if len(attempts)==2:
+                    raise HTTPException(504,"保护回执未知")
+            return await request(action,args)
+        bridge.request=sometimes_busy
+        try:
+            async with asyncio.timeout(2):
+                while not a.controller or not b.controller:
+                    await asyncio.sleep(.001)
+                await a.controller.request("bridge_output",changes=[dict(index=0,voltage=.25)])
+                await b.controller.request("bridge_output",changes=[dict(index=2,voltage=.75)])
+                for code in (503,504):
+                    with pytest.raises(HTTPException) as error:
+                        await bridge.stop_card(a.config["id"])
+                    assert error.value.status_code==code and bridge.cards[a.config["id"]] is a
+                    state=next(x for x in bridge.status()["cards"] if x["id"]==a.config["id"])
+                    assert not state["authorized"] and not state["listening"]
+                    assert state["stop_protection"]==("pending" if code==503 else "unknown")
+                    assert not a.sessions and not a.ever_authorized and b.controller.owner and worker.values[2]==.75
+                result=await bridge.stop_card(a.config["id"])
+                assert result["protection"]=="acknowledged" and a.config["id"] not in bridge.cards
+                assert await bridge.stop_card(a.config["id"]) is None
+                assert attempts==[a.config["id"]]*3 and worker.values[0]==0 and worker.values[2]==.75
+        finally:
+            await bridge.stop(shutdown=True)
+            for _,writer in clients:
+                writer.close()
+                await writer.wait_closed()
+            feeder.cancel()
+            await asyncio.gather(feeder,return_exceptions=True)
+    run(check())
+
+
+def test_stop_receipt_does_not_credit_a_web_owned_nonzero_output_to_the_card(monkeypatch):
+    from copy import deepcopy
+    async def check():
+        worker,bridge,feeder=await fixture_bridge(monkeypatch,two=True)
+        card=next(iter(bridge.cards.values()))
+        roots=bridge.writable(card.config)
+        status=deepcopy(worker.status())
+        owner=roots[0]
+        other=roots[1]
+        ids=bridge.channels["ao"]
+        status["output_owners"][owner]="web"
+        status["output_owners"][other]="locked"
+        confirmation=status["output_confirmation"]
+        confirmation["requested"][owner]=confirmation["last_ack"][owner]=.75
+        confirmation["requested"][other]=confirmation["last_ack"][other]=.25
+        async def disable(action,args):
+            assert action=="bridge_disable" and args["card"]==card.config["id"]
+            return status
+        bridge.request=disable
+        try:
+            with pytest.raises(ValueError,match="尚未确认"):
+                await bridge.stop_card(card.config["id"])
+            confirmation["requested"][other]=confirmation["last_ack"][other]=0.
+            result=await bridge.stop_card(card.config["id"])
+            assert result["zero_confirmed"]==[ids[other]["id"]]
+            assert result["unaffected"]==[dict(channel_id=ids[owner]["id"],owner="web",target=.75)]
+            assert result["cycle"]==confirmation["last_ack_cycle"]
+            assert "1 路由其他控制方保持" in bridge.events[-1]["message"]
+        finally:
+            await bridge.stop(shutdown=True)
+            feeder.cancel()
+            await asyncio.gather(feeder,return_exceptions=True)
+    run(check())
+
+
+def test_global_stop_keeps_unconfirmed_cards_for_a_retry(monkeypatch):
+    from fastapi import HTTPException
+    async def check():
+        worker,bridge,feeder=await fixture_bridge(monkeypatch,two=True)
+        original=bridge.request
+        cards=set(bridge.cards)
+        attempts=[]
+        async def sometimes_busy(action,args):
+            assert action=="bridge_stop"
+            attempts.append(action)
+            if len(attempts)==1:
+                raise HTTPException(503,"请求尚未投递")
+            if len(attempts)==2:
+                raise HTTPException(504,"回执未知")
+            return await original(action,args)
+        bridge.request=sometimes_busy
+        try:
+            for state in ("pending","unknown"):
+                with pytest.raises(HTTPException):
+                    await bridge.stop()
+                assert bridge.stop_pending and not bridge.server_cards and set(bridge.cards)==cards
+                assert all(not c.authorized and c.stop_protection==state for c in bridge.cards.values())
+            results=await bridge.stop()
+            assert {r["card"] for r in results}==cards and all(r["protection"]=="acknowledged" for r in results)
+            assert not bridge.stop_pending and not bridge.cards and len(attempts)==3
+        finally:
+            await bridge.stop(shutdown=True)
+            feeder.cancel()
+            await asyncio.gather(feeder,return_exceptions=True)
     run(check())
 
 
@@ -582,4 +741,6 @@ def test_output_only_fault_keeps_empty_input_vectors_and_csv_width():
     sample = worker.cycle(time.perf_counter_ns())
     assert sample["raw"] == sample["ai"] == sample["valid"] == sample["flags"] == []
     row = next(csv.reader(io.StringIO(csv_rows([sample]))))
-    assert len(row) == 21 and row[-2:] == ["default", "[]"]
+    assert len(row) == 31 and row[19:21] == ["default", "[]"]
+    assert row[21] == sample["run_id"] and int(row[23]) == sample["cycle_seq"]
+    assert json.loads(row[24])["state"] in ("unknown","confirmed")

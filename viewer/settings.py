@@ -1,9 +1,12 @@
 """源码和单文件共用的版本化配置，修订号防止页面互相覆盖。"""
 from copy import deepcopy
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
-from threading import RLock
+from tempfile import NamedTemporaryFile
+from threading import Lock
+from types import MappingProxyType
 from uuid import uuid4
 from .calibration import channel_name, drive_voltage, validate_profile
 from .generator import validated_period
@@ -245,49 +248,97 @@ def validate(data):
                 startup=startup, buses=result)
 
 
+@contextmanager
+def _staged_file(target, contents):
+    """先在目标目录完整写入临时文件；调用方决定何时原子替换目标。"""
+    stream = NamedTemporaryFile(dir=target.parent, prefix=target.name + ".", suffix=".tmp", delete=False)
+    staged = Path(stream.name)
+    try:
+        with stream:
+            stream.write(contents)
+            stream.flush()
+            os.fsync(stream.fileno())
+        yield staged
+    except BaseException:
+        try:
+            staged.unlink(missing_ok=True)
+        except OSError:
+            pass  # 保留导致保存失败的原始错误。
+        raise
+
+
 class Settings:
     def __init__(self):
         self.path = settings_path()
-        self.error = ""
-        self.lock = RLock()
+        self._write_lock = Lock()
+        self._snapshot_lock = Lock()
         try:
-            self.data = validate(json.loads(self.path.read_text(encoding="utf-8")))
+            self._committed = validate(json.loads(self.path.read_text(encoding="utf-8"))), ""
         except FileNotFoundError:
-            self.data = defaults()
+            self._committed = defaults(), ""
         except (ValueError, OSError) as exc:
-            self.data = defaults()
-            self.error = f"配置需要重新核对，原文件已保留：{exc}"
+            self._committed = defaults(), f"配置需要重新核对，原文件已保留：{exc}"
+
+    def _snapshot(self):
+        # 文档在发布后只读。持锁仅取得引用，复制、校验和磁盘操作都在锁外。
+        with self._snapshot_lock:
+            return self._committed
+
+    @property
+    def data(self):
+        document, _ = self._snapshot()
+        return deepcopy(document)
+
+    @property
+    def error(self):
+        return self._snapshot()[1]
 
     def save(self, data, revision):
-        with self.lock:
-            if revision != self.data["revision"]:
-                raise ValueError("配置已被其他页面修改，请重新读取后保存")
-            checked = validate(data)
-            if checked == self.data and not self.error:
-                return deepcopy(self.data)
-            checked["revision"] = revision+1
-            encoded = json.dumps(checked, ensure_ascii=False, indent=2, allow_nan=False)
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = self.path.with_suffix(".tmp")
-            with temporary.open("w", encoding="utf-8") as stream:
-                stream.write(encoded)
-                stream.flush()
-                os.fsync(stream.fileno())
+        with self._write_lock:
+            committed = self._save_locked(data, revision)
+        return deepcopy(committed)
+
+    def _save_locked(self, data, revision):
+        current, error = self._snapshot()
+        if type(revision) is not int or revision != current["revision"]:
+            raise ValueError("配置已被其他页面修改，请重新读取后保存")
+        checked = validate(data)
+        if checked == current and not error:
+            return current
+        checked["revision"] = integer(revision + 1, 1, 2**53 - 1, "配置修订")
+        formatted = json.dumps(checked, ensure_ascii=False, indent=2, allow_nan=False)
+        encoded = formatted.replace("\n", os.linesep).encode("utf-8")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with _staged_file(self.path, encoded) as temporary:
             if self.path.exists():
-                self.path.with_suffix(".backup.json").write_bytes(self.path.read_bytes())
-                if self.error:
-                    archived = self.path.with_name("settings-before-v4.json")
-                    if not archived.exists():
-                        archived.write_bytes(self.path.read_bytes())
+                previous = self.path.read_bytes()
+                backup = self.path.with_suffix(".backup.json")
+                with _staged_file(backup, previous) as candidate:
+                    candidate.replace(backup)
+                archived = self.path.with_name("settings-before-v4.json")
+                if error and not archived.exists():
+                    with _staged_file(archived, previous) as candidate:
+                        candidate.replace(archived)
             temporary.replace(self.path)
-            self.data, self.error = checked, ""
-            return deepcopy(checked)
+        with self._snapshot_lock:
+            self._committed = checked, ""
+        return checked
+
+
+def _readonly_profile(value):
+    if isinstance(value, dict):
+        return MappingProxyType({key: _readonly_profile(item) for key, item in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_readonly_profile(item) for item in value)
+    return value
 
 
 class BusSettings:
     """单总线运行器使用的配置投影，持久化仍由共享文档串行完成。"""
     def __init__(self, store, bus_id):
         self.store, self.bus_id = store, bus_id
+        self._profile_lock = Lock()
+        self._profile_cache = None
 
     @property
     def path(self):
@@ -299,25 +350,43 @@ class BusSettings:
 
     @property
     def data(self):
-        with self.store.lock:
-            bus = next((b for b in self.store.data["buses"] if b["id"] == self.bus_id), None)
-            if bus is None:
-                raise ValueError("总线配置已删除")
-            result = deepcopy(bus)
-            result.update(version=4, revision=self.store.data["revision"])
-            result["startup"].update(self.store.data["startup"])
-            return result
+        document, _ = self.store._snapshot()
+        return self._project(document)
+
+    @property
+    def channel_profiles(self):
+        """读取已提交修订的不可变通道配置，供源批次及桥接共享。"""
+        with self._profile_lock:
+            document, _ = self.store._snapshot()
+            key = self.store, self.bus_id, document["revision"]
+            cached = self._profile_cache
+            if cached is None or cached[0] != key:
+                cached = key, _readonly_profile(self._bus(document)["channels"])
+                self._profile_cache = cached
+            return cached[1]
+
+    def _bus(self, document):
+        bus = next((b for b in document["buses"] if b["id"] == self.bus_id), None)
+        if bus is None:
+            raise ValueError("总线配置已删除")
+        return bus
+
+    def _project(self, document):
+        result = deepcopy(self._bus(document))
+        result.update(version=4, revision=document["revision"])
+        result["startup"].update(document["startup"])
+        return result
 
     def save(self, data, revision):
-        with self.store.lock:
+        with self.store._write_lock:
             if data.get("id") != self.bus_id:
                 raise ValueError("总线身份不能通过参数保存改变")
             checked = validate_bus(data)
-            document = deepcopy(self.store.data)
+            document = self.store.data
             index = next((i for i, b in enumerate(document["buses"]) if b["id"] == self.bus_id), None)
             if index is None:
                 raise ValueError("总线配置已删除")
             document["buses"][index] = stored_bus(checked)
             document["startup"].update({key:checked["startup"][key] for key in GLOBAL_STARTUP})
-            self.store.save(document, revision)
-            return self.data
+            committed = self.store._save_locked(document, revision)
+        return self._project(committed)

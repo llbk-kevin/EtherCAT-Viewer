@@ -1,0 +1,83 @@
+{
+  "toolchain": {
+    "cmake": "4.4.3",
+    "generator": "Visual Studio 17 2022",
+    "platform": "x64",
+    "windows_sdk": "10.0.26100.0",
+    "toolset": "v143",
+    "vc_tools": "14.44.35207",
+    "msvc": "19.44.35230.0",
+    "visual_studio": "17.14.37906.3",
+    "python": "3.12"
+  },
+  "soem": {
+    "distribution": "pysoem",
+    "version": "1.1.13",
+    "file": "pysoem-1.1.13.tar.gz",
+    "url": "https://files.pythonhosted.org/packages/76/32/69116eb84c8f11a64561080a1401187a904afcaee4d7bd4e9717b0a21d4e/pysoem-1.1.13.tar.gz",
+    "sha256": "4be98d8531e492f2ee5d21f6ef51e51493a10ee1322ed22e909c91a8bcfff950",
+    "pysoem_commit": "8c39bd37b3f1bfa17ba4275151f087b3ef81002c",
+    "soem_gitlink": "f8cb60b05f74e2329e2153640948bb2cef882449",
+    "license": "GPL-2.0 with SOEM linking exception",
+    "local_patches": [
+      {
+        "file": "soem-win32-pdo-trace.patch",
+        "sha256": "9ad4467e1dc8db9e1a55e975af337c833ac59957589f06e9db3adc9767d517c0",
+        "headers": {
+          "soem_pdo_trace.h": "ff6d78b215826b1081514bb5246db23a1909768838eb32676c529d65812f92e4"
+        },
+        "files": {
+          "soem/oshw/win32/nicdrv.c": {
+            "before_sha256": "7f8a201fb7ac4553eea59bfa80d2f519b8936baa81a0a408c689ef4e93585a5a",
+            "after_sha256": "7a5e4122e8f6a60bce332b8ab9dc37b02bc307e8edc133880148d3f3e0d1b0c7"
+          },
+          "soem/oshw/win32/nicdrv.h": {
+            "before_sha256": "dba08f2d233bde2a891c235a054d5748f0a97d883a24ee61aebc1e0e65457d46",
+            "after_sha256": "9a6e63683c8b053d09ee576281535b299119592494f8b8fa64e3e77469ef2975"
+          }
+        }
+      },
+      {
+        "file": "soem-win32-pdo-esc.patch",
+        "sha256": "8983aff0311d8a78a8ef0b1fb57e8c5b3fa3fa26a59164276a6a5fce8745aebf",
+        "headers": {
+          "soem_pdo_esc.h": "4b72552c874f2b450af3cd55b6567512ce1930a439ac04dfecf8b1107ed13c5d"
+        },
+        "files": {
+          "soem/oshw/win32/nicdrv.h": {
+            "before_sha256": "9a6e63683c8b053d09ee576281535b299119592494f8b8fa64e3e77469ef2975",
+            "after_sha256": "facd118b3b4fb6b516328c79ad17819f0a988ee4ac231384924f26cda92cb7b5"
+          },
+          "soem/oshw/win32/nicdrv.c": {
+            "before_sha256": "7a5e4122e8f6a60bce332b8ab9dc37b02bc307e8edc133880148d3f3e0d1b0c7",
+            "after_sha256": "20741a456b642118ff2c50f922d1e5e26a23d5b5e2ac83dcd33d6751c38d798a"
+          },
+          "soem/soem/ethercatmain.c": {
+            "before_sha256": "59885b895d42d73f9ee149644c89cfb62e8d090a8d9fe4d7c17af12952c2dcff",
+            "after_sha256": "7f543d731a8b82c7c132df8fcb1bf1b27409b67999b01618dcac5b3e6088aa52"
+          },
+          "soem/soem/ethercatmain.h": {
+            "before_sha256": "909246a2fadc89dbecad4c6332b3878fecf180f435e0a891210dc3b969909bd2",
+            "after_sha256": "4483392f72addb0a130b1c60411926d4444bbf1fc52afea70ceee1dd18558da7"
+          },
+          "soem/soem/ethercatconfig.c": {
+            "before_sha256": "bac0fae6b00af58c969e4fe947cf97b62684998c0e53506318215f8e075e15af",
+            "after_sha256": "c82684fb66a1129ce2388e662be71dc240d7c917505e904b6f6a49ed54027127"
+          }
+        }
+      }
+    ]
+  },
+  "json": {
+    "version": "3.11.3",
+    "file": "nlohmann-3.11.3-json.hpp",
+    "url": "https://raw.githubusercontent.com/nlohmann/json/v3.11.3/single_include/nlohmann/json.hpp",
+    "release": "https://github.com/nlohmann/json/releases/tag/v3.11.3",
+    "sha256": "9bea4c8066ef4a1c206b2be5a36302f8926f7fdc6087af5d20b417d0cf103ea6"
+  },
+  "json_license": {
+    "file": "nlohmann-3.11.3-LICENSE.MIT",
+    "url": "https://raw.githubusercontent.com/nlohmann/json/v3.11.3/LICENSE.MIT",
+    "sha256": "86b998c792894ccb911a1cb7994f7a9652894e7a094c0b5e45be2f553f45cf14"
+  }
+}

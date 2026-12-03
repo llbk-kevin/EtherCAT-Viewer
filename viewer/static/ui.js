@@ -13,6 +13,16 @@ for(const box of document.querySelectorAll("[data-icon]"))box.replaceChildren(ui
 function infoButton(help){const b=document.createElement("button");b.type="button";b.className="info";b.textContent="i";b.dataset.help=help;b.setAttribute("aria-label","查看说明");return b;}
 for(const button of document.querySelectorAll(".info[data-help]")){const text=button.parentElement.textContent.replace(/\s*i\s*$/,"").trim();button.setAttribute("aria-label","查看"+text+"说明");}
 function moduleIdentity(position,name){return "s"+position+":"+name;}
+function bridgeStopSummary(data){
+  const receipts=data.card_stops||(data.card_stop?[data.card_stop]:[]);
+  const zero=new Set(),unaffected=new Set();
+  for(const receipt of receipts.filter(Boolean)){
+    for(const id of receipt.zero_confirmed||[])zero.add(id);
+    for(const item of receipt.unaffected||[])unaffected.add(item.channel_id);
+  }
+  return "已停止监听"+(zero.size?"；"+zero.size+" 路零目标已获回执":"")+
+    (unaffected.size?"；"+unaffected.size+" 路由其他控制方保持":"");
+}
 const modulePresentation={
   EK1100:{image:"ek1100.png",description:"EtherCAT 耦合器"},
   EL3104:{image:"el3104.png",description:"4 路电压输入"},
@@ -110,4 +120,11 @@ class Notifications{
   history(){const badge=document.getElementById("notification-count"),unread=this.items.filter(i=>!i.read).length;badge.textContent=String(unread);badge.hidden=!unread;const parent=document.getElementById("notification-items");parent.replaceChildren();
     for(const i of this.items.slice(-30).reverse()){const row=document.createElement("p");row.className=i.error?"notification-error-text":"";row.textContent=new Date(i.time).toLocaleTimeString()+" · "+i.message+(i.count>1?"（"+i.count+" 次）":"");parent.append(row);}if(!parent.children.length)parent.textContent="暂无通知";
   }
+}
+function ethercatStateText(value){
+  if(value===null||value===undefined||value==="")return "状态未回读";
+  const state=Number(value);
+  if(!Number.isInteger(state)||state<0)return "状态无法解析";
+  const label={1:"初始化 INIT",2:"预运行 PREOP",3:"引导 BOOT",4:"安全运行 SAFEOP",8:"运行 OP"}[state&15]||"未知状态";
+  return label+((state&16)?" · 错误标志":"");
 }

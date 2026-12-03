@@ -136,18 +136,21 @@ def test_parameter_read_failure_is_not_configuration_mismatch():
                  dict(path=key,value=None,error="参数读取失败（RuntimeError）：设备未返回有效参数",time_ns=3,duration_ms=2),
                  dict(path=key,value="fir60",error=None,time_ns=4,duration_ms=.2),
                  dict(path=key,value="off",error=None,time_ns=5,duration_ms=.2)])
-    hardware.parameter_poll_step = lambda:next(rows)
+    def poll(*_args,**_kwargs):
+        result=next(rows)
+        return dict(result,status="error" if result["error"] else "ok")
+    hardware.parameter_poll_step = poll
     worker.bus, worker.next_parameter_poll = hardware, 999
     events = []
     worker.event = lambda message,*args,**details:events.append((message,details))
-    worker.poll_parameters(1)
-    worker.poll_parameters(2)
+    worker.poll_parameters(1,10000000)
+    worker.poll_parameters(2,10000000)
     field = worker.parameter_readback["fields"][key]
     assert field["last_success_value"] == "off" and field["last_success_ns"] == 1
     assert worker.parameter_readback["values"][key] == "off" and not worker.parameter_drift
-    worker.poll_parameters(3)
-    worker.poll_parameters(4)
-    worker.poll_parameters(5)
+    worker.poll_parameters(3,10000000)
+    worker.poll_parameters(4,10000000)
+    worker.poll_parameters(5,10000000)
     assert [e[0] for e in events] == ["设备参数读取失败","设备参数读取已恢复","设备参数回读与配置不一致","设备参数回读已恢复"]
 
 
@@ -162,7 +165,7 @@ def test_empty_hardware_exception_retains_last_successful_value():
         raise RuntimeError()
     hardware.master.slaves[1].sdo_read = fail
     result = hardware.parameter_poll_step()
-    assert "RuntimeError" in result["error"] and "设备未返回有效参数" in result["error"]
+    assert "RuntimeError" in result["error"] and "设备未返回有效数据" in result["error"]
     assert hardware.parameter_values[key] == "off"
 
 
@@ -184,7 +187,7 @@ def test_event_api_lazy_details_and_manager_only_clear(tmp_path):
         listed = await events(request("manager"))
         assert "before" not in listed["events"][0]
         assert (await event_detail(event["event_id"],request("reader"),listed["generation"]))["event"]["before"] == clip()
-        command = Command(id="clear-1",action="clear_diagnostics",args={"path":str(tmp_path)})
+        command = Command(id="clear-1",sequence=1,action="clear_diagnostics",args={"path":str(tmp_path)})
         with pytest.raises(HTTPException) as denied:
             await commands(command,request("reader"))
         assert denied.value.status_code == 403

@@ -6,6 +6,44 @@ function measurementText({date,x1,y1,x2,y2}){
   return [(date?new Date(date).toLocaleString():"时间未记录"),"测量点 1："+x1+" V → "+y1+" V","测量点 2："+x2+" V → "+y2+" V",
     "增益 "+Number(gain.toPrecision(12))+" · 偏移 "+Number(offset.toPrecision(12))+" V"].join("\n");
 }
+const pollLabels={deferred:"周期预算不足，回读已延后",needs_maintenance:"回读已过期，等待人工零输出维护",
+  partial:"复合参数尚未读全",pending:"等待本轮读取",unavailable:"设备回读不可用",error:"设备参数读取失败",offline:"总线离线",stale:"设备回读已过期"};
+function settingReadback(state,path){
+  const actual=state.parameter_readback;
+  if(!actual)return {};
+  const index=path.length===4&&path[0]==="modules"?Number(path[3]):NaN;
+  const element=v=>Number.isInteger(index)?v?.[index]:v;
+  const key=(Number.isInteger(index)?path.slice(0,-1):path).join("/");
+  const field=actual.fields?.[key],latest=field?.polling||field;
+  let status=latest?.status??(latest?.error?"error":null);
+  let lastNs=latest?.last_success_ns??field?.last_success_ns;
+  let lastValue=latest?.last_success_value??field?.last_success_value??actual.values?.[key];
+  if(key==="hardware/sync"&&!field){
+    const modules=Object.entries(actual.fields||{}).filter(([p])=>p.endsWith("/sync")&&p!==key).map(([,f])=>f.polling||f);
+    const stale=modules.find(f=>f.error||f.status!=="ok"&&f.status!=null);
+    if(stale){
+      status=stale.status||"error";
+      const stamps=modules.map(f=>f.last_success_ns);
+      const relevant=state.hardware_details?.filter(d=>d.kind==="ai"||d.kind==="ao").length;
+      if(relevant===stamps.length&&stamps.every(Number.isFinite))lastNs=Math.min(...stamps);
+    }
+  }
+  const offline=!actual.connected||state.sampleAvailability==="offline";
+  if((offline||state.sampleAvailability==="stale")&&(field||lastValue!==undefined))status=offline?"offline":"stale";
+  if((["stale","expired"].includes(latest?.freshness)||field?.freshness==="expired")&&(!status||status==="ok"))status="stale";
+  if(pollLabels[status]||latest?.error){
+    return {status:status||"error",error:latest?.error,lastValue:element(lastValue),lastNs};
+  }
+  if(offline||state.sampleAvailability==="stale")return {};
+  return {value:element(actual.values?.[key]??latest?.value)};
+}
+function readbackNotice(observation,format){
+  if(!observation.status)return "";
+  const value=observation.lastValue,stamp=observation.lastNs;
+  return (pollLabels[observation.status]||"设备回读未知")+(observation.error?"（"+observation.error+"）":"")+
+    (value===undefined||value===null?" · 尚无成功读数":" · 上次成功值 "+format(value)+
+      (Number.isFinite(stamp)?"（主机单调时间 "+(stamp/1e9).toFixed(3)+" s）":"（时间未记录）"));
+}
 class SettingsPanel{
   constructor(send,notify,managed){this.send=send;this.notify=notify;this.managed=managed;this.store=new DraftStore();this.controls=new Map();this.loading=false;this.state={};this.schema="";this.ready=false;this.config=null;this.module=null;
     this.channelTabs=new Map();this.calibrationMethods=new Map();
@@ -83,10 +121,11 @@ class SettingsPanel{
     const permitted=this.managed()&&!c.busy;for(const input of c.input.matches("input,select")?[c.input]:c.input.querySelectorAll("input,select"))input.disabled=!permitted;
     c.apply.disabled=!permitted||e.conflict||(!e.dirty&&!this.drift(e.path))||(!c.plan&&!c.failure);
     c.apply.textContent=c.busy&&d.type!=="checkbox"?"保存中":c.failure?"重试":c.plan?.mode==="reconnect"?"清零并重连应用":c.plan?.mode==="offline"?"保存参数":d.type!=="checkbox"&&c.applied&&!e.dirty&&!this.drift(e.path)?"已保存":"应用";
-    const {value:observed,error:readError}=this.readback(e.path),saved=settingValueAt(this.config||{},e.path)??e.fallback;
+    const observation=this.readback(e.path),observed=observation.value,saved=settingValueAt(this.config||{},e.path)??e.fallback;
+    const notice=readbackNotice(observation,v=>this.format(v,d));
     const compact=d.type==="checkbox"||!!c.row.closest(".module-config,.channel-profile");
-    const message=compact?(readError?"设备参数读取失败，请重试或查看通信诊断。":this.drift(e.path)?"设备回读为 "+this.format(observed,d)+"，与已保存值 "+this.format(saved,d)+" 不一致。":""):
-      "已保存："+this.format(saved,d)+(readError?" · 实际读取失败":observed!==undefined?" · 实际："+this.format(observed,d):"")+(e.dirty?" · 未应用草稿":"");
+    const message=compact?(notice||(this.drift(e.path)?"设备回读为 "+this.format(observed,d)+"，与已保存值 "+this.format(saved,d)+" 不一致。":"")):
+      "已保存："+this.format(saved,d)+(notice?" · "+notice:observed!==undefined?" · 实际："+this.format(observed,d):"")+(e.dirty?" · 未应用草稿":"");
     if(c.saved.textContent!==message)c.saved.textContent=message;
     c.saved.hidden=!message;
     if(d.type==="checkbox"){
@@ -103,20 +142,68 @@ class SettingsPanel{
       const text=texts.join("\n");if(c.details.textContent!==text)c.details.textContent=text;
     }else c.details.textContent="";
   }
-  readback(path){
-    const actual=this.state.parameter_readback;
-    if(!actual?.connected||["stale","offline"].includes(this.state.sampleAvailability))return {};
-    const index=path.length===4&&path[0]==="modules"?Number(path[3]):NaN;
-    const key=(Number.isInteger(index)?path.slice(0,-1):path).join("/");
-    const error=actual.fields?.[key]?.error;
-    if(error)return {error};
-    const value=actual.values?.[key];
-    return {value:Number.isInteger(index)?value?.[index]:value};
-  }
+  readback(path){return settingReadback(this.state,path);}
   drift(path){const {value}=this.readback(path),saved=settingValueAt(this.config||{},path)??this.controls.get(path.join("/"))?.entry.fallback;return value!==undefined&&saved!=="current"&&!settingSame(value,saved);}
   paint(){for(const c of this.controls.values())this.paintControl(c);}
   updateSyncOptions(){const control=this.controls.get("hardware/sync");if(!control)return;const choices=this.syncOptions(),key=JSON.stringify(choices);if(key===this.syncKey)return;this.syncKey=key;const value=control.entry.draft;control.input.replaceChildren();for(const[v,t]of choices)control.input.add(new Option(t,v));if(!choices.some(([v])=>v===value)){const option=new Option("当前草稿不受设备支持",value);option.disabled=true;control.input.add(option);}control.input.value=value;}
   syncOptions(){const devices=(this.state.hardware_details?.length?this.state.hardware_details:this.capabilities||[]).filter(d=>!['counter','temperature'].includes(d.kind));if(!devices.length)return syncChoices;return syncChoices.filter(([mode])=>mode==="current"||devices.every(d=>d.supported_modes&({freerun:1,sm:2,dc:12}[mode])));}
+  buildMaintenance(parent){
+    const box=document.createElement("div"),note=document.createElement("p"),actions=document.createElement("div"),confirm=document.createElement("div");
+    actions.className=confirm.className="group";note.className="setting-plan";note.setAttribute("role","status");
+    this.maintenance={box,note,actions,confirm,buttons:{}};this.maintenanceSelection=null;
+    const button=(parent,label,fn)=>{
+      const el=document.createElement("button");el.type="button";el.textContent=label;el.onclick=fn;parent.append(el);return el;
+    };
+    for(const [target,label] of [["parameter","读取一项待维护参数"],["diagnostic","读取一项待维护诊断"]]){
+      this.maintenance.buttons[target]=button(actions,label,()=>{
+        this.maintenanceSelection={target,bus:this.state.bus_id,epoch:this.state.connection_epoch??this.state.session};
+        this.paintMaintenance();
+      });
+    }
+    this.maintenance.apply=button(confirm,"确认清零锁定并读取",()=>this.runMaintenance());
+    this.maintenance.apply.className="danger";
+    this.maintenance.cancel=button(confirm,"取消",()=>{this.maintenanceSelection=null;this.paintMaintenance();});
+    box.append(note,actions,confirm);parent.append(box);this.paintMaintenance();
+  }
+  maintenancePending(){
+    const fields=Object.values(this.state.parameter_readback?.fields||{});
+    return {parameter:fields.some(f=>(f.polling||f).status==="needs_maintenance"||
+                 (f.polling||f).maintenance_pending===true),
+            diagnostic:(this.state.diagnostic?.needs_maintenance||0)>0};
+  }
+  paintMaintenance(){
+    const ui=this.maintenance;if(!ui)return;
+    const pending=this.maintenancePending(),epoch=this.state.connection_epoch??this.state.session;
+    const permitted=this.managed()&&this.state.connection==="OP"&&this.state.ready&&epoch!=null&&!this.maintenanceBusy;
+    const selection=this.maintenanceSelection;
+    if(selection&&(!permitted||selection.bus!==this.state.bus_id||selection.epoch!==epoch||!pending[selection.target]))this.maintenanceSelection=null;
+    ui.box.hidden=!this.maintenanceBusy&&!pending.parameter&&!pending.diagnostic;
+    for(const [target,button] of Object.entries(ui.buttons)){button.hidden=!pending[target];button.disabled=!permitted;}
+    ui.actions.hidden=!!this.maintenanceSelection||!!this.maintenanceBusy;
+    ui.confirm.hidden=!this.maintenanceSelection;ui.apply.disabled=!permitted||!this.maintenanceSelection;
+    const name=this.state.bus_name||this.state.bus_id||"当前总线";
+    const message=this.maintenanceBusy?"正在读取一项设备参数或诊断…":this.maintenanceSelection?
+      name+" 将停止输出任务及桥接发布，全路请求物理零值并锁定。确认前后均检查通信回执，结束后保持锁定。":
+      "部分设备读取超出当前 PDO 周期预算。每次人工维护执行一次设备访问，复合字段可能需要多次读取。";
+    if(ui.note.textContent!==message)ui.note.textContent=message;
+  }
+  async runMaintenance(){
+    const selected=this.maintenanceSelection;
+    if(!selected||this.maintenanceBusy)return;
+    this.paintMaintenance();
+    if(this.maintenanceSelection!==selected)return;
+    this.maintenanceSelection=null;this.maintenanceBusy=true;this.paintMaintenance();
+    const bus=this.state.bus_name||selected.bus||"当前总线";
+    try{
+      const response=await this.send("maintenance_read",{target:selected.target});
+      const receipt=response.maintenance??response.result,read=receipt?.readback;
+      if(receipt?.protection?.state!=="acknowledged")throw Error("维护结束时的零输出回执未知，请核对总线状态");
+      const outcome=read?({ok:"本项回读已完成",partial:"已取得部分读数，复合字段仍待维护",
+        deferred:"维护预算不足，本项仍待维护",unavailable:"设备回读不可用",error:"读取失败："+(read.error||"未知原因")}[read.status]||"回读状态未知"):"当前没有待维护项";
+      this.notify(bus+" · "+outcome+" · 已收到零输出回执，输出保持锁定",read?.status==="error");
+    }catch(e){this.notify(bus+" · "+e.message,true);}
+    finally{this.maintenanceBusy=false;this.paintMaintenance();}
+  }
   build(){
     if(!this.config)return;this.controls.clear();
     for(const id of["communication-settings","fault-settings","startup-settings","interface-settings","module-settings"])document.getElementById(id).replaceChildren();
@@ -124,6 +211,7 @@ class SettingsPanel{
     this.field(comm,["hardware","period_ms"],"通信周期 / ms","number",{min:1,max:50,step:"1",fallback:10,help:"主站计划的 PDO 交换间隔。实际间隔与独立 ADC 采样率不同；DC 模式改周期需要重连。"});
     this.field(comm,["hardware","sync"],"电压模块同步模式","select",{options:this.syncOptions(),help:"应用于 EL3104/EL4134。EL5152 和 EL3202 本版使用独立自由运行模式。帧同步和 DC 需要关闭电压输入滤波，关联变化会在应用前列出。"});
     this.field(comm,["hardware","receive_timeout_us"],"收包超时 / μs","number",{min:100,max:20000,step:"1",fallback:2000,help:"等待一轮 PDO 回应的最长时间，太短可能增加接收超时。"});
+    this.buildMaintenance(comm);
     const fault=document.getElementById("fault-settings");
     this.field(fault,["faults","consecutive"],"连续 WKC 异常 / 次","number",{min:1,max:10000,step:"1",fallback:10,help:"连续异常达到阈值时执行故障策略；次数与持续时间任一达到即触发。"});
     this.field(fault,["faults","duration_ms"],"最长容错时间 / ms","number",{min:1,max:10000,step:"1",fallback:500,help:"容错期间冻结确认目标、暂停输入发送。增加该时间可能需要同时增加输出模块看门狗。"});
@@ -294,7 +382,7 @@ class SettingsPanel{
     actions.append(calculate,apply);box.append(actions,note);parent.append(box);
   }
   showModule(){for(const box of document.querySelectorAll("#module-settings [data-module]"))box.hidden=box.dataset.module!==this.module;for(const tab of document.querySelectorAll("#module-tabs [role=tab]")){const selected=tab.dataset.module===this.module;tab.setAttribute("aria-selected",String(selected));tab.tabIndex=selected?0:-1;}try{if(this.module)sessionStorage.setItem("viewer-module",this.module);}catch{}this.revealModule();}
-  render(state){this.state=state;this.renderTypedControls();this.updateSyncOptions();for(const id of["config-open","config-import","config-import-apply"])document.getElementById(id).disabled=!this.managed();const importLabel=document.getElementById("config-import-label");importLabel.classList.toggle("is-disabled",!this.managed());importLabel.setAttribute("aria-disabled",String(!this.managed()));importLabel.tabIndex=this.managed()?0:-1;for(const node of document.querySelectorAll("[data-managed]"))node.disabled=!this.managed();if(!this.config||(state.config_revision!=null&&state.config_revision!==this.config.revision))this.load();for(const control of this.controls.values()){this.paintControl(control);if(!control.definition.instant&&(control.entry.dirty||this.drift(control.entry.path))&&!control.plan&&!control.entry.conflict&&!control.failure&&!control.busy&&!control.previewing&&!control.timer&&this.managed()){control.timer=setTimeout(()=>this.preview(control),120);}}
+  render(state){this.state=state;this.paintMaintenance();this.renderTypedControls();this.updateSyncOptions();for(const id of["config-open","config-import","config-import-apply"])document.getElementById(id).disabled=!this.managed();const importLabel=document.getElementById("config-import-label");importLabel.classList.toggle("is-disabled",!this.managed());importLabel.setAttribute("aria-disabled",String(!this.managed()));importLabel.tabIndex=this.managed()?0:-1;for(const node of document.querySelectorAll("[data-managed]"))node.disabled=!this.managed();if(!this.config||(state.config_revision!=null&&state.config_revision!==this.config.revision))this.load();for(const control of this.controls.values()){this.paintControl(control);if(!control.definition.instant&&(control.entry.dirty||this.drift(control.entry.path))&&!control.plan&&!control.entry.conflict&&!control.failure&&!control.busy&&!control.previewing&&!control.timer&&this.managed()){control.timer=setTimeout(()=>this.preview(control),120);}}
     for(const {heading,origin,channel} of this.channelHeadings||[]){
       const name=channelDisplayName(channel,currentChannelProfiles()),label=channelOrigin(channel,currentBusName());
       if(heading.textContent!==name)heading.textContent=name;

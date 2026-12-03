@@ -2,6 +2,8 @@
 
 在 Windows 上连接 Beckhoff EK1100、EL3104、EL4134、EL5152 和 EL3202，支持多网卡独立总线、多组耦合器、电压、温度和编码器模块、波形发生器、通信诊断，以及中瑞采集卡 TCP 协议桥接。仪表盘运行在本机浏览器中。
 
+当前开发分支由 Python 管理服务配合每总线独立的 C++/SOEM 通信进程运行。原生接入进度、实测范围和待验收项统一见 [第 08 篇](docs/08-原生通信内核与性能对比.md)；GitHub 已发布版本与开发分支的能力以各自发行说明为准。
+
 ![多耦合器拓扑与总线选择](docs/images/ethercat-topology.png)
 
 *六个主页面分别负责拓扑、模块与通道、波形控制、桥接、通信诊断和系统设置。拓扑按总线、耦合器和模块组织，点击模块进入对应的通道与参数。*
@@ -12,16 +14,20 @@
 
 ## 一、下载 EXE 启动
 
-从 [GitHub Releases](https://github.com/llbk-kevin/EtherCAT-Viewer/releases/latest) 下载 Windows x64 单文件 EXE。双击运行，控制台提示服务就绪后自动打开 [仪表盘](http://127.0.0.1:8765/)。运行 EXE 无需安装 Git 或 Python。连接实机要先安装 [Npcap](https://npcap.com/#download)，勾选 **Install Npcap in WinPcap API-compatible Mode**。
+从 [GitHub Releases](https://github.com/llbk-kevin/EtherCAT-Viewer/releases/latest) 下载 Windows x64 单文件 EXE。双击运行，控制台提示服务就绪后自动打开 [仪表盘](http://127.0.0.1:8765/)。运行已打包 EXE 无需安装 Git、Python 或 MSVC 编译工具。连接实机要先安装 [Npcap](https://npcap.com/#download)，勾选 **Install Npcap in WinPcap API-compatible Mode**。
 
 ## 二、从源码启动
 
-安装 [Git for Windows](https://git-scm.com/download/win) 和 [Python 3.12 x64](https://www.python.org/downloads/windows/)，确保 `python.exe` 在 PATH 中。如需访问受限仓库，用已获权限的 GitHub 账号完成 Git Credential Manager 登录。克隆后双击 `start-viewer.cmd`，首次启动会安装 Python 依赖。
+安装 [Git for Windows](https://git-scm.com/download/win)、[Python 3.12 x64](https://www.python.org/downloads/windows/) 和 [第 01 篇列出的固定原生构建工具链](docs/01-安装与首次启动.md)。确保 `python.exe` 在 PATH 中；访问受限副本时按 Git Credential Manager 提示登录。
 
 ```powershell
 git clone https://github.com/llbk-kevin/EtherCAT-Viewer.git
 cd EtherCAT-Viewer
+python viewer/native/build.py --test
+.\start-viewer.cmd
 ```
+
+先构建原生通信进程，再启动管理服务；启动脚本会创建 Python 环境并安装管理服务依赖，不替代原生构建。更新原生代码后需重新构建。
 
 ## 三、连接 EtherCAT 实机
 
@@ -48,6 +54,7 @@ cd EtherCAT-Viewer
 5. [现场现状与验收记录](docs/05-现场现状与验收记录.md)
 6. [开发、打包与发布](docs/06-开发、打包与发布.md)：项目目录与文件职责、目录与文件新增规则、开发规范，以及测试、打包和发布流程。
 7. [中瑞协议桥接与兼容说明](docs/07-中瑞协议桥接与兼容说明.md)
+8. [原生通信内核与性能对比](docs/08-原生通信内核与性能对比.md)（开发阶段、测量基线与验收证据）
 
 第三方依赖的许可与对应源码见 [第三方组件与许可](THIRD-PARTY-NOTICES.md)。
 

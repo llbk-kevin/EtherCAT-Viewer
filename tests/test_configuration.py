@@ -217,17 +217,22 @@ def service(tmp_path,monkeypatch,config=None):
     obj.bus_id = "default"
     obj.manager = None
     obj.config_lock = asyncio.Lock()
-    obj.status = dict(connection="OP",ready=True,period_ms=10,hardware_details=[],output_owners=["web"]*4)
+    obj.status = dict(connection="OP",ready=True,period_ms=10,hardware_details=[],output_owners=["web"]*4,
+                      topology=deepcopy(obj.settings.data["topology"]),interface=obj.settings.data["hardware"]["interface"])
     obj.calls = []
     obj.generation = 1
     obj.manual_lock = False
     obj.publish_intent = True
-    obj.emergency = Event()
+    obj.emergency_seq = 0
+    obj.worker = SimpleNamespace(emergency=lambda:obj.emergency_seq+1)
     obj.operation = None
+    from viewer.supervision import TaskHealth
+    obj.task_health = TaskHealth()
+    obj.service_error = ""
     obj.heartbeat = lambda:None
     obj.record_stop = lambda:None
     obj.journal = SimpleNamespace(log=lambda *args,**kwargs:None)
-    async def stop(_reason):
+    async def stop(_reason,**_options):
         obj.calls.append("stop_bridge")
     obj.bridge = SimpleNamespace(status=lambda:dict(cards=[]),cards={},config=deepcopy(obj.settings.data["bridge"]),stop=stop)
     async def request(action,args):
@@ -281,7 +286,8 @@ def test_topology_confirmation_preserves_name_saved_during_review(tmp_path, monk
     async def request(action, args):
         assert action == "confirm_topology"
         assert args["fingerprint"] == worker_config["topology"]["fingerprint"]
-        return dict(bus_config=deepcopy(worker_config))
+        assert args["config"]["channels"]["default/encoder"]["name"]=="送料轴"
+        return dict(bus_config=deepcopy(args["config"]))
     obj.bridge_request = request
 
     async def review():
@@ -333,6 +339,23 @@ def test_reconnect_zeroes_and_revokes_publication_before_applying(tmp_path,monke
     assert obj.calls == ["stop_bridge","zero","disconnect","configure","connect"]
     assert obj.manual_lock and not obj.publish_intent
     assert obj.settings.data["hardware"]["sync"] == "dc"
+
+
+def test_hardware_edit_does_not_commit_when_reconnect_requires_review(tmp_path,monkeypatch):
+    obj=service(tmp_path,monkeypatch)
+    request=[change(obj.settings.data,["hardware","sync"],"dc")]
+    plan=obj.settings_plan(request)
+    original=obj.bridge_request
+    async def review(action,args):
+        answer=await original(action,args)
+        if action=="connect":
+            return dict(connection="REVIEW",topology={"issues":["从站 5：SDO 0x1A04:02 读取失败"]})
+        return answer
+    obj.bridge_request=review
+    with pytest.raises(SettingError,match="0x1A04:02"):
+        asyncio.run(obj.apply_settings(request,plan["changes"]))
+    assert obj.settings.data["hardware"]["sync"]=="sm" and obj.operation["state"]=="failed"
+    assert obj.calls[-2:]==["disconnect","configure"] and obj.manual_lock
 
 
 def test_unapproved_dependency_never_touches_worker(tmp_path,monkeypatch):

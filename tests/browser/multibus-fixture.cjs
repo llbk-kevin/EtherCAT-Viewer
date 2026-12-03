@@ -17,12 +17,12 @@ function configuration(bus){
 const configs={a:configuration('a'),b:configuration('b')};
 configs.b.hardware.interface='';
 const buses=Object.keys(configs).map(id=>({id,name:'总线 '+id,connection:'OP'}));
-function status(id){const c=configs[id];return{bus_id:id,buses,controller:true,connection:c.hardware.interface?'OP':'DISCONNECTED',ready:!!c.hardware.interface,health:'NORMAL',session:1,connection_epoch:1,seq:1,interface:c.hardware.interface,period_ms:10,config_revision:c.revision,channel_profiles:c.channels,channels:c.topology.channels,devices:c.topology.devices,topology:c.topology,fingerprint:id,output_owners:Array(8).fill('locked'),targets:Array(8).fill(0),bridge:{cards:[],config:c.bridge},parameter_readback:{connected:true,values:{}},hardware_details:[],wkc:9,expected_wkc:9};}
-function sample(id,seq){return{seq,session:1,time_ns:1e9+seq*1e7,ao:Array(8).fill(0),ai:Array(8).fill(0),flags:Array(8).fill({}),valid:Array(8).fill(true),typed:configs[id].topology.channels.typed.map(c=>({channel_id:c.id,kind:c.kind,unit:c.unit,value:c.kind==='counter'?123:null,valid:c.kind==='counter',flags:c.kind==='counter'?{}:{error:true}}))};}
+function status(id){const c=configs[id];return{bus_id:id,buses,run_id:'model-'+id,controller:true,connection:c.hardware.interface?'OP':'DISCONNECTED',ready:!!c.hardware.interface,health:'NORMAL',session:1,connection_epoch:1,seq:1,interface:c.hardware.interface,period_ms:10,config_revision:c.revision,channel_profiles:c.channels,channels:c.topology.channels,devices:c.topology.devices,topology:c.topology,fingerprint:id,output_owners:Array(8).fill('locked'),targets:Array(8).fill(0),bridge:{cards:[],config:c.bridge},parameter_readback:{connected:true,values:{}},hardware_details:[],wkc:9,expected_wkc:9};}
+function sample(id,seq){return{seq,bus_id:id,run_id:'model-'+id,session:1,connection_epoch:1,time_ns:1e9+seq*1e7,ao:Array(8).fill(0),ai:Array(8).fill(0),flags:Array(8).fill({}),valid:Array(8).fill(true),typed:configs[id].topology.channels.typed.map(c=>({channel_id:c.id,kind:c.kind,unit:c.unit,value:c.kind==='counter'?123:null,valid:c.kind==='counter',flags:c.kind==='counter'?{}:{error:true}}))};}
 (async()=>{
  const browser=await chromium.launch({executablePath:'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',headless:true});
  const page=await browser.newPage({viewport:{width:1500,height:1000}}),errors=[],commands=[];
- let configHold=null,adapterHold=null,adapterArrived,failConfig=false;
+ let configHold=null,adapterHold=null,adapterArrived,failConfig=false,stopReply=null;
  page.setDefaultTimeout(7000);page.on('pageerror',e=>{errors.push(e.message);console.error('PAGE ERROR',e.message)});
  await page.route('http://127.0.0.1:18888/**',async route=>{
   const url=new URL(route.request().url()),id=url.searchParams.get('bus_id')||'a';let data;
@@ -36,7 +36,8 @@ function sample(id,seq){return{seq,session:1,time_ns:1e9+seq*1e7,ao:Array(8).fil
   else if(url.pathname==='/api/events')data={events:[],generation:'g',error:''};
   else if(url.pathname==='/api/diagnostics/history')data={rows:[]};
   else if(url.pathname==='/api/commands'){const body=route.request().postDataJSON();commands.push(body);data={ok:true,result:status(body.args.bus_id||'a'),config:configs[body.args.bus_id||'a']};if(body.action==='preview_settings')data.plan={mode:body.args.changes.every(c=>c.path.at(-1)==='name')?'live':'reconnect',changes:body.args.changes,noop:false};
-   if(body.action==='apply_settings'){const c=configs[body.args.bus_id];for(const change of body.args.changes){let target=c;for(const key of change.path.slice(0,-1))target=target[key];target[change.path.at(-1)]=change.value;}c.revision++;data.config=c;data.result=status(body.args.bus_id);}}
+   if(body.action==='apply_settings'){const c=configs[body.args.bus_id];for(const change of body.args.changes){let target=c;for(const key of change.path.slice(0,-1))target=target[key];target[change.path.at(-1)]=change.value;}c.revision++;data.config=c;data.result=status(body.args.bus_id);}
+   if(body.action==='bridge_stop'&&stopReply){Object.assign(data,stopReply);stopReply=null;}}
   else{const file=path.join(root,'viewer/static',url.pathname==='/'?'index.html':url.pathname.replace('/static/',''));try{const body=await fs.readFile(file);return route.fulfill({body,contentType:file.endsWith('.js')?'text/javascript':file.endsWith('.css')?'text/css':file.endsWith('.png')?'image/png':'text/html'});}catch{return route.fulfill({status:404,body:''});}}
   return route.fulfill({json:data});
  });
@@ -44,6 +45,56 @@ function sample(id,seq){return{seq,session:1,time_ns:1e9+seq*1e7,ao:Array(8).fil
  await page.goto('http://127.0.0.1:18888/');
  await page.evaluate(packet=>window.__fakeSocket.onmessage({data:JSON.stringify(packet)}),{kind:'hello',token:'fixture',bus_id:'a',status:status('a'),samples:[sample('a',1)]});
  await page.waitForSelector('#module-tabs [role=tab]',{state:'attached'});
+
+ // REVIEW 使用完整发现结果，即使某片 PDO 读取失败也展示整条链。
+ const pdoIssue='从站 5 EL3104 PDO 读取失败：等待设备响应超时';
+ const discoveredDevices=configs.a.topology.devices.map(device=>({
+  ...device,state:null,al_status:null,state_freshness:'unknown',
+  issues:device.position===5?[pdoIssue]:[]
+ }));
+ const discovery={...configs.a.topology,devices:discoveredDevices,issues:[pdoIssue],can_confirm:false};
+ const reviewing={...status('a'),connection:'REVIEW',ready:false,devices:discoveredDevices,
+  discovery,reason:'请核对本次发现的拓扑',wkc:null,expected_wkc:null};
+ await page.evaluate(packet=>window.__fakeSocket.onmessage({data:JSON.stringify(packet)}),{bus_id:'a',status:reviewing,samples:[]});
+ assert.equal(await page.locator('#connection').textContent(),'待核对拓扑');
+ assert.equal(await page.locator('#station-count').textContent(),'8 从站');
+ assert.equal(await page.locator('.station-group').count(),2);
+ assert.match(await page.locator('#bus-summary').textContent(),/8 个从站 · 2 组耦合器/);
+ assert.equal(await page.locator('#devices tr').count(),8);
+ const unknownStates=await page.locator('#devices tr td:nth-child(3)').allTextContents();
+ assert.ok(unknownStates.every(value=>value==='状态未回读'));
+ assert.doesNotMatch(await page.locator('#devices').textContent(),/运行 OP/);
+ assert.match(await page.locator('#devices tr').nth(4).textContent(),/从站 5 EL3104 PDO 读取失败/);
+ assert.equal(await page.locator('#topology-review-issues li').textContent(),pdoIssue);
+ assert.equal(await page.locator('#confirm-topology').isDisabled(),true);
+ await page.waitForFunction(()=>[...document.querySelectorAll('#topology img')].every(image=>image.complete&&image.naturalWidth>0));
+ assert.equal(await page.locator('#topology img').count(),8);
+ for(const device of discoveredDevices){
+  await page.click('#topology .module-link[data-module="'+device.module_id+'"]');
+  assert.equal(await page.locator('[data-page=calibration]').getAttribute('aria-current'),'page');
+  assert.equal(await page.locator('#module-tabs [data-module="'+device.module_id+'"]').getAttribute('aria-selected'),'true');
+  await page.click('[data-page=ethercat]');
+ }
+ assert.equal(await page.locator('#confirm-topology').isDisabled(),true);
+
+ const reviewableDevices=discoveredDevices.map(device=>({...device,state:'0x02',al_status:'0x0000',state_freshness:'discovery',issues:[]}));
+ const reviewable={...reviewing,devices:reviewableDevices,
+  discovery:{...discovery,devices:reviewableDevices,issues:[],can_confirm:true}};
+ await page.evaluate(packet=>window.__fakeSocket.onmessage({data:JSON.stringify(packet)}),{bus_id:'a',status:reviewable,samples:[]});
+ assert.equal(await page.locator('#topology-review').isVisible(),true);
+ assert.equal(await page.locator('#confirm-topology').isDisabled(),false);
+ assert.equal(await page.locator('#topology-review-issues li').count(),0);
+ assert.ok((await page.locator('#devices tr td:nth-child(3)').allTextContents()).every(value=>value==='预运行 PREOP'));
+
+ // OP 状态清除 discovery 展示别名，保留原始描述符不能重新打开核对面板。
+ const running={...status('a'),discovery:null,discovery_descriptors:discoveredDevices,topology_review_required:false};
+ await page.evaluate(packet=>window.__fakeSocket.onmessage({data:JSON.stringify(packet)}),{bus_id:'a',status:running,samples:[sample('a',2)]});
+ assert.equal(await page.locator('#connection').textContent(),'已连接 · OP');
+ assert.equal(await page.locator('#topology-review').isVisible(),false);
+ assert.equal(await page.locator('#station-count').textContent(),'8 从站');
+ assert.ok((await page.locator('#devices tr td:nth-child(3)').allTextContents()).every(value=>value==='运行 OP'));
+ assert.doesNotMatch(await page.locator('#devices').textContent(),/PDO 读取失败/);
+
  assert.equal(await page.locator('.station-group').count(),2);
  await page.waitForFunction(()=>[...document.querySelectorAll('#topology img')].every(i=>i.complete&&i.naturalWidth>0));
  assert.equal(await page.locator('#topology img').count(),8);
@@ -103,6 +154,49 @@ function sample(id,seq){return{seq,session:1,time_ns:1e9+seq*1e7,ao:Array(8).fil
  assert.equal(await page.locator('#adapters').inputValue(),'');assert.equal(await page.locator('#retry').isDisabled(),true);
  failConfig=false;await page.selectOption('#bus-select','a');await page.waitForFunction(()=>!switchingBus);
  assert.equal(await page.locator('#adapters').inputValue(),'nic-a');
+
+ // 停止未获完整回执时保持停止重试，禁止重新监听和对已关闭监听的卡授权。
+ const savedCard=await page.evaluate(()=>structuredClone(bridgePanel.draft.cards[0]));
+ savedCard.ao=['am2:ao1','am2:ao2'];savedCard.ao_writable=[true,true];
+ configs.a.bridge.cards=[savedCard];configs.a.revision++;
+ const pushBridge=runtime=>page.evaluate(packet=>window.__fakeSocket.onmessage({data:JSON.stringify(packet)}),
+  {bus_id:'a',status:{...status('a'),bridge:{config:configs.a.bridge,...runtime}},samples:[]});
+ const liveCard={id:savedCard.id,address:'127.0.0.1:'+savedCard.port,listening:true,
+  authorized:false,controller:null,connections:0,physical_ao:[0,0],sessions:[],error:''};
+ await pushBridge({active:true,stop_pending:false,cards:[liveCard]});
+ await page.waitForFunction(revision=>settingsPanel.config.revision===revision,configs.a.revision);
+ await page.click('#bridge-reload');
+ assert.equal(await page.locator('#bridge-runtime .authorize').isDisabled(),false);
+ await pushBridge({active:false,stop_pending:true,cards:[{...liveCard,listening:false,error:'零目标回执待确认，可重试停止'}]});
+ assert.equal(await page.locator('#bridge-runtime .authorize').isDisabled(),true);
+ assert.equal(await page.locator('#bridge-runtime .stop-card').isDisabled(),false);
+ assert.equal(await page.locator('#bridge-stop').isDisabled(),false);
+ assert.equal(await page.locator('#bridge-start').isDisabled(),true);
+ stopReply={card_stop:{zero_confirmed:['am2:ao1'],unaffected:[{channel_id:'am2:ao2',owner:'web'}]}};
+ await page.click('#bridge-runtime .stop-card');
+ await page.waitForFunction(()=>document.querySelector('#notifications .notification:last-child')?.textContent.includes('1 路零目标已获回执；1 路由其他控制方保持'));
+ assert.equal(commands.at(-1).action,'bridge_stop');assert.equal(commands.at(-1).args.card,savedCard.id);
+ assert.equal(commands.at(-1).args.bus_id,'a');
+ assert.doesNotMatch(await page.locator('#notifications .notification').last().textContent(),/全路|全部|2 路零目标/);
+
+ // 无活动监听卡仍可能有待收尾输出；stop_pending 本身必须保留批量重试入口。
+ await pushBridge({active:false,stop_pending:true,cards:[]});
+ assert.equal(await page.locator('#bridge-stop').isDisabled(),false);
+ assert.equal(await page.locator('#bridge-start').isDisabled(),true);
+ assert.equal(await page.locator('#bridge-runtime .start-card').isDisabled(),true);
+ stopReply={card_stops:[
+  {zero_confirmed:[],unaffected:[{channel_id:'am2:ao2',owner:'web'}]},
+  {zero_confirmed:[],unaffected:[{channel_id:'am2:ao2',owner:'web'}]}
+ ]};
+ await page.click('#bridge-stop');
+ await page.waitForFunction(()=>document.querySelector('#notifications .notification:last-child')?.textContent==='✓已停止监听；1 路由其他控制方保持×');
+ assert.equal(commands.at(-1).action,'bridge_stop');assert.equal(commands.at(-1).args.card,undefined);
+ assert.doesNotMatch(await page.locator('#notifications .notification').last().textContent(),/零目标|归零/);
+ await pushBridge({active:false,stop_pending:false,cards:[]});
+ assert.equal(await page.locator('#bridge-start').isDisabled(),false);
+ assert.equal(await page.locator('#bridge-runtime .start-card').isDisabled(),false);
+ assert.equal(await page.locator('#bridge-stop').isDisabled(),true);
+
  await page.setViewportSize({width:390,height:844});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),390);
  await page.focus('[data-page=diagnostics]');
  await page.waitForFunction(()=>{

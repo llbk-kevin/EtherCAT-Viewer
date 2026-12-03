@@ -91,6 +91,7 @@ class BridgePanel {
     this.field(group,"客户端自动重新接管",this.select([["yes","允许 · 先归零"],["no","等待再次授权"]],card.auto_reauthorize?"yes":"no",v=>card.auto_reauthorize=v==="yes"));
     this.field(group,"原版 AO 量程",this.select([["original","中瑞 0–3.3 V"],["bipolar","映射 −10 至 +10 V"]],card.ao_range,v=>card.ao_range=v),"原版码值 0 在双极性映射下是 −10 V；人工清零始终请求物理 0 V。扩展输出直接使用物理电压。");
     this.field(group,"采样策略",this.select([["hold","兼容保持 · 补点"],["native","真实采样 · 不补点"]],card.sampling,v=>card.sampling=v),"保持补点不会增加实际测量细节。采样能力与有效源速率见本卡运行详情。");
+    if(card.profile==="legacy")this.field(group,"源数据缺口",this.select([["pause","暂停，恢复后继续"],["strict","结束采集并断开控制连接"]],card.source_gap_policy||"pause",v=>card.source_gap_policy=v),"原版报文没有完整的时间缺口字段。暂停模式兼容旧客户端，但不能把恢复前后的数据解释为连续采样；严格模式只停止本卡，并按 TCP 失联策略处理输出。");
     this.field(group,"发送批量 / ms",this.input(card.send_ms,"number",v=>card.send_ms=v,5,1000));
     this.field(group,"积压上限 / ms",this.input(card.backlog_ms,"number",v=>card.backlog_ms=v,100,10000));
     if(card.profile==="extended")for(const kind of["ai","ao"]){
@@ -136,13 +137,13 @@ class BridgePanel {
   }
   drawRuntime(){
     const runtime=document.getElementById("bridge-runtime"),card=this.state.bridge?.cards?.find(c=>c.id===this.selected),key=card?.id||"offline-"+this.selected;
-    if(this.runtimeKey!==key){this.runtimeKey=key;runtime.replaceChildren();const box=document.createElement("article");box.className="panel bridge-status";box.innerHTML='<div class="section-head"><h3>本卡运行状态</h3><div class="group"><button class="start-card">开始监听本卡</button><button class="authorize">允许 TCP 控制本卡输出</button><button class="stop-card">停止本卡并清零</button></div></div><p class="owner-line"></p><p class="card-error warning"></p><details><summary>采样与发送详情</summary><p class="source-line muted"></p><p class="stats-line muted"></p></details>';box.querySelector(".start-card").onclick=()=>this.post("bridge_start",{card:this.selected});box.querySelector(".authorize").onclick=()=>this.post("bridge_authorize",{card:this.selected});box.querySelector(".stop-card").onclick=()=>this.post("bridge_stop",{card:this.selected});runtime.append(box);}
+    if(this.runtimeKey!==key){this.runtimeKey=key;runtime.replaceChildren();const box=document.createElement("article");box.className="panel bridge-status";box.innerHTML='<div class="section-head"><h3>本卡运行状态</h3><div class="group"><button class="start-card">开始监听本卡</button><button class="authorize">允许 TCP 控制本卡输出</button><button class="stop-card">停止本卡并释放输出</button></div></div><p class="owner-line"></p><p class="card-error warning"></p><details><summary>采样与发送详情</summary><p class="source-line muted"></p><p class="stats-line muted"></p></details>';box.querySelector(".start-card").onclick=()=>this.post("bridge_start",{card:this.selected});box.querySelector(".authorize").onclick=()=>this.post("bridge_authorize",{card:this.selected});box.querySelector(".stop-card").onclick=()=>this.post("bridge_stop",{card:this.selected});runtime.append(box);}
     const box=runtime.firstElementChild;if(!box)return;box.hidden=!this.selected;const saved=this.remote?.cards.find(c=>c.id===this.selected),writable=!!saved?.ao.some((id,i)=>id&&saved.ao_writable[i]);
     box.querySelector(".owner-line").textContent=card?(card.address+" · "+(card.controller?(writable?"控制端 ":"采集端 ")+card.controller:!writable?"仅采集 · 无可写 AO":card.authorized?"已授权，等待客户端":"输出未授权")+" · "+card.connections+" 个连接 · AO "+card.physical_ao.map(v=>Number.isFinite(v)?v.toFixed(3)+" V":"—").join(" / ")):"本卡尚未监听";
     box.querySelector(".card-error").textContent=card?.error||"";
     box.querySelector(".source-line").textContent="有效采集源 "+(Number.isFinite(this.state.bridge?.native_hz)?this.state.bridge.native_hz.toFixed(1)+" Hz":"—")+"；补点重复上一有效电压，不代表新增采样。";
     box.querySelector(".stats-line").textContent=(card?.sessions||[]).map(s=>(s.controller?(writable?"控制":"采集"):"只读")+" "+s.peer+" · "+(s.rate_hz??"—")+" 逻辑 Hz · 有效源 "+s.sources+" · 补点 "+s.held+" · 积压 "+s.queued_bytes+" B · 延迟 "+(s.latency_ms?.toFixed(1)??"—")+" ms").join("；")||"无客户端采集任务";
-    const ok=this.state.controller&&!this.pending;box.querySelector(".start-card").disabled=!ok||!this.state.ready||this.dirty||!!card||!this.draft?.cards.find(c=>c.id===this.selected)?.enabled;box.querySelector(".authorize").textContent=writable?"允许 TCP 控制本卡输出":"无需 AO 写入授权";box.querySelector(".authorize").disabled=!ok||!this.state.ready||!card||!writable||!!card.controller||card.authorized;box.querySelector(".stop-card").disabled=!ok||!card;
+    const ok=this.state.controller&&!this.pending;box.querySelector(".start-card").disabled=!ok||!this.state.ready||this.state.bridge?.stop_pending||this.dirty||!!card||!this.draft?.cards.find(c=>c.id===this.selected)?.enabled;box.querySelector(".authorize").textContent=writable?"允许 TCP 控制本卡输出":"无需 AO 写入授权";box.querySelector(".authorize").disabled=!ok||!this.state.ready||!card||card.listening===false||!writable||!!card.controller||card.authorized;box.querySelector(".stop-card").disabled=!ok||!card;
   }
   renderControls(){
     const permitted=this.state.controller&&!this.pending,active=new Set((this.state.bridge?.cards||[]).map(c=>c.id));
@@ -150,8 +151,8 @@ class BridgePanel {
     for(const id of["bridge-add","bridge-reload"]){const button=document.getElementById(id);if(button)button.disabled=!permitted;}
     document.getElementById("bridge-verify").disabled=!permitted||!this.state.fingerprint||!!this.state.bridge?.active;
     document.getElementById("bridge-save").disabled=!permitted||!this.draft||!this.dirty||this.conflict;
-    document.getElementById("bridge-start").disabled=!permitted||!this.state.ready||this.dirty||!this.draft?.cards.some(c=>c.enabled&&!active.has(c.id));
-    document.getElementById("bridge-stop").disabled=!permitted||!this.state.bridge?.active;
+    document.getElementById("bridge-start").disabled=!permitted||!this.state.ready||this.state.bridge?.stop_pending||this.dirty||!this.draft?.cards.some(c=>c.enabled&&!active.has(c.id));
+    document.getElementById("bridge-stop").disabled=!permitted||!(this.state.bridge?.active||this.state.bridge?.stop_pending||active.size);
     const status=document.getElementById("bridge-config-state");
     let label=this.saveFeedback||"";
     if(this.conflict)label="后台同时修改了卡配置，草稿保留；请放弃草稿后重新核对。";

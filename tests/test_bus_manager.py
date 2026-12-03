@@ -10,7 +10,8 @@ def test_global_zero_revokes_every_lease_before_waiting_for_acknowledgements():
     actions = []
     manager = BusManager.__new__(BusManager)
     def runtime(name, fail=False):
-        async def stop(reason):
+        async def stop(reason,**options):
+            assert options["emergency"]
             actions.append((name,"stop"))
         async def request(action,args):
             assert actions[:2] == [("A","revoke"),("B","revoke")]
@@ -40,6 +41,7 @@ def test_import_closes_old_runtimes_before_replacing_settings_and_restores_after
     from viewer.settings import Settings,bus_defaults
     monkeypatch.setattr("viewer.settings.settings_path",lambda:tmp_path/"settings.json")
     manager=BusManager.__new__(BusManager)
+    manager.closing=False
     manager.settings=Settings()
     old=manager.settings.data["buses"][0]["id"]
     manager.lock=asyncio.Lock()

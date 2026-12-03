@@ -1,0 +1,525 @@
+--- a/soem/oshw/win32/nicdrv.h
++++ b/soem/oshw/win32/nicdrv.h
+@@ -21,6 +21,11 @@
+ #include <pcap.h>
+ #include <Packet32.h>
+ #include "soem_pdo_trace.h"
++#include "soem_pdo_esc.h"
++#define ECV_WIN32_PDO_ESC 1
++
++/** Windows port redundancy modes, also used by the optional PDO extension. */
++enum { ECT_RED_NONE, ECT_RED_DOUBLE };
+ 
+ /** pointer structure to Tx and Rx stacks */
+ typedef struct
+@@ -37,6 +42,7 @@
+    ec_bufT     (*rxbuf)[EC_MAXBUF];
+    /** rx buffer status fields */
+    int         (*rxbufstat)[EC_MAXBUF];
++   int         (*rxlength)[EC_MAXBUF];
+    /** received MAC source address (middle word) */
+    int         (*rxsa)[EC_MAXBUF];
+ } ec_stackT;
+@@ -50,6 +56,7 @@
+    ec_bufT rxbuf[EC_MAXBUF];
+    /** rx buffer status */
+    int rxbufstat[EC_MAXBUF];
++   int rxlength[EC_MAXBUF];
+    /** rx MAC source address */
+    int rxsa[EC_MAXBUF];
+    /** temporary rx buffer */
+@@ -65,6 +72,7 @@
+    ec_bufT rxbuf[EC_MAXBUF];
+    /** rx buffer status */
+    int rxbufstat[EC_MAXBUF];
++   int rxlength[EC_MAXBUF];
+    /** rx MAC source address */
+    int rxsa[EC_MAXBUF];
+    /** temporary rx buffer */
+@@ -89,6 +97,11 @@
+    CRITICAL_SECTION tx_mutex;
+    CRITICAL_SECTION rx_mutex;
+    soem_pdo_trace_t *pdo_trace; /* Non-NULL only for an observed owner-thread PDO. */
++   ecv_pdo_esc_read_t *pdo_esc_read;
++   uint8 pdo_segment[EC_MAXBUF];
++   uint8 pdo_dc_valid;
++   uint8 pdo_map_segment_overflow;
++   uint32 last_caplen, last_wirelen;
+ } ecx_portt;
+ 
+ extern const uint16 priMAC[3];
+--- a/soem/oshw/win32/nicdrv.c
++++ b/soem/oshw/win32/nicdrv.c
+@@ -46,15 +46,6 @@
+ 
+ #endif
+ 
+-/** Redundancy modes */
+-enum
+-{
+-    /** No redundancy, single NIC mode */
+-    ECT_RED_NONE,
+-    /** Double redundant NIC connection */
+-    ECT_RED_DOUBLE
+-};
+-
+ /** Primary source MAC address used for EtherCAT.
+  * This address is not the MAC address used from the NIC.
+  * EtherCAT does not care about MAC addressing, but it is used here to
+@@ -212,6 +203,7 @@
+          port->redport->stack.tempbuf     = &(port->redport->tempinbuf);
+          port->redport->stack.rxbuf       = &(port->redport->rxbuf);
+          port->redport->stack.rxbufstat   = &(port->redport->rxbufstat);
++         port->redport->stack.rxlength    = &(port->redport->rxlength);
+          port->redport->stack.rxsa        = &(port->redport->rxsa);
+          ecx_clear_rxbufstat(&(port->redport->rxbufstat[0]));
+       }
+@@ -229,6 +221,8 @@
+       port->sockhandle        = NULL;
+       port->lastidx           = 0;
+       port->pdo_trace         = NULL;
++      port->pdo_esc_read      = NULL;
++      port->pdo_dc_valid      = 0;
+       port->redstate          = ECT_RED_NONE;
+       port->stack.sock        = &(port->sockhandle);
+       port->stack.txbuf       = &(port->txbuf);
+@@ -236,6 +230,7 @@
+       port->stack.tempbuf     = &(port->tempinbuf);
+       port->stack.rxbuf       = &(port->rxbuf);
+       port->stack.rxbufstat   = &(port->rxbufstat);
++      port->stack.rxlength    = &(port->rxlength);
+       port->stack.rxsa        = &(port->rxsa);
+       ecx_clear_rxbufstat(&(port->rxbufstat[0]));
+       psock = &(port->sockhandle);
+@@ -332,6 +327,8 @@
+       }
+    }
+    port->rxbufstat[idx] = EC_BUF_ALLOC;
++   port->pdo_segment[idx] = 0;
++   port->rxlength[idx] = 0;
+    if (port->redstate != ECT_RED_NONE)
+       port->redport->rxbufstat[idx] = EC_BUF_ALLOC;
+    port->lastidx = idx;
+@@ -374,6 +371,9 @@
+    }
+    lp = (*stack->txbuflength)[idx];
+    (*stack->rxbufstat)[idx] = EC_BUF_TX;
++   if (!stacknumber && port->pdo_esc_read && port->pdo_esc_read->state == ECV_ESC_APPENDED &&
++       port->pdo_esc_read->index == idx)
++      port->pdo_esc_read->send_qpc = pdo_trace_qpc();
+    rval = pcap_sendpacket(*stack->sock, (*stack->txbuf)[idx], lp);
+    if (port->pdo_trace)
+       pdo_trace_send(port->pdo_trace, idx, rval);
+@@ -453,22 +453,48 @@
+    if (port->pdo_trace)
+    {
+       pdo_trace_poll(port->pdo_trace, res);
+-      if (res > 0)
++      if (res > 0 && header && pkt_data)
+          pdo_trace_frame(port->pdo_trace, stack, requested, header, pkt_data);
+    }
+-   if (res <=0 )
++   if (res <= 0 || !header || !pkt_data || header->caplen > header->len)
+    {
+      port->tempinbufs = 0;
+       return 0;
+    }
+-   bytesrx = header->len;
+-   if (bytesrx > lp)
+-   {
+-      bytesrx = lp;
++   /* Only captured bytes can be copied, even if the on-wire count is larger. */
++   {
++      const unsigned captured = header->caplen;
++      port->last_caplen = captured;
++      port->last_wirelen = header->len;
++      bytesrx = captured > (unsigned)lp ? lp : (int)captured;
+    }
+    memcpy(*stack->tempbuf, pkt_data, bytesrx);
+    port->tempinbufs = bytesrx;
+-   return (bytesrx > 0);
++   return bytesrx >= (int)(ETH_HEADERSIZE + EC_HEADERSIZE);
++}
++
++static int ecv_rx_wkc(ecx_portt *port, ec_stackT *stack, uint8 idx, const uint8 *rx, int captured)
++{
++   const int sent = (*stack->txbuflength)[idx] - (int)ETH_HEADERSIZE;
++   const uint8 *tx = &(*stack->txbuf)[idx][ETH_HEADERSIZE];
++   int visible;
++   if (sent < (int)(EC_HEADERSIZE + EC_WKCSIZE) || sent > (int)(EC_BUFSIZE - ETH_HEADERSIZE))
++      return EC_OTHERFRAME;
++   if (captured > sent) captured = sent;
++   visible = ecv_visible(rx, captured);
++   if (visible < (int)(EC_HEADERSIZE + EC_WKCSIZE) || rx[EC_CMDOFFSET+1] != idx)
++      return EC_OTHERFRAME;
++   if (port->pdo_segment[idx])
++   {
++      const int size = ecv_le16(tx + 8) & 0x07ff;
++      if (!ecv_matching_datagram(rx, visible, tx, sent, EC_CMDOFFSET, size)) return EC_OTHERFRAME;
++      return ecv_le16(rx + EC_HEADERSIZE + size);
++   }
++   /* Legacy non-PDO APIs consume the trailer. A short capture cannot supply
++    * an ACK from stale bytes in the reused receive buffer. */
++   if ((ecv_le16(rx) & 0x07ff) + 2 > visible || (port->redstate == ECT_RED_NONE &&
++       (visible != sent || rx[EC_CMDOFFSET] != tx[EC_CMDOFFSET]))) return EC_OTHERFRAME;
++   return ecv_le16(rx + visible - EC_WKCSIZE);
+ }
+ 
+ /** Non blocking receive frame function. Uses RX buffer and index to combine
+@@ -489,7 +515,6 @@
+  */
+ int ecx_inframe(ecx_portt *port, uint8 idx, int stacknumber)
+ {
+-   uint16  l;
+    int     rval;
+    uint8   idxf;
+    ec_etherheadert *ehp;
+@@ -506,13 +531,13 @@
+       stack = &(port->redport->stack);
+    }
+    rval = EC_NOFRAME;
++   if (idx >= EC_MAXBUF) return EC_NOFRAME;
+    rxbuf = &(*stack->rxbuf)[idx];
+    /* check if requested index is already in buffer ? */
+    if ((idx < EC_MAXBUF) && ((*stack->rxbufstat)[idx] == EC_BUF_RCVD))
+    {
+-      l = (*rxbuf)[0] + ((uint16)((*rxbuf)[1] & 0x0f) << 8);
+-      /* return WKC */
+-      rval = ((*rxbuf)[l] + ((uint16)(*rxbuf)[l + 1] << 8));
++      rval = ecv_rx_wkc(port, stack, idx, *rxbuf, (*stack->rxlength)[idx]);
++      if (rval <= EC_NOFRAME) { (*stack->rxbufstat)[idx] = EC_BUF_TX; return EC_OTHERFRAME; }
+       /* mark as completed */
+       (*stack->rxbufstat)[idx] = EC_BUF_COMPLETE;
+       if (port->pdo_trace)
+@@ -530,37 +555,33 @@
+          if (ehp->etype == htons(ETH_P_ECAT))
+          {
+             ecp =(ec_comt*)(&(*stack->tempbuf)[ETH_HEADERSIZE]);
+-            l = etohs(ecp->elength) & 0x0fff;
+             idxf = ecp->index;
+-            /* found index equals requested index ? */
+-            if (idxf == idx)
++            if (idxf < EC_MAXBUF && (*stack->rxbufstat)[idxf] == EC_BUF_TX)
+             {
+-               /* yes, put it in the buffer array (strip ethernet header) */
+-               memcpy(rxbuf, &(*stack->tempbuf)[ETH_HEADERSIZE], (*stack->txbuflength)[idx] - ETH_HEADERSIZE);
+-               /* return WKC */
+-               rval = ((*rxbuf)[l] + ((uint16)((*rxbuf)[l + 1]) << 8));
+-               /* mark as completed */
+-               (*stack->rxbufstat)[idx] = EC_BUF_COMPLETE;
+-               /* store MAC source word 1 for redundant routing info */
+-               (*stack->rxsa)[idx] = ntohs(ehp->sa1);
+-               if (port->pdo_trace)
+-                  pdo_trace_match(port->pdo_trace, 0);
+-            }
+-            else
+-            {
+-               /* check if index exist and someone is waiting for it */
+-               if (idxf < EC_MAXBUF && (*stack->rxbufstat)[idxf] == EC_BUF_TX)
++               const uint8 *payload = &(*stack->tempbuf)[ETH_HEADERSIZE];
++               int copied = port->tempinbufs - (int)ETH_HEADERSIZE;
++               const int wanted = (*stack->txbuflength)[idxf] - (int)ETH_HEADERSIZE;
++               const int wkc = ecv_rx_wkc(port, stack, idxf, payload, copied);
++               if (wkc > EC_NOFRAME)
+                {
+-                  rxbuf = &(*stack->rxbuf)[idxf];
+-                  /* put it in the buffer array (strip ethernet header) */
+-                  memcpy(rxbuf, &(*stack->tempbuf)[ETH_HEADERSIZE], (*stack->txbuflength)[idxf] - ETH_HEADERSIZE);
+-                  /* mark as received */
+-                  (*stack->rxbufstat)[idxf] = EC_BUF_RCVD;
++                  if (copied > wanted) copied = wanted;
++                  memcpy(&(*stack->rxbuf)[idxf], payload, copied);
++                  (*stack->rxlength)[idxf] = copied;
+                   (*stack->rxsa)[idxf] = ntohs(ehp->sa1);
+-               }
+-               else
+-               {
+-                  /* strange things happened */
++                  if (port->pdo_esc_read && port->pdo_esc_read->state == ECV_ESC_APPENDED &&
++                      port->pdo_esc_read->index == idxf)
++                  {
++                     port->pdo_esc_read->receive_qpc = pdo_trace_qpc();
++                     port->pdo_esc_read->caplen = port->last_caplen;
++                     port->pdo_esc_read->wirelen = port->last_wirelen;
++                  }
++                  if (idxf == idx)
++                  {
++                     (*stack->rxbufstat)[idxf] = EC_BUF_COMPLETE;
++                     rval = wkc;
++                     if (port->pdo_trace) pdo_trace_match(port->pdo_trace, 0);
++                  }
++                  else (*stack->rxbufstat)[idxf] = EC_BUF_RCVD;
+                }
+             }
+          }
+--- a/soem/soem/ethercatmain.c
++++ b/soem/soem/ethercatmain.c
+@@ -1702,6 +1702,73 @@
+  * @param[in]  use_overlap_io = flag if overlapped iomap is used
+  * @return >0 if processdata is transmitted.
+  */
++#ifdef ECV_WIN32_PDO_ESC
++/* Attach to one existing, retained segment. No extra frame, retry or wait. */
++static void ecv_prepare_pdo(ecx_contextt *context, uint8 idx, uint16 dc_offset)
++{
++   ecx_portt *port = context->port;
++   ecv_pdo_esc_read_t *read = port->pdo_esc_read;
++   int length = port->txbuflength[idx];
++   if (port->redstate != ECT_RED_NONE) return;
++   port->pdo_segment[idx] = 1;
++   if (!read || read->state != ECV_ESC_PENDING || !read->size || read->size > sizeof(read->data) ||
++       context->idxstack->pushed >= EC_MAXBUF ||
++       length + (int)EC_HEADERSIZE + read->size > EC_MAXECATFRAME - 4) return;
++   {
++      LARGE_INTEGER now;
++      if (!QueryPerformanceCounter(&now) || (uint64_t)now.QuadPart >= read->deadline_qpc)
++      { read->state = ECV_ESC_LATE; return; }
++   }
++   if (dc_offset)
++   {
++      /* The pinned adddatagram sets the first command's successor bit. When
++       * appending a third command, FRMW itself must also advertise a successor. */
++      ec_comt *dc = (ec_comt *)&port->txbuf[idx][ETH_HEADERSIZE + dc_offset - EC_HEADERSIZE];
++      dc->dlength = htoes(etohs(dc->dlength) | EC_DATAGRAMFOLLOWS);
++   }
++   read->index = idx;
++   read->data_offset = ecx_adddatagram(port, &port->txbuf[idx], EC_CMD_FPRD, idx, FALSE,
++                                        read->station, read->address, read->size, read->data);
++   read->state = ECV_ESC_APPENDED;
++}
++
++static void ecv_receive_pdo(ecx_contextt *context, int pos, uint8 idx)
++{
++   ecx_portt *port = context->port;
++   const uint8 *rx = port->rxbuf[idx], *tx = &port->txbuf[idx][ETH_HEADERSIZE];
++   int sent = port->txbuflength[idx] - (int)ETH_HEADERSIZE;
++   int available = ecv_visible(rx, port->rxlength[idx]);
++   int dc = context->idxstack->dcoffset[pos];
++   int dc_header_ok = !dc || ecv_matching_datagram(rx, available, tx, sent, dc - 10, 8);
++   ecv_pdo_esc_read_t *read = port->pdo_esc_read;
++   /* FRMW writes by downstream stations can increment its WKC even when
++    * no reference read replaced the previous DC value supplied on transmit. */
++   if (dc && dc_header_ok && ecv_le16(rx + dc + 8) > 0 && memcmp(rx + dc, tx + dc, 8) != 0)
++   {
++      int64 value;
++      memcpy(&value, rx + dc, sizeof(value));
++      *context->DCtime = etohll(value);
++      port->pdo_dc_valid = 1;
++   }
++   if (read && read->state == ECV_ESC_APPENDED && read->index == idx)
++   {
++      read->captured = (uint16)port->rxlength[idx];
++      read->declared = ecv_le16(rx) & 0x07ff;
++      read->state = ECV_ESC_INVALID;
++      if (dc_header_ok && read->declared + 2 == sent &&
++          ecv_matching_datagram(rx, available, tx, sent, read->data_offset - 10, read->size))
++      {
++         memcpy(read->data, rx + read->data_offset, read->size);
++         read->wkc = ecv_le16(rx + read->data_offset + read->size);
++         read->state = ECV_ESC_RECEIVED;
++      }
++   }
++}
++#define ECV_PREPARE_PDO(context,idx,dc) ecv_prepare_pdo(context,idx,dc)
++#else
++#define ECV_PREPARE_PDO(context,idx,dc) ((void)0)
++#endif
++
+ static int ecx_main_send_processdata(ecx_contextt *context, uint8 group, boolean use_overlap_io)
+ {
+    uint32 LogAdr;
+@@ -1717,6 +1784,16 @@
+    uint16 DCO;
+ 
+    wkc = 0;
++#ifdef ECV_WIN32_PDO_ESC
++   {
++      const int required = ecv_pdo_frame_count(&context->grouplist[group], use_overlap_io);
++      int free_slots = 0, slot;
++      if (required <= 0 || required > EC_MAXBUF - context->idxstack->pushed) return 0;
++      for (slot = 0; slot < EC_MAXBUF; ++slot)
++         if (context->port->rxbufstat[slot] == EC_BUF_EMPTY) ++free_slots;
++      if (required > free_slots) return 0;
++   }
++#endif
+    if(context->grouplist[group].hasdc)
+    {
+       first = TRUE;
+@@ -1778,6 +1855,7 @@
+                   first = FALSE;
+                }
+                /* send frame */
++               ECV_PREPARE_PDO(context, idx, DCO);
+                ecx_outframe_red(context->port, idx);
+                /* push index and data pointer on stack */
+                ecx_pushindex(context, idx, data, sublength, DCO);
+@@ -1816,6 +1894,7 @@
+                   first = FALSE;
+                }
+                /* send frame */
++               ECV_PREPARE_PDO(context, idx, DCO);
+                ecx_outframe_red(context->port, idx);
+                /* push index and data pointer on stack */
+                ecx_pushindex(context, idx, data, sublength, DCO);
+@@ -1857,6 +1936,7 @@
+                first = FALSE;
+             }
+             /* send frame */
++            ECV_PREPARE_PDO(context, idx, DCO);
+             ecx_outframe_red(context->port, idx);
+             /* push index and data pointer on stack.
+              * the iomapinputoffset compensate for where the inputs are stored 
+@@ -1931,6 +2011,9 @@
+    /* just to prevent compiler warning for unused group */
+    wkc2 = group;
+ 
++#ifdef ECV_WIN32_PDO_ESC
++   context->port->pdo_dc_valid = 0;
++#endif
+    idxstack = context->idxstack;
+    rxbuf = context->port->rxbuf;
+    /* get first index */
+@@ -1943,6 +2026,20 @@
+       /* check if there is input data in frame */
+       if (wkc2 > EC_NOFRAME)
+       {
++#ifdef ECV_WIN32_PDO_ESC
++         if (context->port->pdo_segment[idx])
++         {
++            /* Win32 accepted the complete, matching primary datagram and
++             * returned its own WKC independently of optional DC and FPRD. */
++            const uint8 command = rxbuf[idx][EC_CMDOFFSET];
++            if (command == EC_CMD_LRD || command == EC_CMD_LRW)
++               memcpy(idxstack->data[pos], &rxbuf[idx][EC_HEADERSIZE], idxstack->length[pos]);
++            wkc += (command == EC_CMD_LWR) ? wkc2 * 2 : wkc2;
++            valid_wkc = 1;
++            ecv_receive_pdo(context, pos, idx);
++         }
++         else
++#endif
+          if((rxbuf[idx][EC_CMDOFFSET]==EC_CMD_LRD) || (rxbuf[idx][EC_CMDOFFSET]==EC_CMD_LRW))
+          {
+             if(idxstack->dcoffset[pos] > 0)
+--- a/soem/soem/ethercatmain.h
++++ b/soem/soem/ethercatmain.h
+@@ -276,6 +276,64 @@
+    uint32           IOsegment[EC_MAXIOSEGMENTS];
+ } ec_groupt;
+ 
++#ifdef ECV_WIN32_PDO_ESC
++/* Count the frames the pinned sender would actually issue, including a
++ * split LRD/LWR at the input/output boundary. No index or frame is acquired. */
++static inline int ecv_pdo_frame_count(const ec_groupt *g, boolean overlap)
++{
++   int count = 0, pass;
++   uint64_t total = overlap ? (g->Ibytes > g->Obytes ? g->Ibytes : g->Obytes) : (uint64_t)g->Ibytes + g->Obytes;
++   uint64_t sum = 0, before_inputs = 0;
++   unsigned s;
++   const int passes = g->blockLRW ? 2 : 1;
++   if (g->nsegments > EC_MAXIOSEGMENTS || (g->Ibytes && !g->inputs) || (g->Obytes && !g->outputs)) return -1;
++   for (s = 0; s < g->nsegments; ++s)
++   {
++      if ((!g->IOsegment[s] && total) || g->IOsegment[s] > EC_MAXLRWDATA) return -1;
++      sum += g->IOsegment[s];
++      if (s < g->Isegment) before_inputs += g->IOsegment[s];
++   }
++   if (sum != total) return -1;
++   if (g->blockLRW && g->Ibytes &&
++       (g->Isegment >= g->nsegments || g->Ioffset > g->IOsegment[g->Isegment] ||
++        (!overlap && before_inputs + g->Ioffset != g->Obytes))) return -1;
++   for (pass = 0; pass < passes; ++pass)
++   {
++      const int input = g->blockLRW && pass == 0;
++      const int output = g->blockLRW && pass == 1;
++      unsigned segment = input ? g->Isegment : 0;
++      uint64_t left = input ? g->Ibytes : output ? g->Obytes :
++         overlap ? (g->Ibytes > g->Obytes ? g->Ibytes : g->Obytes) : (uint64_t)g->Ibytes + g->Obytes;
++      while (left)
++      {
++         uint32 part;
++         if (segment >= g->nsegments) return -1;
++         part = g->IOsegment[segment];
++         if (input && segment == g->Isegment)
++         {
++            if (part < g->Ioffset) return -1;
++            part -= g->Ioffset;
++         }
++         if (output && part > left) part = (uint32)left;
++         if (part > left || part > EC_MAXLRWDATA - (!count && g->hasdc ? EC_FIRSTDCDATAGRAM : 0))
++            return -1;
++         ++segment;
++         ++count;
++         left -= part;
++      }
++   }
++   return count;
++}
++
++static inline int ecv_store_segment_tail(ec_groupt *group, unsigned index, uint32 size)
++{
++   if (index >= EC_MAXIOSEGMENTS) { group->nsegments = 0; return 0; }
++   group->IOsegment[index] = size;
++   group->nsegments = (uint16)(index + 1);
++   return 1;
++}
++#endif
++
+ /** SII FMMU structure */
+ typedef struct ec_eepromFMMU
+ {
+--- a/soem/soem/ethercatconfig.c
++++ b/soem/soem/ethercatconfig.c
+@@ -1176,6 +1176,9 @@
+    uint16 currentsegment = 0;
+    uint32 segmentsize = 0;
+    uint32 segmentmaxsize = (EC_MAXLRWDATA - EC_FIRSTDCDATAGRAM); /* first segment must account for DC overhead */
++#ifdef ECV_WIN32_PDO_ESC
++   context->port->pdo_map_segment_overflow = 0;
++#endif
+ 
+    if ((*(context->slavecount) > 0) && (group < context->maxgroup))
+    {
+@@ -1334,8 +1337,16 @@
+          }
+          segmentsize += 1;
+       }
++#ifdef ECV_WIN32_PDO_ESC
++      if (!ecv_store_segment_tail(&context->grouplist[group], currentsegment, segmentsize))
++      {
++         context->port->pdo_map_segment_overflow = 1;
++         return 0;
++      }
++#else
+       context->grouplist[group].IOsegment[currentsegment] = segmentsize;
+       context->grouplist[group].nsegments = currentsegment + 1;
++#endif
+       context->grouplist[group].inputs = (uint8 *)(pIOmap) + context->grouplist[group].Obytes;
+       context->grouplist[group].Ibytes = LogAddr -
+          context->grouplist[group].logstartaddr -
+@@ -1404,6 +1415,9 @@
+    uint16 currentsegment = 0;
+    uint32 segmentsize = 0;
+    uint32 segmentmaxsize = (EC_MAXLRWDATA - EC_FIRSTDCDATAGRAM);
++#ifdef ECV_WIN32_PDO_ESC
++   context->port->pdo_map_segment_overflow = 0;
++#endif
+ 
+    if ((*(context->slavecount) > 0) && (group < context->maxgroup))
+    {
+@@ -1501,8 +1515,16 @@
+          }
+       }
+ 
++#ifdef ECV_WIN32_PDO_ESC
++      if (!ecv_store_segment_tail(&context->grouplist[group], currentsegment, segmentsize))
++      {
++         context->port->pdo_map_segment_overflow = 1;
++         return 0;
++      }
++#else
+       context->grouplist[group].IOsegment[currentsegment] = segmentsize;
+       context->grouplist[group].nsegments = currentsegment + 1;
++#endif
+       context->grouplist[group].Isegment = 0;
+       context->grouplist[group].Ioffset = 0;
+ 
