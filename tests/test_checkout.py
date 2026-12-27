@@ -26,6 +26,36 @@ def test_development_toolchain_has_explicit_bounds(node, npm, valid):
     assert frontend.supported_development_tools(dict(node=node, npm=npm)) is valid
 
 
+@pytest.mark.parametrize("matches", [True, False])
+def test_unavailable_source_uses_same_locked_hash_without_partial_files(monkeypatch, tmp_path, matches):
+    import hashlib
+    from io import BytesIO
+    from urllib.error import HTTPError
+
+    original = b"licensed source"
+    entry = dict(url="https://repository.test/v1/file", contents_url="https://repository.test/file?ref=v1",
+                 file="file", sha256=hashlib.sha256(original).hexdigest())
+    requests = []
+
+    def remote(req, timeout):
+        requests.append(req.full_url)
+        if len(requests) == 1:
+            raise HTTPError(req.full_url, 503, "unavailable", {}, BytesIO())
+        assert req.get_header("Accept") == "application/vnd.github.raw+json"
+        return BytesIO(original if matches else b"mirror mismatch")
+
+    monkeypatch.setattr(native.urllib.request, "urlopen", remote)
+    monkeypatch.setattr(native.time, "sleep", lambda delay: None)
+    if matches:
+        assert native.verified_source(entry, tmp_path).read_bytes() == original
+        assert native.verified_source(entry, tmp_path).read_bytes() == original
+    else:
+        with pytest.raises(ValueError, match="SHA-256"):
+            native.verified_source(entry, tmp_path)
+        assert not list(tmp_path.iterdir())
+    assert requests == [entry["url"], entry["contents_url"]]
+
+
 @pytest.mark.parametrize("development", [False, True])
 def test_native_build_stamp_checks_both_binaries_sources_and_release_policy(tmp_path, development):
     out = tmp_path / "build/native"

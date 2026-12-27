@@ -72,12 +72,14 @@
     "version": "3.11.3",
     "file": "nlohmann-3.11.3-json.hpp",
     "url": "https://raw.githubusercontent.com/nlohmann/json/v3.11.3/single_include/nlohmann/json.hpp",
+    "contents_url": "https://api.github.com/repos/nlohmann/json/contents/single_include/nlohmann/json.hpp?ref=v3.11.3",
     "release": "https://github.com/nlohmann/json/releases/tag/v3.11.3",
     "sha256": "9bea4c8066ef4a1c206b2be5a36302f8926f7fdc6087af5d20b417d0cf103ea6"
   },
   "json_license": {
     "file": "nlohmann-3.11.3-LICENSE.MIT",
     "url": "https://raw.githubusercontent.com/nlohmann/json/v3.11.3/LICENSE.MIT",
+    "contents_url": "https://api.github.com/repos/nlohmann/json/contents/LICENSE.MIT?ref=v3.11.3",
     "sha256": "86b998c792894ccb911a1cb7994f7a9652894e7a094c0b5e45be2f553f45cf14"
   }
 }

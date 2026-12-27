@@ -8,6 +8,8 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
+import urllib.error
 import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
@@ -67,6 +69,38 @@ def build_guard(directory):
         yield
 
 
+def download_source(entry, destination):
+    # 临时限流时可从同一项目、同一标签的官方内容接口下载。任一来源的
+    # 内容校验失败都立即停止，禁止复用上次请求的尾部或放宽摘要校验。
+    urls = [entry["url"]]
+    if entry.get("contents_url"):
+        urls.append(entry["contents_url"])
+    for attempt in range(3):
+        url = urls[attempt % len(urls)]
+        headers = {"User-Agent": "EtherCAT-Viewer-source-build"}
+        if url == entry.get("contents_url"):
+            headers["Accept"] = "application/vnd.github.raw+json"
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=45) as src, destination.open("wb") as out:
+                size = 0
+                while chunk := src.read(256 * 1024):
+                    size += len(chunk)
+                    if size > 64 * 1024 * 1024:
+                        raise ValueError("单项原生依赖下载超过 64 MiB")
+                    out.write(chunk)
+            return
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()
+                if exc.code not in (408, 429, 500, 502, 503, 504):
+                    raise
+            if attempt == 2:
+                raise RuntimeError(f"原生依赖 {entry['file']} 下载失败，请核对网络或按第 06 篇恢复缓存。") from exc
+            print(f"{entry['file']} 下载暂时失败，将重试第 {attempt + 1} 次。", flush=True)
+            time.sleep(1 << attempt)
+
+
 def verified_source(entry, cache):
     path = cache / entry["file"]
     if path.exists():
@@ -77,9 +111,8 @@ def verified_source(entry, cache):
     with tempfile.NamedTemporaryFile(dir=cache, delete=False) as tmp:
         download = Path(tmp.name)
     try:
-        with urllib.request.urlopen(entry["url"], timeout=60) as source, download.open("wb") as out:
-            shutil.copyfileobj(source, out)
-        if hashlib.sha256(download.read_bytes()).hexdigest() != entry["sha256"]:
+        download_source(entry, download)
+        if digest(download) != entry["sha256"]:
             raise ValueError(f"下载 SHA-256 不符：{entry['url']}")
         download.replace(path)
     finally:
