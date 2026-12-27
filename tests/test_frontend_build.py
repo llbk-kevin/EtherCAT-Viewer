@@ -22,6 +22,7 @@ def write(path, content):
 
 
 def vite_output(directory):
+    write(directory / "replay.html", b"<html>local-only</html>")
     write(directory / "index.html", b'<script type="module" src="/static/ui/assets/index-HASH.js"></script>')
     write(directory / "assets/index-HASH.js", b"export {};")
     write(directory / "assets/index-HASH.css", b"body{margin:0}")

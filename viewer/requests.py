@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from weakref import ref
 from collections import OrderedDict
 import json
+import time
 
 from fastapi import HTTPException
 
@@ -116,6 +117,11 @@ class RequestLedger:
         self.capacity = capacity
         self.entries = OrderedDict()
         self.watermarks = {}
+        self._urgent_slots = {}
+
+    def end_authority(self, token):
+        """A newly acquired management lease cannot use gaps from an older one."""
+        self._urgent_slots.pop(token, None)
 
     async def execute(self, token, command, operation, known_tokens, urgent=None):
         sequence = command.sequence
@@ -132,20 +138,35 @@ class RequestLedger:
             if previous[0] != payload:
                 raise HTTPException(409,"命令 ID 已用于不同参数")
             return await asyncio.shield(previous[1])
-        if sequence <= self.watermarks.get(token,0):
-            raise HTTPException(409,"命令序号已使用或结果已过期；不会重放动作")
+        highest = self.watermarks.get(token, 0)
+        now = time.monotonic()
+        gaps = self._urgent_slots.get(token, {})
+        if sequence <= highest:
+            # Only unused IDs skipped by a newer observation can signal protection.
+            # Keep the ordinary watermark monotone, including after result eviction.
+            if not urgent or gaps.get(sequence, 0) <= now:
+                raise HTTPException(409,"命令序号已使用或结果已过期；不会重放动作")
+        if urgent or command.action in {"arm","bridge_authorize","bridge_start","claim","connect","config_save"}:
+            gaps = {}
+        elif sequence > highest:
+            gaps = {s:t for s,t in gaps.items() if s >= sequence-64 and t > now}
+            for unused in range(max(highest + 1, sequence-64), sequence):
+                gaps[unused] = now + 15
         if urgent:
             # 独立保护标记只执行首次有效请求，不重放旧 ID；不受普通账本容量限制。
+            self.end_authority(token)
             urgent()
         while len(self.entries) >= self.capacity:
             completed = next((k for k,(_,task) in self.entries.items() if task.done()),None)
             if completed is None:
                 if urgent:
-                    self.watermarks[token] = sequence
+                    self.watermarks[token] = max(highest, sequence)
                 raise HTTPException(503,"未完成命令已达到上限，请查询原命令结果")
             self.entries.pop(completed)
         self.watermarks = {key:value for key,value in self.watermarks.items() if key in known_tokens or key == token}
-        self.watermarks[token] = sequence
+        self.watermarks[token] = max(highest, sequence)
+        self._urgent_slots = {k:v for k,v in self._urgent_slots.items() if k in self.watermarks}
+        self._urgent_slots[token] = gaps
         task = asyncio.create_task(operation(),name=f"http-command:{command.id}")
         # 客户端超时后仍消费异常，按相同 ID 查询或重试得到同一个终态。
         task.add_done_callback(lambda done: None if done.cancelled() else done.exception())

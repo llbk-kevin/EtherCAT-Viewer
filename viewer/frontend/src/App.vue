@@ -14,14 +14,43 @@ import type { WireRecord } from './types'
 const store = useViewerStore(), navigation = useNavigationStore(), notices = useNotifications()
 const history = ref<HTMLElement>(), notificationButton = ref<HTMLElement>()
 const busDialog = ref(false), busAction = ref('bus_add'), busName = ref(''), busError = ref(''), busBusy = ref(false)
-const connection = computed(() => store.transport !== 'online' ? '管理离线' : store.state.health === 'TOLERATING' ? '容错中' : store.sampleAvailability === 'stale' ? '数据过期' : ({ OP: '已连接 · OP', CONNECTING: '正在连接', REVIEW: '待核对拓扑', DISCOVERED: '待核对拓扑', FAULT: '通信故障' }[store.state.connection || ''] || '未连接'))
-const online = computed(() => store.transport === 'online' && store.state.connection === 'OP' && store.sampleAvailability !== 'stale')
+const connection = computed(() => store.transport !== 'online' ? '管理离线' : store.state.health === 'RECOVERING' ? '恢复观察' : store.state.health === 'TOLERATING' ? '容错中' : store.sampleAvailability === 'stale' ? '数据过期' : ({ OP: '已连接 · OP', CONNECTING: '正在连接', REVIEW: '待核对拓扑', DISCOVERED: '待核对拓扑', FAULT: '通信故障' }[store.state.connection || ''] || '未连接'))
+const online = computed(() => store.transport === 'online' && store.state.connection === 'OP' && store.sampleAvailability !== 'stale' && !['TOLERATING','RECOVERING'].includes(store.state.health))
 const stationCount = computed(() => store.state.devices?.length || store.state.discovery?.devices?.length || store.config?.topology.devices?.length || store.config?.topology.modules?.length || 0)
 const unread = computed(() => notices.items.filter(item => !item.read).length)
 const activeNotices = computed(() => notices.items.filter(item => item.active).slice(-3))
 const operation = computed(() => store.state.operation?.state === 'running' ? store.state.operation.message : '')
 const controlPage = computed(() => ['control', 'bridge'].includes(navigation.page))
 const dirty = computed(() => store.drafts.dirty)
+const progress = computed(() => {
+  const data = store.state, recovery = data.recovery
+  if (data.health === 'RECOVERING') return '恢复观察 · 连续 ' + (recovery?.consecutive ?? 0) + ' 轮 · ' +
+    Math.round((recovery?.duration_ns ?? 0)/1e6) + ' ms，至少 100 轮且持续 100 ms'
+  if (data.zero_interlock_pending) return '核对硬件锁零替代值，写入尚未生效'
+  if (store.sampleAvailability==='stale') return '回读已过期，输出状态无法确认'
+  if (data.health==='TOLERATING') return '通信容错中，已暂停新增输出'
+  return ''
+})
+const warnings = computed(() => {
+  const result: {bus:string; text:string; page:string}[] = []
+  if (store.configError) result.push({bus:store.selectedBusId,page:'system',text:store.configError})
+  if (store.state.journal_error) result.push({bus:store.selectedBusId,page:'diagnostics',
+    text:'诊断持久化异常 · '+store.state.journal_error+'。请检查磁盘和目录权限。'})
+  for (const bus of store.buses) {
+    const row = bus.id===store.selectedBusId ? store.state : bus
+    const reason = row.protection_error || row.service_error ||
+      (row.connection==='FAULT' && (row.reason || '总线故障'))
+    if (reason) result.push({bus:bus.id,page:'diagnostics',text:bus.name+' · '+reason})
+  }
+  return result
+})
+async function inspect(bus:string, page:string) {
+  try {
+    if (store.selectedBusId!==bus) await store.switchBus(bus)
+    navigation.navigate(page)
+    requestAnimationFrame(()=>window.scrollTo({top:0}))
+  } catch (error) {notices.show(error,true)}
+}
 watch(() => store.lastError, value => { if (value) notices.show(value, true) })
 let seenOperation = ''
 watch(() => store.state.operation, value => { if (value?.state === 'failed' && value.id !== seenOperation) { seenOperation = value.id; notices.show(value.message, true) } })
@@ -41,6 +70,7 @@ function toggleHistory() {
   const rect = notificationButton.value?.getBoundingClientRect()
   const zero = document.querySelector('.global-actions')?.getBoundingClientRect()
   history.value.style.top = Math.max((rect?.bottom || 70) + 12, zero && zero.height ? zero.bottom + 10 : 130) + 'px'
+  history.value.style.maxHeight = 'max(110px, calc(100dvh - ' + (parseFloat(history.value.style.top)+12) + 'px))'
 }
 function openBus(action: string) { busAction.value = action; busName.value = action === 'bus_add' ? '总线 ' + (store.buses.length + 1) : store.buses.find(bus => bus.id === store.selectedBusId)?.name || ''; busError.value = ''; busDialog.value = true }
 async function submitBus() {
@@ -80,7 +110,18 @@ onBeforeUnmount(() => { navigation.stop(); store.stop() })
       <span class="muted">{{ store.buses.length }} 条总线 · {{ store.buses.filter(bus => bus.connection === 'OP').length }} 条运行</span>
       <div class="toolbar-group"><el-button :disabled="!store.canManage || store.pending > 0" @click="openBus('bus_add')">添加总线</el-button><el-button :disabled="!store.canManage || store.pending > 0" @click="openBus('bus_rename')">重命名</el-button><el-button :disabled="!store.canManage || store.pending > 0 || ['OP', 'CONNECTING'].includes(store.state.connection || '')" @click="openBus('bus_remove')">移除总线</el-button></div><span v-if="dirty" class="draft-hint">有未应用修改</span>
     </div>
-    <div v-if="controlPage" class="global-actions"><span v-if="navigation.page === 'control'" class="muted">网页与 TCP 按真实输出通道分配权限。</span><el-button type="danger" plain :disabled="!store.hasManagement" @click="globalZero">全部清零并锁定</el-button></div>
+    <section v-if="warnings.length" class="status-issues" aria-label="需要处理的异常">
+      <div v-for="(item,i) in warnings" :key="i">
+        <span>{{item.text}}</span>
+        <button @click="inspect(item.bus,item.page)">{{item.page==='system' ? '检查配置' : '查看通信与诊断'}}</button>
+      </div>
+      <p v-if="store.state.authorization_available===false">暂不允许新增输出授权。清零与停止仍可用。</p>
+    </section>
+    <p v-if="progress" class="observation-warning" role="status">{{progress}}</p>
+    <div v-if="controlPage" class="global-actions" aria-label="所有总线保护">
+      <span class="muted">所有总线 · 停止发布、撤销写权限并请求物理 0 V</span>
+      <el-button type="danger" plain :disabled="!store.hasManagement" @click="globalZero">全部清零并锁定</el-button>
+    </div>
     <TopologyPage v-show="navigation.page === 'ethercat'" :active="navigation.page === 'ethercat'" />
     <ModulesPage v-show="navigation.page === 'calibration'" :active="navigation.page === 'calibration'" />
     <ControlPage v-show="navigation.page === 'control'" :active="navigation.page === 'control'" />

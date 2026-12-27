@@ -1,8 +1,28 @@
 """按字段比较、关联规划与应用类别；不接触硬件或磁盘。"""
 from copy import deepcopy
+from .calibration import drive_voltage
+from .pdo import raw_voltage
 from .settings import validate_bus as validate, module_models, MODULE_DEFAULTS
 
 MISSING = None
+
+
+def expected_parameter(config, status, path, saved):
+    """保存的故障电压仅在授权后生效。比较时使用当前锁定状态及 DAC 量化结果。"""
+    if list(path[:3]) != ["faults", "policies", "bus"]:
+        return saved
+    zero = dict(action="zero", voltage=0)
+    if not saved or saved.get("action") == "zero":
+        return zero
+    if saved["action"] == "hold":
+        return dict(action="hold", voltage=0)
+    ident = path[-1]
+    if ident in status.get("manual_zero_channels", ()):
+        return zero
+    profile = config["channels"].get(ident, {})
+    if raw_voltage(drive_voltage(saved["voltage"], profile)) == raw_voltage(drive_voltage(0, profile)):
+        return zero
+    return saved
 
 
 class SettingError(ValueError):
@@ -13,9 +33,9 @@ class SettingError(ValueError):
 
 def get_value(data, path):
     value = data
-    for key in path:
+    for depth, key in enumerate(path):
         if isinstance(value, list):
-            if key in ("0", "1") and int(key) < len(value):
+            if path[:depth] != ["bridge", "cards"] and key in ("0", "1") and int(key) < len(value):
                 value = value[int(key)]
             else:
                 value = next((row for row in value if isinstance(row, dict) and row.get("id") == key), None)
@@ -28,9 +48,9 @@ def get_value(data, path):
 
 def put_value(data, path, value):
     target = data
-    for key in path[:-1]:
+    for depth, key in enumerate(path[:-1]):
         if isinstance(target, list):
-            if key in ("0", "1"):
+            if path[:depth] != ["bridge", "cards"] and key in ("0", "1"):
                 target = target[int(key)]
             else:
                 target = next(row for row in target if row["id"] == key)
@@ -80,6 +100,55 @@ def reconnect_required(paths, status, data=None):
         if path[0]=="channels" and path[1] in ao_ids and path[2]=="calibration":
             return True
         if path == ["hardware", "sync"] or (path == ["hardware", "period_ms"] and dc):
+            return True
+    return False
+
+
+def operating_impact(current, status):
+    """给确认人稳定的任务清单，波形正在变化的瞬时电压不参与比较。"""
+    catalog = current.get("topology",{}).get("channels",{}).get("ao",[])
+    cards = status.get("bridge",{}).get("cards",[])
+    names = {c.get("id"): c.get("name") for c in cards}
+    tasks, outputs = [], []
+    waves = status.get("wave_tasks") or {}
+    for index, owner in enumerate(status.get("output_owners", [])):
+        if owner == "locked":
+            continue
+        channel = catalog[index] if index<len(catalog) else {}
+        name = channel.get("label") or channel.get("id") or f"AO{index+1}"
+        control = "网页" if owner=="web" else names.get(owner) or owner
+        wave = waves.get(str(index),waves.get(index)) if isinstance(waves,dict) else None
+        output = "波形" if wave else "直流"
+        tasks.append(dict(id=channel.get("id",index),owner=owner,kind=output,
+                          label=f"{name} · {control} · {output}"))
+        outputs.append(index+1)
+    listeners = [dict(id=c.get("id"),name=c["name"],controller=c.get("controller"),
+                      authorized=bool(c.get("authorized")),connections=c.get("connections",0))
+                 for c in cards]
+    return dict(bus_id=current.get("id"), bus_name=current.get("name"),
+                connection_epoch=status.get("connection_epoch"), recording_id=status.get("recording_id"),
+                outputs=outputs, tasks=tasks, cards=[c["name"] for c in cards], listeners=listeners)
+
+
+def changed_impact(plan, review):
+    if review.get("mode") != plan["mode"]:
+        return True
+    if plan["mode"] != "reconnect":
+        return False
+    old, new = review.get("impacts"), plan["impacts"]
+    if not isinstance(old,dict) or any(old.get(k)!=new.get(k) for k in ("bus_id","connection_epoch")):
+        return True
+    if new.get("recording_id") and old.get("recording_id") != new["recording_id"]:
+        return True
+    if not isinstance(old.get("tasks"),list) or any(t not in old["tasks"] for t in new["tasks"]):
+        return True
+    if not isinstance(old.get("listeners"),list):
+        return True
+    for card in new["listeners"]:
+        previous = next((c for c in old["listeners"] if isinstance(c,dict) and c.get("id")==card["id"]),None)
+        if (not previous or card["controller"] and card["controller"] != previous.get("controller")
+                or card["authorized"] and not previous.get("authorized")
+                or type(previous.get("connections")) is not int or card["connections"] > previous["connections"]):
             return True
     return False
 
@@ -153,13 +222,14 @@ def make_plan(current, requested, status=None):
     paths = [c["path"] for c in changes]
     online = status.get("connection") == "OP"
     observed = status.get("parameter_readback", {}).get("values", {})
-    drift = any("/".join(c["path"]) in observed and c["value"] != "current" and observed["/".join(c["path"])] != c["value"] for c in changes)
+    drift = any("/".join(c["path"]) in observed and c["value"] != "current"
+                and observed["/".join(c["path"])] != expected_parameter(checked, status, c["path"], c["value"])
+                for c in changes)
     reconnect = reconnect_required(paths, status, current)
     return dict(config=checked, changes=changes,
                 mode="reconnect" if online and reconnect else "live" if online else "offline",
                 noop=checked == current and not drift,
-                impacts=dict(outputs=[i+1 for i, owner in enumerate(status.get("output_owners", [])) if owner != "locked"],
-                             cards=[c["name"] for c in status.get("bridge", {}).get("cards", [])]))
+                impacts=operating_impact(current, status))
 
 
 def merge_cards(current, baseline, incoming):

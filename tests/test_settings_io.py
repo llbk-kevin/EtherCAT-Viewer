@@ -153,10 +153,11 @@ def test_failed_repair_keeps_old_settings_and_error_until_successful_save(tmp_pa
     with monkeypatch.context() as patch:
         patch.setattr(Path, "replace", fail_archive)
         with pytest.raises(OSError, match="归档写入失败"):
-            settings.save(settings.data, 0)
+            settings.replace_invalid(settings.data, 0)
     assert target.read_bytes() == previous and not archive.exists()
     assert settings.data["revision"] == 0 and settings.error == old_error
     assert not list(tmp_path.glob("*.tmp"))
-    settings.save(settings.data, 0)
+    settings.replace_invalid(settings.data, 0)
     assert settings.data["revision"] == 1 and not settings.error
-    assert archive.read_bytes() == target.with_suffix(".backup.json").read_bytes() == previous
+    assert archive.read_bytes() == previous
+    assert not target.with_suffix(".backup.json").exists()

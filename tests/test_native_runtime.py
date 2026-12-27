@@ -383,7 +383,7 @@ def test_http_scan_ledger_keeps_native_setup_receipt(tmp_path, monkeypatch, reje
         manager.lock = asyncio.Lock()
         manager.known_sessions = {"page"}
         settings = SimpleNamespace(data=bus_defaults(runtime.bus_id, "测试"), error=None)
-        journal = SimpleNamespace(error="", persistence_error="", log=lambda *a, **kw: None, list=lambda: [])
+        journal = SimpleNamespace(error="", persistence_error="", log=lambda *a, **kw: None, list=lambda **kw: [])
         service = Service(settings=settings, journal=journal, hub=manager)
         manager.runtimes = {runtime.bus_id: service}
         service.clients = {"page": asyncio.Queue(maxsize=2)}

@@ -8,7 +8,10 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
+import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -17,6 +20,85 @@ ROOT = HERE.parents[1]
 BUILD = ROOT / "build" / "native"
 DEPS = BUILD / "_deps"
 LOCK = json.loads((HERE / "dependencies.json").read_text(encoding="utf-8"))
+COMPONENTS = ("ethercat-core.exe", "viewer-atomic.dll")
+STAMP = "viewer-build.json"
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def source_hashes(root):
+    """源码启动和单文件打包共用相同的原生输入集合。"""
+    native = root / "viewer/native"
+    inputs = [native / "CMakeLists.txt", native / "build.py", native / "dependencies.json"]
+    for folder, suffixes in (("src", {".cpp", ".c"}), ("include", {".hpp", ".h"}),
+                             ("tests", {".c", ".cpp", ".py"}), ("patches", None)):
+        inputs.extend(p for p in (native / folder).glob("*")
+                      if p.is_file() and (suffixes is None or p.suffix in suffixes))
+    return {path.relative_to(root).as_posix(): digest(path) for path in sorted(inputs)}
+
+
+def component_hashes(build):
+    return {name: digest(build / "Release" / name) for name in COMPONENTS}
+
+
+def cache_matches(build, sources, *, development):
+    try:
+        stamp = json.loads((build / STAMP).read_text(encoding="utf-8"))
+        return (isinstance(stamp, dict) and stamp.get("schema") == 1
+                and (stamp.get("development") is False or (development and stamp.get("development") is True))
+                and stamp.get("sources") == sources
+                and stamp.get("binaries") == component_hashes(build))
+    except (OSError, ValueError):
+        return False
+
+
+@contextmanager
+def build_guard(directory):
+    """禁止两个启动器同时重写同一套 CMake 输出。"""
+    import msvcrt
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / "source-build.lock").open("a+b") as fd:
+        fd.seek(0)
+        try:
+            msvcrt.locking(fd.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            raise RuntimeError("另一个进程正在编译原生通信组件，请等待完成再启动。") from exc
+        yield
+
+
+def download_source(entry, destination):
+    # 临时限流时可从同一项目、同一标签的官方内容接口下载。任一来源的
+    # 内容校验失败都立即停止，禁止复用上次请求的尾部或放宽摘要校验。
+    urls = [entry["url"]]
+    if entry.get("contents_url"):
+        urls.append(entry["contents_url"])
+    for attempt in range(3):
+        url = urls[attempt % len(urls)]
+        headers = {"User-Agent": "EtherCAT-Viewer-source-build"}
+        if url == entry.get("contents_url"):
+            headers["Accept"] = "application/vnd.github.raw+json"
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=45) as src, destination.open("wb") as out:
+                size = 0
+                while chunk := src.read(256 * 1024):
+                    size += len(chunk)
+                    if size > 64 * 1024 * 1024:
+                        raise ValueError("单项原生依赖下载超过 64 MiB")
+                    out.write(chunk)
+            return
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()
+                if exc.code not in (408, 429, 500, 502, 503, 504):
+                    raise
+            if attempt == 2:
+                raise RuntimeError(f"原生依赖 {entry['file']} 下载失败，请核对网络或按第 06 篇恢复缓存。") from exc
+            print(f"{entry['file']} 下载暂时失败，将重试第 {attempt + 1} 次。", flush=True)
+            time.sleep(1 << attempt)
 
 
 def verified_source(entry, cache):
@@ -29,9 +111,8 @@ def verified_source(entry, cache):
     with tempfile.NamedTemporaryFile(dir=cache, delete=False) as tmp:
         download = Path(tmp.name)
     try:
-        with urllib.request.urlopen(entry["url"], timeout=60) as source, download.open("wb") as out:
-            shutil.copyfileobj(source, out)
-        if hashlib.sha256(download.read_bytes()).hexdigest() != entry["sha256"]:
+        download_source(entry, download)
+        if digest(download) != entry["sha256"]:
             raise ValueError(f"下载 SHA-256 不符：{entry['url']}")
         download.replace(path)
     finally:
@@ -155,10 +236,25 @@ def main():
     parser.add_argument("--fresh", action="store_true", help="重新探测固定工具链并生成 CMake 配置")
     parser.add_argument("--target", nargs="+")
     parser.add_argument("--test", action="store_true")
+    parser.add_argument("--development", action="store_true", help="开发或 CI 使用本机 VS 2022 的 v143 和可用 SDK")
+    parser.add_argument("--ensure", action="store_true", help="只在源码或通信组件变化时编译生产目标")
     options = parser.parse_args()
+    if options.ensure:
+        if options.test or options.fresh or options.target or options.prepare_only:
+            parser.error("--ensure 只可配合 --development 和 --source-cache 使用")
+        options.target = ["ethercat-core", "viewer-atomic"]
+    with build_guard(BUILD):
+        build(options)
+
+
+def build(options):
     tc = LOCK["toolchain"]
     if f"{sys.version_info.major}.{sys.version_info.minor}" != tc["python"]:
         raise SystemExit(f"构建依赖生成需要 Python {tc['python']}")
+    sources = source_hashes(ROOT)
+    cached = cache_matches(BUILD, sources, development=options.development)
+    if options.ensure and cached:
+        return
     prepare(options.source_cache)
     if options.prepare_only:
         return
@@ -166,19 +262,36 @@ def main():
     if not cmake or subprocess.check_output([cmake, "--version"], text=True).splitlines()[0] != f"cmake version {tc['cmake']}":
         raise SystemExit(f"需要 CMake {tc['cmake']}")
     configure = [cmake, "-S", HERE, "-B", BUILD, "-G", tc["generator"],
-                 "-A", f"{tc['platform']},version={tc['windows_sdk']}",
-                 "-T", f"{tc['toolset']},host=x64,version={tc['vc_tools']}",
-                 f"-DCMAKE_GENERATOR_INSTANCE=version={tc['visual_studio']}"]
-    if options.fresh:
+                 f"-DPython3_EXECUTABLE={sys.executable}"]
+    if options.development:
+        configure.extend(["-A",tc["platform"],"-T",f"{tc['toolset']},host=x64","-DVIEWER_DEVELOPMENT=ON"])
+    else:
+        configure.extend(["-A",f"{tc['platform']},version={tc['windows_sdk']}",
+                          "-T",f"{tc['toolset']},host=x64,version={tc['vc_tools']}",
+                          f"-DCMAKE_GENERATOR_INSTANCE=version={tc['visual_studio']}","-DVIEWER_DEVELOPMENT=OFF"])
+    cache = BUILD / "CMakeCache.txt"
+    switching = cache.is_file() and (("VIEWER_DEVELOPMENT:BOOL=ON" in cache.read_text(encoding="utf-8")) != options.development)
+    if options.fresh or switching or not cached:
         configure.append("--fresh")
     subprocess.run(configure, check=True)
     command = [cmake, "--build", BUILD, "--config", "Release", "--parallel", "4"]
+    if not cached and (BUILD / "Release").exists():
+        # 复制旧目录后，源码的修改时间可能比旧目标更早。
+        command.append("--clean-first")
     if options.target:
         command.extend(["--target", *options.target])
     subprocess.run(command, check=True)
     if options.test:
         subprocess.run([Path(cmake).with_name("ctest.exe"), "--test-dir", BUILD, "-C", "Release",
                         "--output-on-failure", "--timeout", "30"], check=True)
+    if not options.target or {"ethercat-core", "viewer-atomic"} <= set(options.target):
+        if source_hashes(ROOT) != sources:
+            raise RuntimeError("编译期间原生源码已变化，请重新构建。")
+        marker = dict(schema=1, development=options.development, sources=sources,
+                      binaries=component_hashes(BUILD))
+        temporary = BUILD / (STAMP + ".tmp")
+        temporary.write_text(json.dumps(marker, indent=2), encoding="utf-8")
+        temporary.replace(BUILD / STAMP)
 
 
 if __name__ == "__main__":

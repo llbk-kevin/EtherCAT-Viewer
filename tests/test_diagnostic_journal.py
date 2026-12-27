@@ -169,6 +169,42 @@ def test_empty_hardware_exception_retains_last_successful_value():
     assert hardware.parameter_values[key] == "off"
 
 
+def test_old_bus_receipts_are_accessible_only_in_correct_log_scope_after_restart(tmp_path):
+    import asyncio
+    from fastapi import HTTPException, Request
+    from types import SimpleNamespace
+    from viewer.server import events, event_detail
+
+    path = tmp_path / "diagnostics"
+    original = Journal(path)
+    proof = {"bus_id":"old", "bus_name":"旧总线", "disconnected":True, "result":"输出状态无法确认"}
+    old = original.log("control", "导入前断开核对", bus_id="old", bus_name="旧总线", import_stop=proof)
+    original.log("control", "当前总线已配置", bus_id="new")
+    original.close()
+    journal = Journal(path)
+    app = SimpleNamespace(state=SimpleNamespace(service=SimpleNamespace(journal=journal)))
+
+    def request(scope):
+        return Request({"type":"http", "app":app, "query_string":("bus_id=new&scope="+scope).encode()})
+
+    async def inspect():
+        here = await events(request("bus"))
+        assert [e["bus_id"] for e in here["events"]] == ["new"]
+        with pytest.raises(HTTPException) as hidden:
+            await event_detail(old["event_id"], request("bus"))
+        assert hidden.value.status_code == 404
+        both = await events(request("all"), version=here["version"])
+        assert [e["bus_id"] for e in both["events"]] == ["old", "new"]
+        assert (await event_detail(old["event_id"], request("all")))["event"]["import_stop"] == proof
+        with pytest.raises(HTTPException) as invalid:
+            await events(request("typo"))
+        assert invalid.value.status_code == 400
+    try:
+        asyncio.run(inspect())
+    finally:
+        journal.close()
+
+
 def test_event_api_lazy_details_and_manager_only_clear(tmp_path):
     import asyncio
     from fastapi import HTTPException, Request

@@ -4,6 +4,7 @@ import pytest
 
 from viewer.contracts import ContractError
 from viewer.native.management import NativeManagementCache
+from viewer.native.service_view import NativeServiceView
 from viewer.pdo import raw_voltage
 from viewer.settings import bus_defaults
 
@@ -36,6 +37,66 @@ def event(seq, category, field, path, p, address, sub, size, *, values=None, sta
                              last_success_ns=stamp+10 if status=="ok" else previous_ns, maintenance_pending=parked,
                              queued_ns=stamp-5200, time_ns=stamp, device_ns=200, wait_ns=5000, total_ns=5200,
                              duration_ms=.001, freshness="fresh" if status=="ok" else "unknown"))
+
+
+def test_interlock_proof_is_raw_calibrated_and_never_replaces_a_later_poll():
+    cache, config, _ = setup_cache()
+    config["faults"]["policies"]["bus"]["ao:AO1"] = dict(action="value", voltage=-.5)
+    cache.update_config(config)
+    path = "faults/policies/bus/ao:AO1"
+    proof = {"ao:AO1": dict(time_ns=1_000_020_000, raw=raw_voltage(-.02) & 0xffff)}
+    row, = cache.apply_substitute_reads(proof)
+    assert row["value"] == dict(action="zero", voltage=0)
+    saved = cache.snapshot()["parameter_readback"]
+    assert saved["fields"][path]["last_success_ns"] == proof["ao:AO1"]["time_ns"]
+    older = event(1, "parameter", "policy", path, 3, 0x8000, 0x13, 2,
+                  part=1, count=2, values=[0, raw_voltage(-.52) & 0xffff])
+    assert cache.apply_event(older) is None
+    assert cache.apply_substitute_reads(proof) == []
+    failure = event(3, "parameter", "policy", path, 3, 0x8000, 5, 1, status="error", count=2)
+    assert cache.apply_event(failure)["status"] == "error"
+    assert cache.apply_substitute_reads(proof) == []
+    assert cache.snapshot()["parameter_readback"]["fields"][path]["status"] == "error"
+    restored = {"ao:AO1": dict(time_ns=1_000_040_000, raw=raw_voltage(-.52) & 0xffff)}
+    row, = cache.apply_substitute_reads(restored)
+    assert row["value"] == dict(action="value", voltage=-.5)
+    assert saved["values"][path]["action"] == "zero"
+    assert cache.snapshot()["parameter_readback"]["values"][path]["action"] == "value"
+
+
+def test_pending_grant_cannot_change_the_saved_policy_or_look_like_readback_drift():
+    _, config, description = setup_cache()
+    path = "faults/policies/bus/ao:AO1"
+    configured = dict(action="value", voltage=-.5)
+    config["faults"]["policies"]["bus"]["ao:AO1"] = configured
+    view = NativeServiceView("run", config)
+    scope = dict(run_id="run", bus_id="bench", connection_epoch="epoch")
+    view.before_hello_ack(scope)
+    current = dict(**scope, **description, connection="OP", event_seq=1, status_revision=1,
+                   manual_zero_channels=["ao:AO1"], zero_interlock_pending=False)
+    def proof(t, volts):
+        return {"substitute_reads": {"ao:AO1": {"raw": raw_voltage(volts) & 0xffff, "time_ns": t}}}
+    current["parameter_readback"] = proof(100, -.02)
+    locked = view.adopt_status(current)["parameter_readback"]
+    assert locked["effective_policies"]["ao:AO1"] == locked["values"][path] == {"action": "zero", "voltage": 0}
+    assert view.management_event(event(2, "parameter", "policy", path, 3, 0x8000, 0x13, 2,
+                                       values=[0, raw_voltage(-.02)&0xffff], part=1, count=2)) == []
+    current.update(event_seq=3, status_revision=2, zero_interlock_pending=True)
+    assert view.adopt_status(current)["parameter_readback"]["values"][path]["action"] == "zero"
+    alert, = view.management_event(event(4, "parameter", "policy", path, 3, 0x8000, 5, 1,
+                                         status="error", count=2))
+    assert alert["message"] == "设备参数读取失败"
+    current.update(event_seq=5, status_revision=3, manual_zero_channels=[], zero_interlock_pending=False,
+                   parameter_readback=proof(2_000_000_000, -.52))
+    active = view.adopt_status(current)["parameter_readback"]
+    recovered, = view.take_buffered_alerts()
+    assert recovered["message"] == "设备参数读取已恢复"
+    assert recovered["details"]["occurred_ns"] == 2_000_000_000
+    assert recovered["details"]["cycle_seq"] is None
+    assert recovered["details"]["event_version"] == 1
+    assert active["values"][path] == active["effective_policies"]["ao:AO1"] == configured
+    assert locked["values"][path]["action"] == "zero"
+    assert config["faults"]["policies"]["bus"]["ao:AO1"] == configured
 
 
 def test_composites_use_all_native_parts_and_preserve_configured_zero_and_sync():

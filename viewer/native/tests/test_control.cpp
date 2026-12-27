@@ -220,6 +220,29 @@ void test_bridge_ownership_and_clock() {
     }, "released clients cannot use a stale token");
 }
 
+void test_same_card_reauthorization_rejects_old_token() {
+    Control control;
+    control.configure(configuration());
+    control.command("bridge_setup", {{"cards", {{{"id", "card"}, {"outputs", {1}}}}}}, owner, t0, period);
+    claim(control, "card", "first");
+    control.command("bridge_release", {{"card", "card"}, {"token", "first"}, {"safe", true}}, owner, t0, period);
+    control.ack();
+    claim(control, "card", "second");
+    const auto write = [&](const char* token, double voltage) {
+        control.command("bridge_output", {{"card", "card"}, {"token", token},
+            {"changes", {{{"index", 1}, {"voltage", voltage}}}}}, owner, t0, period);
+    };
+    write("second", 2.0);
+    control.ack();
+    rejects([&] { write("first", 3.0); }, "late write from an earlier claim reached the reauthorized card");
+    rejects([&] {
+        control.command("bridge_release", {{"card", "card"}, {"token", "first"}, {"safe", true}}, owner, t0, period);
+    }, "late release revoked the replacement claim");
+    near(control.targets()[1], 2.0, "stale requests changed the current TCP target");
+    control.apply_policy(FaultSource::bus);
+    near(control.targets()[1], 1.25, "a new TCP grant restores the configured bus policy");
+}
+
 void test_extended_outputs_and_unacknowledged_tcp_grants() {
     Control control;
     control.configure(configuration());
@@ -313,6 +336,55 @@ void test_web_loss_reports_only_replaced_outputs() {
           "the next tick clears the one-cycle protection report");
 }
 
+void test_channel_lock_is_distinct_from_zero_valued_commands() {
+    Control control;
+    auto config = configuration();
+    auto& bus = config["faults"]["policies"]["bus"];
+    bus["ao1"] = {{"action", "value"}, {"voltage", -0.25}};
+    bus["ao3"] = {{"action", "value"}, {"voltage", 0.5}};
+    control.configure(config);
+    control.command("arm", {{"channel_ids", {"ao1", "ao2", "ao3"}}}, owner, t0, period);
+    control.ack();
+    set(control, "ao1", 1.0);
+    set(control, "ao2", 2.0);
+    control.command("wave", {{"channel_id", "ao3"}, {"shape", "square"}, {"peak", 2}, {"frequency", 10}}, owner, t0, period);
+    control.tick(t0);
+    control.ack();
+    check(control.confirmed_targets() == std::vector<double>({1.0, 2.0, 2.0}), "all three outputs must start active");
+    control.command("lock_channel", {{"channel_ids", {"ao2"}}}, owner, t0, period);
+    control.ack();
+    set(control, "ao1", 0.0);
+    control.command("stop_wave", {{"channel_id", "ao3"}}, owner, t0, period);
+    control.ack();
+    check(control.confirmed_targets() == std::vector<double>({0.0, 0.0, 0.0}), "all three zero requests need an ACK");
+    check(control.snapshot().at("output_owners") == json({"web", "locked", "web"}),
+          "only the explicitly locked output should lose web ownership");
+    control.apply_policy(FaultSource::bus);
+    near(control.targets()[0], -0.25, "an ordinary zero does not override the bus policy");
+    near(control.targets()[2], 0.5, "stopping a wave does not override the bus policy");
+    near(control.targets()[1], 0.0, "a later bus fault must respect the acknowledged channel lock");
+    near(control.drives()[1], -1.0, "the locked channel must retain its calibrated zero drive");
+}
+
+void test_only_acknowledged_reauthorization_restores_bus_policy() {
+    Control control;
+    auto config = configuration();
+    config["faults"]["policies"]["bus"]["ao1"] = {{"action", "value"}, {"voltage", -0.25}};
+    control.configure(config);
+    control.zero();
+    control.ack();
+    arm(control, "ao1");
+    set(control, "ao1", 1.0);
+    control.ack();
+    control.command("arm", {{"channel_ids", {"ao2"}}}, owner, t0, period);
+    control.pause(t0);
+    control.recover(t0 + period);
+    control.ack();
+    control.apply_policy(FaultSource::bus);
+    near(control.targets()[0], -0.25, "confirmed web reauthorization must restore that channel's bus policy");
+    near(control.targets()[1], 0.0, "a failed grant must not lift global zero after another channel was reauthorized");
+}
+
 void test_protection_and_runtime_configuration() {
     Control control;
     auto config = configuration();
@@ -363,9 +435,12 @@ int main() {
         test_voltage_and_confirmation();
         test_wave_reject_and_recover();
         test_bridge_ownership_and_clock();
+        test_same_card_reauthorization_rejects_old_token();
         test_extended_outputs_and_unacknowledged_tcp_grants();
         test_tcp_protection_can_supersede_pending_grants();
         test_web_loss_reports_only_replaced_outputs();
+        test_channel_lock_is_distinct_from_zero_valued_commands();
+        test_only_acknowledged_reauthorization_restores_bus_policy();
         test_protection_and_runtime_configuration();
     } catch (const std::exception& exc) {
         std::cerr << exc.what() << '\n';

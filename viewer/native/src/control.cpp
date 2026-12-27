@@ -182,6 +182,10 @@ void Control::configure(const json& bus_config) {
         Channel channel;
         channel.id = string_value(field(row, "id"));
         ids.push_back(channel.id);
+        for (const auto& prior : ao_) if (prior.id == channel.id && prior.manual_zero) {
+            channel.manual_zero = prepared.interlock_changed_ = true;
+            break;
+        }
         channel.profile = read_profile(profiles, channel.id);
         const auto zero = check_drive(channel.profile.drive(0.0));
         for (const auto source : {FaultSource::bus, FaultSource::web, FaultSource::tcp}) {
@@ -272,7 +276,8 @@ Control::Card Control::read_card(const json& args, std::vector<bool>& reserved) 
     Card card;
     auto layout = std::make_shared<CardLayout>();
     layout->id = string_value(field(args, "id"));
-    if (layout->id.empty() || layout->id.size() > 256) throw std::invalid_argument("虚拟卡 ID 无效");
+    if (layout->id.empty() || layout->id.size() > 256 || layout->id=="web" || layout->id=="locked")
+        throw std::invalid_argument("虚拟卡 ID 无效");
     const auto& outputs = array_at(args, "outputs");
     if (outputs.size() > ao_.size()) throw std::invalid_argument("虚拟卡可写输出数量无效");
     for (const auto& value : outputs) {
@@ -360,9 +365,11 @@ json Control::command(std::string_view action, const json& args, std::uint64_t w
                     zero_channel(index);
                     channel.web_generation = write_generation;
                     channel.pending_web_grant = true;
+                    if (channel.manual_zero) interlock_changed_ = true;
                 }
             } else {
                 zero_channel(index);
+                channel.manual_zero = interlock_changed_ = true;
                 channel.web_generation = 0;
                 channel.pending_web_grant = false;
             }
@@ -446,7 +453,10 @@ void Control::bridge_command(std::string_view action, const json& args, std::uin
     }
     const auto remove = [this](Card& card) noexcept {
         for (const auto index : card.layout->outputs) {
-            if (!ao_[index].web_generation) zero_channel(index);
+            if (!ao_[index].web_generation) {
+                zero_channel(index);
+                ao_[index].manual_zero = interlock_changed_ = true;
+            }
         }
         if (pending_card_ && &card == &cards_[*pending_card_]) pending_card_.reset();
         card.active = card.armed = card.claimed = card.pending_arm = card.pending_claim = false;
@@ -482,6 +492,7 @@ void Control::bridge_command(std::string_view action, const json& args, std::uin
         }
         card->armed = true;
         card->pending_arm = true;
+        for (auto i : card->layout->outputs) if (ao_[i].manual_zero) interlock_changed_ = true;
         pending_card_ = static_cast<std::size_t>(card - cards_.data());
         return;
     }
@@ -502,7 +513,10 @@ void Control::bridge_command(std::string_view action, const json& args, std::uin
     if (action == "bridge_release") {
         const auto& safe = field(args, "safe");
         if (!safe.is_null() && boolean(safe)) {
-            for (const auto index : card->layout->outputs) zero_channel(index);
+            for (const auto index : card->layout->outputs) {
+                zero_channel(index);
+                ao_[index].manual_zero = interlock_changed_ = true;
+            }
             card->armed = card->claimed = card->pending_arm = card->pending_claim = false;
             if (pending_card_ && card == &cards_[*pending_card_]) pending_card_.reset();
         } else {
@@ -619,7 +633,18 @@ void Control::tick(std::uint64_t now_ns) noexcept {
     }
 }
 
-void Control::ack() noexcept {
+bool Control::zero_interlocked(std::size_t i) const noexcept {
+    // Hardware may prepare a grant; software still owns a zero lock until
+    // all affected substitutes are verified. A missed PDO cancels preparation.
+    if (!ao_[i].manual_zero || ao_[i].pending_web_grant) return false;
+    if (pending_card_) {
+        const auto& card = cards_[*pending_card_];
+        if (card.pending_arm) for (auto channel : card.layout->outputs) if (i == channel) return false;
+    }
+    return true;
+}
+
+void Control::ack(bool wait_for_hardware) noexcept {
     for (std::size_t i = 0; i < ao_.size(); ++i) {
         auto& channel = ao_[i];
         if (!has_confirmation_ || drives_[i] != confirmed_drives_[i]) {
@@ -627,14 +652,23 @@ void Control::ack() noexcept {
         }
         confirmed_targets_[i] = targets_[i];
         confirmed_drives_[i] = drives_[i];
-        channel.pending_wave = channel.pending_web_grant = channel.protected_target = channel.protected_zero = false;
+        channel.pending_wave = channel.protected_target = channel.protected_zero = false;
+    }
+    confirmation_known_ = has_confirmation_ = true;
+    if (!wait_for_hardware) commit_grants();
+}
+
+void Control::commit_grants() noexcept {
+    for (auto& channel : ao_) if (channel.pending_web_grant) {
+        channel.manual_zero = false;
+        channel.pending_web_grant = false;
     }
     if (pending_card_) {
         auto& card = cards_[*pending_card_];
+        if (card.pending_arm) for (auto index : card.layout->outputs) ao_[index].manual_zero = false;
         card.pending_arm = card.pending_claim = false;
         pending_card_.reset();
     }
-    confirmation_known_ = has_confirmation_ = true;
 }
 
 void Control::uncertain() noexcept {
@@ -651,15 +685,20 @@ void Control::pause(std::uint64_t now_ns) noexcept {
             std::swap(channel.wave, channel.previous_wave);
             channel.pending_wave = false;
         }
-        if (!channel.protected_target) set_target(i, confirmed_[i], confirmed_drives_[i]);
+        if (channel.manual_zero) zero_channel(i);
+        else if (!channel.protected_target) set_target(i, confirmed_[i], confirmed_drives_[i]);
         if (channel.pending_web_grant) {
+            if (channel.manual_zero) interlock_changed_ = true;
             channel.pending_web_grant = false;
             channel.web_generation = 0;
         }
     }
     if (pending_card_) {
         auto& card = cards_[*pending_card_];
-        if (card.pending_arm) card.armed = false;
+        if (card.pending_arm) {
+            for (auto i : card.layout->outputs) if (ao_[i].manual_zero) interlock_changed_ = true;
+            card.armed = false;
+        }
         if (card.pending_claim) card.claimed = false;
         card.pending_arm = card.pending_claim = false;
         pending_card_.reset();
@@ -678,9 +717,10 @@ void Control::recover(std::uint64_t now_ns) noexcept {
     pause_ns_.reset();
 }
 
-void Control::zero() noexcept {
+void Control::zero(bool manual) noexcept {
     for (std::size_t i = 0; i < ao_.size(); ++i) {
         zero_channel(i);
+        if (manual) ao_[i].manual_zero = interlock_changed_ = true;
         ao_[i].web_generation = 0;
         ao_[i].pending_web_grant = false;
     }
@@ -694,7 +734,7 @@ bool Control::apply_channel_policy(std::size_t index, FaultSource source) noexce
     if (rule.kind == PolicyKind::continue_wave) return false;
     channel.web_generation = 0;
     channel.pending_web_grant = false;
-    if (rule.kind == PolicyKind::zero || channel.protected_zero) {
+    if (rule.kind == PolicyKind::zero || channel.protected_zero || channel.manual_zero) {
         zero_channel(index);
         return true;
     }
@@ -766,11 +806,12 @@ ControlSnapshot Control::capture() const {
     view.targets = targets_;
     view.confirmed = confirmed_;
     for (const auto& card : cards_) {
-        if (card.active) view.cards.push_back({card.layout,card.armed,card.claimed});
+        if (card.active) view.cards.push_back({card.layout,card.armed && !card.pending_arm,card.claimed && !card.pending_claim});
     }
     for (std::size_t i = 0; i < ao_.size(); ++i) {
         const auto& channel = ao_[i];
-        if (channel.web_generation) view.web_channels.push_back(i);
+        if (channel.web_generation && !channel.pending_web_grant) view.web_channels.push_back(i);
+        if (channel.manual_zero) view.manual_zero_channels.push_back(channel.id);
         const auto& wave = channel.wave;
         if (wave.kind == WaveKind::off) continue;
         const char* shape = "table";
@@ -802,7 +843,8 @@ json ControlSnapshot::render() const {
                                               {"peak",wave.peak ? json(*wave.peak) : json(nullptr)}};
     }
     return {{"armed",armed},{"control_mode",tcp ? "TCP" : "WEB"},{"output_owners",std::move(owners)},
-            {"web_channels",web_channels},{"bridge_cards",std::move(card_map)},{"targets",targets},{"ao",confirmed},
+            {"web_channels",web_channels},{"manual_zero_channels",manual_zero_channels},
+            {"bridge_cards",std::move(card_map)},{"targets",targets},{"ao",confirmed},
             {"wave",std::move(active)},{"wave_tasks",std::move(tasks)}};
 }
 

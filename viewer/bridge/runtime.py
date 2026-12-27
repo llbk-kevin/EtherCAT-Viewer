@@ -15,6 +15,7 @@ from ..generator import build_table
 from ..pdo import raw_voltage, volts
 from .config import empty_config, local_addresses, preset, validate_config
 from . import protocol as p
+from .subscription import Profiles, card_capabilities, projected_receipt
 from .sampling import (SOURCE_GAPS, Sampler, source_checkpoint, source_discontinuity,
                        source_identity, source_unavailable)
 
@@ -75,6 +76,9 @@ class Bridge:
         self.event_callback = None
         self.fault_callback = None
         self.fault_pending = False
+        self.start_lock = asyncio.Lock()
+        self.unconfirmed_cards = set()
+        self.pending_period = None
 
     def log(self, message):
         self.events.append(dict(time=time.time(), bus_id=self.bus_id, message=message))
@@ -95,10 +99,14 @@ class Bridge:
         return preset(status["channels"], status["fingerprint"], profile, self.bus_id)
 
     def writable(self, config):
-        permissions = config.get("ao_writable", [True]*len(config["ao"]))
+        permissions = config.get("ao_writable", [False]*len(config["ao"]))
         return [self.index("ao", x) for x, allowed in zip(config["ao"], permissions) if x is not None and allowed]
 
     async def start(self, status, card_id=None):
+        async with self.start_lock:
+            await self._start(status, card_id)
+
+    async def _start(self, status, card_id):
         if self.stop_pending or self.stopping:
             raise ValueError("请先完成待确认的停止操作")
         if self.suspended:
@@ -108,38 +116,76 @@ class Bridge:
         if status.get("bus_id", self.bus_id) != self.bus_id:
             raise ValueError("虚拟卡运行状态所属总线不匹配")
         self.channels = status["channels"]
+        generation = self.authorization_generation
+        candidates = {c["id"] for c in self.config["cards"] if c["id"] not in self.cards and
+                      (card_id is None or c["id"] == card_id)}
+        if candidates & self.unconfirmed_cards:
+            raise ValueError("本卡登记结果未知，请先停止全部虚拟卡以核对占用")
         config = validate_config(self.config, self.channels, status["fingerprint"],
-                                 await asyncio.to_thread(local_addresses), self.bus_id)
+                                 await asyncio.to_thread(local_addresses), self.bus_id, check_hosts=candidates)
         self.replace_config(config)
         selected = [c for c in config["cards"] if c["enabled"] and c["id"] not in self.cards and (card_id is None or c["id"] == card_id)]
         if not selected:
             raise ValueError("没有尚未监听的启用虚拟卡")
-        pending = []
+        pending, registered = [], []
+        previous = self.active
+        def check_start():
+            if generation != self.authorization_generation or self.stopping or self.stop_pending:
+                raise ValueError("监听请求已被停止或故障保护撤销")
         try:
             for c in selected:
                 server = await asyncio.start_server(lambda r,w,ident=c["id"]: self.accept(ident,r,w),
                                                    c["host"],c["port"],start_serving=False,limit=p.MAX_PAYLOAD+32,reuse_address=False)
                 pending.append((c,server))
+            check_start()
             if not self.active:
                 await self.request("bridge_setup", {"cards": [dict(id=c["id"],outputs=self.writable(c)) for c in selected]})
+                registered.extend(c["id"] for c in selected)
             else:
                 for c in selected:
+                    check_start()
                     await self.request("bridge_add", {"definition": dict(id=c["id"],outputs=self.writable(c))})
+                    registered.append(c["id"])
+            # No accept callback can acquire a half-committed card.
+            for _,server in pending:
+                check_start()
+                await server.start_serving()
+            check_start()
             self.active, self.stopping, self.suspended = True,False,False
-            self.seen_tcp = False
+            if not previous:
+                self.seen_tcp = False
             if self._adopt_source_status(dict(status)):
                 self.suspend()
             for c,server in pending:
                 self.cards[c["id"]] = Card(c)
                 self.server_cards[c["id"]] = server
                 self.servers.append(server)
-                await server.start_serving()
             self.last_error = ""
             self.log(f"开始监听 {len(pending)} 张虚拟卡；可写通道等待授权")
-        except Exception:
-            for _c,server in pending:
+        except (Exception, asyncio.CancelledError) as failure:
+            for c,server in pending:
                 server.close()
+                self.cards.pop(c["id"], None)
+                self.server_cards.pop(c["id"], None)
+                if server in self.servers:
+                    self.servers.remove(server)
+            for _,server in pending:
                 await server.wait_closed()
+            if generation == self.authorization_generation:
+                self.active = previous
+                uncertain = isinstance(failure, asyncio.CancelledError) or getattr(failure, "status_code", 0) == 504
+                try:
+                    if previous:
+                        for ident in reversed(registered):
+                            await self.request("bridge_remove", {"card":ident})
+                    elif registered:
+                        await self.request("bridge_stop", {})
+                except Exception as cleanup:
+                    uncertain = True
+                    self.log(f"撤销增量登记失败：{cleanup}")
+                if uncertain:
+                    self.unconfirmed_cards.update(c["id"] for c,_ in pending)
+                    self.last_error = "登记结果无法确认，请先停止全部虚拟卡以核对占用"
             raise
 
     async def resume(self, status):
@@ -246,7 +292,22 @@ class Bridge:
     def authorization_available(self):
         return self.authorization_guard is None or self.authorization_guard()
 
+    def check_period(self, period_ms):
+        limit = 1000 / period_ms
+        rejected = []
+        for card in self.cards.values():
+            for session in card.sessions:
+                sampler = session.sampler
+                rate = max(session.typed_rate or 0, sampler.rate if sampler and sampler.policy=="native" else 0)
+                if rate > limit * (1+1e-9):
+                    rejected.append(f"{card.config['name']} 请求 {rate:g} Hz")
+        if rejected:
+            raise ValueError("、".join(rejected)+f"，新周期最多 {limit:g} Hz。请先停止相应真实采集")
+        self.pending_period = period_ms
+
     def require_authorization(self):
+        if self.stop_pending:
+            raise ValueError("虚拟卡停止或回滚尚未确认，请先核对占用")
         if self.suspended:
             raise ValueError("总线恢复期间无法建立新的 TCP 授权")
         if not self.authorization_available():
@@ -291,10 +352,11 @@ class Bridge:
                 receipts = []
                 # Global zero and service shutdown already have an independent native
                 # protection path. Their caller records the actual zero/close receipt.
-                if cards and not (emergency or shutdown):
+                if (cards or self.unconfirmed_cards) and not (emergency or shutdown):
                     result = await self.request("bridge_stop", {})
                     receipts = [self.stop_receipt(card,result) for card in cards]
                 self.cards.clear()
+                self.unconfirmed_cards.clear()
                 self.suspended = self.stop_pending = False
                 self.last_error = ""
                 if cards:
@@ -461,6 +523,7 @@ class Bridge:
                       interval_ms=self.latest_sample.get("interval_ms") if fresh else None,
                       roundtrip_ms=self.latest_sample.get("roundtrip_ms") if fresh else None)
         return dict(bus_id=self.bus_id, active=self.active, suspended=self.suspended, stop_pending=self.stop_pending,
+                    unconfirmed_cards=sorted(self.unconfirmed_cards),
                     last_error=self.last_error, cards=result, source=source,
                     native_hz=self.native_hz if fresh else None, events=list(self.events), config=self.config,
                     source_batch_ms=SOURCE_BATCH_MS, timestamp_source="host_pdo_exchange")
@@ -507,6 +570,9 @@ class Session:
         self.stream_gap = None
         self.last_source_gap = None
         self.source_gaps = 0
+        self.typed_gaps = 0
+        self.gap_reasons = {}
+        self.profiles = None
         self.subscribed = False
         self.last_command = None
         self.last_stats = {}
@@ -552,6 +618,9 @@ class Session:
             if not self.card.authorized and self.card.ever_authorized and self.card.config.get("auto_reauthorize", True):
                 await self.bridge.authorize(self.card.config["id"])
                 self.bridge.require_authorization()
+            # Tokens and tables belong to a grant, not the lifetime of its socket.
+            self.token = uuid.uuid4().hex
+            self.reset_outputs()
             await self.request("bridge_claim")
         if (self.failed or self.closing or not self.bridge.active
                 or generation != self.bridge.authorization_generation
@@ -561,6 +630,13 @@ class Session:
         self.owner = True
         self.output_owner = writable
         self.owner_generation = generation
+
+    def reset_outputs(self):
+        self.tables.clear()
+        self.wave_info.clear()
+        self.last_output.clear()
+        self.wave_divider = 65000
+        self.table_rate = 2000
 
     def enqueue(self, data, kind="reply"):
         if self.closing:
@@ -671,6 +747,7 @@ class Session:
             self.last_stats = dict(logical_samples=self.sampler.generated, held=self.sampler.held,
                                    sources=self.sampler.sources, clipped=self.sampler.clipped)
         self.sampler = None
+        self.profiles = None
         self.paused = False
         self.stream_previous = self.stream_gap = None
         self.pending_data.clear()
@@ -699,30 +776,54 @@ class Session:
                     sources=sampler.sources if sampler else self.last_stats.get("sources", 0),
                     clipped=sampler.clipped if sampler else self.last_stats.get("clipped", 0),
                     source_paused=self.paused, source_gaps=self.source_gaps, last_source_gap=self.last_source_gap,
+                    typed_gaps=self.typed_gaps, gap_reasons=dict(self.gap_reasons),
                     sent_frames=self.sent_frames, sent_samples=self.sent_samples, queued_bytes=self.queued_bytes,
                     last_command=self.last_command, last_output=self.last_output, wave_info=self.wave_info,
                     latency_ms=getattr(self, "latency_ms", None))
 
     def capabilities(self):
-        return dict(card=self.card.config, bus_id=self.bridge.bus_id, channels=self.bridge.channels,
-                    typed_channels=[c for c in self.bridge.channels.get("typed", [])
-                                    if c["id"] in self.card.config.get("typed", [])],
+        return dict(**card_capabilities(self.card.config, self.bridge.channels), bus_id=self.bridge.bus_id,
                     typed_encoding="json-native-number", typed_policy="native", typed_writable=False,
                     timestamp_source="host_pdo_exchange", target_period_ms=self.bridge.source_status.get("period_ms", 10),
-                    native_hz=self.bridge.native_hz, supported=["adc", "dc", "table_wave", "range", "info", "typed_read"],
-                    unsupported=["pwm", "dio", "counter_write", "uart", "trigger", "external_clock", "network_write"],
+                    native_hz=self.bridge.native_hz,
                     source_batch_ms=SOURCE_BATCH_MS, max_payload=p.MAX_PAYLOAD, max_clients=32)
+
+    def output_map(self):
+        physical = {row["id"]:i for i,row in enumerate(self.bridge.channels.get("ao",()))}
+        return [physical.get(ident) for ident in self.card.config["ao"]]
+
+    def client_status(self):
+        # The management endpoint can see all listeners. Each TCP subscriber
+        # receives only its own card, session and mapped output receipts.
+        state = self.bridge.status()
+        source = dict(state["source"])
+        for field in ("output_confirmation","safety_receipt"):
+            source[field] = projected_receipt(source.get(field),self.output_map())
+        card = next((c for c in state["cards"] if c["id"]==self.card.config["id"]),{})
+        own = {key:card[key] for key in ("id","name","profile","authorized","listening","physical_ao","ao_writable")
+               if key in card}
+        own.update(sessions=[self.summary()], controller=self.owner)
+        return dict(bus_id=self.bridge.bus_id,active=state["active"],suspended=state["suspended"],
+                    cards=[own],source=source,native_hz=state["native_hz"],
+                    source_batch_ms=SOURCE_BATCH_MS,timestamp_source="host_pdo_exchange")
 
     async def send_status(self):
         while True:
             await asyncio.sleep(.25)
             if self.subscribed:
-                self.enqueue(p.extended_json(p.EVENT, self.bridge.status()))
+                self.enqueue(p.extended_json(p.EVENT, self.client_status()))
 
-    def start_stream(self, virtual_channels, rate, frame_limit=0, differential=False):
+    def target_rate(self):
+        return 1000 / max(self.bridge.source_status.get("period_ms", 10),
+                          getattr(self.bridge,"pending_period",None) or 0)
+
+    def start_stream(self, virtual_channels, rate, frame_limit=0, differential=False, *,
+                     metadata="every_frame", full_range=None):
         if getattr(self.bridge, "suspended", False):
             raise ValueError("总线恢复后才能开始新的采集")
         indices = self.card.config["ai"]
+        if not isinstance(virtual_channels, list) or len(virtual_channels)>65535:
+            raise ValueError("通道列表无效")
         mappings = []
         for channel in virtual_channels:
             if type(channel) is not int or not 0 <= channel < len(indices):
@@ -739,10 +840,17 @@ class Session:
             mappings.append(sources)
         if not mappings:
             raise ValueError("至少选择一个输入通道")
-        sampler = Sampler(mappings, rate, self.card.config["sampling"], 5 if self.range == 1 else 10,
-                          1000/self.bridge.source_status.get("period_ms", 10))
+        full_range = self.range if full_range is None else full_range
+        sampler = Sampler(mappings, rate, self.card.config["sampling"], 5 if full_range == 1 else 10,
+                          self.target_rate())
+        profiles = None
+        if not self.legacy:
+            profiles = Profiles(self.card.config,virtual_channels,metadata)
+            profiles.preflight(self.bridge.source_status.get("channel_profiles",{}),virtual_channels)
         self.stop_stream(stop_typed=False)
         self.sampler = sampler
+        self.profiles = profiles
+        self.range = full_range
         self.stream_started_ns = time.perf_counter_ns()
         self.stream_channels = virtual_channels
         self.frame_limit = frame_limit
@@ -765,6 +873,7 @@ class Session:
             self.stream_gap = self.gap_details(reason, self.stream_previous)
             self.last_source_gap = self.stream_gap
             self.source_gaps += 1
+            self.gap_reasons[reason] = self.gap_reasons.get(reason,0)+1
         self.pause_stream()
         if self.legacy and self.card.config.get("source_gap_policy", "pause") == "strict":
             self.bridge.schedule_close(self, f"原版严格采集结束：{SOURCE_GAPS[reason]}")
@@ -777,6 +886,11 @@ class Session:
         self.feed_typed(samples)
         if not self.sampler:
             return
+        binding = self.profiles
+        if binding:
+            status = self.bridge.source_status
+            current = binding.snapshot(status.get("channel_profiles",{}),status.get("sample_profiles"))
+            mapped_outputs = self.output_map()
         for sample in samples:
             if self.sampler is None:
                 break
@@ -798,6 +912,9 @@ class Session:
             if unavailable:
                 continue
             self.paused = False
+            if binding:
+                captured = binding.previous if self.sampler.policy=="hold" else current
+                binding.previous = current
             for data, count, meta in self.sampler.feed(sample, checkpoint=checkpoint):
                 self.latency_ms = max(0, (time.perf_counter_ns()-meta["logical_start_ns"])/1e6)
                 if self.legacy:
@@ -818,7 +935,9 @@ class Session:
                             self.stop_stream(discard=False, stop_typed=False)
                             break
                 else:
-                    meta["channel_profiles"] = {ident:self.bridge.source_status.get("channel_profiles",{}).get(ident,{}) for ident in self.card.config["ai"] if ident}
+                    binding.bind(meta, captured, bool(self.stream_gap))
+                    for field in ("output_confirmation","safety_receipt"):
+                        meta[field] = projected_receipt(meta.get(field),mapped_outputs)
                     meta.update(bus_id=self.bridge.bus_id,
                                 sample_count=count, channel_count=len(self.stream_channels),
                                 channels=self.stream_channels, encoding="i16le", sequence=self.sent_frames+1,
@@ -857,7 +976,7 @@ class Session:
                 any(not isinstance(ident, str) for ident in channels) or
                 len(set(channels)) != len(channels) or not set(channels) <= allowed & available):
             raise ValueError("类型化采集通道必须属于本卡已映射的本总线通道")
-        target_rate = 1000/self.bridge.source_status.get("period_ms", 10)
+        target_rate = self.target_rate()
         rate = target_rate if rate is None else rate
         if type(rate) not in (int, float) or not math.isfinite(rate) or not 0 < rate <= target_rate:
             raise ValueError(f"类型化采集速率必须大于 0 且不超过当前 PDO 目标更新率 {target_rate:g} Hz")
@@ -889,6 +1008,7 @@ class Session:
         if not self.typed_channels:
             return
         descriptors = {c["id"]:c for c in self.bridge.channels.get("typed", [])}
+        mapped_outputs = self.output_map()
         for sample in samples:
             stamp = Sampler.stamp(sample)
             if sample.get("bus_id", self.bridge.bus_id) != self.bridge.bus_id:
@@ -899,6 +1019,8 @@ class Session:
             if unavailable:
                 if not self.typed_gap:
                     self.typed_gap = self.gap_details(unavailable, self.typed_previous)
+                    self.typed_gaps += 1
+                    self.gap_reasons[unavailable] = self.gap_reasons.get(unavailable,0)+1
                 self.typed_previous = None
                 self.typed_block.clear()
                 self.typed_first_ns = None
@@ -909,6 +1031,8 @@ class Session:
             if gap == "scheduled":
                 if not self.typed_gap:
                     self.typed_gap = self.gap_details(gap, self.typed_previous)
+                    self.typed_gaps += 1
+                    self.gap_reasons[gap] = self.gap_reasons.get(gap,0)+1
             elif gap:
                 raise ValueError(f"类型化{SOURCE_GAPS[gap]}")
             self.typed_previous = checkpoint
@@ -943,7 +1067,8 @@ class Session:
                 host_send_ns=sample.get("host_send_ns", sample["time_ns"]),
                 host_return_ns=sample.get("host_return_ns"), timestamp_source="host_pdo_exchange",
                 policy="native", held=False, values=values, source_gap_before=self.typed_gap,
-                output_confirmation=sample.get("output_confirmation"), safety_receipt=sample.get("safety_receipt")))
+                output_confirmation=projected_receipt(sample.get("output_confirmation"),mapped_outputs),
+                safety_receipt=projected_receipt(sample.get("safety_receipt"),mapped_outputs)))
             self.typed_gap = None
             if not self.typed_block:
                 self.typed_first_ns = stamp
@@ -966,7 +1091,7 @@ class Session:
         for channel in channels:
             if type(channel) is not int or not 1 <= channel <= len(self.card.config["ao"]):
                 raise ValueError("虚拟 AO 编号无效，输出从 1 开始")
-            if not self.card.config.get("ao_writable", [True]*len(self.card.config["ao"]))[channel-1]:
+            if not self.card.config.get("ao_writable", [False]*len(self.card.config["ao"]))[channel-1]:
                 raise ValueError("该虚拟 AO 为只读映射，不能写入")
             ident = self.card.config["ao"][channel-1]
             if ident is None:
@@ -1127,16 +1252,18 @@ class Session:
                     self.owner = self.output_owner = False
                     self.card.controller = None
                     self.card.authorized = False
+                    self.reset_outputs()
                 self.stop_stream()
             elif opcode == p.START:
-                self.range = args.get("range", 2)
-                if type(self.range) is not int or self.range not in (1, 2):
+                full_range = args.get("range", 2)
+                if type(full_range) is not int or full_range not in (1, 2):
                     raise ValueError("量程必须为 1 或 2")
                 frames = args.get("blocks", 0)
                 if type(frames) is not int or not 0 <= frames <= 0xffffffff:
                     raise ValueError("数据块数量无效")
                 self.start_stream(args.get("channels", list(range(len(self.card.config["ai"])))),
-                                  args.get("rate_hz", 100), frames)
+                                  args.get("rate_hz", 100), frames,
+                                  metadata=args.get("metadata","every_frame"), full_range=full_range)
             elif opcode == p.STOP:
                 self.stop_stream()
             elif opcode == p.TYPED_START:
@@ -1150,7 +1277,7 @@ class Session:
             elif opcode == p.RATE:
                 await self.set_output_rate(args["rate_hz"])
             elif opcode == p.STATUS:
-                result = self.bridge.status()
+                result = self.client_status()
             elif opcode == p.SUBSCRIBE:
                 if type(args.get("enabled", True)) is not bool:
                     raise ValueError("订阅参数无效")

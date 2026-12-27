@@ -5,8 +5,8 @@ from dataclasses import dataclass, field
 from threading import RLock
 
 from ..calibration import engineering_value
-from ..configuration import get_value
-from ..contracts import ContractError
+from ..configuration import expected_parameter, get_value
+from ..contracts import ContractError, EVENT_VERSION
 from ..contracts.state import status_order
 from ..pdo import FLAGS
 from ..topology import confirm, from_descriptors
@@ -272,6 +272,7 @@ class NativeServiceView:
                 if len(status.get("devices", ())) != len(entry.config["topology"]["modules"]):
                     raise ContractError("connected_device_catalog_mismatch")
                 entry.management = NativeManagementCache(entry.config, status, run_id=scope[0], connection_epoch=scope[2])
+                entry.status = result
                 for buffered in entry.buffered_management:
                     for alert in self._apply_management(entry, buffered):
                         if len(self.buffered_alerts) == self.buffered_alerts.maxlen:
@@ -283,6 +284,19 @@ class NativeServiceView:
             if result.get("parameter_readback") is None:
                 result["parameter_readback"] = dict(connected=False, fields={}, values={}, time_ns=None)
             entry.status = result
+            reads = (status.get("parameter_readback") or {}).get("substitute_reads")
+            if status["connection"] == "OP" and reads:
+                if not isinstance(reads, dict):
+                    raise ContractError("invalid_substitute_reads")
+                for row in entry.management.apply_substitute_reads(reads):
+                    if row["path"] in entry.readback_failures or row["path"] in entry.parameter_drift:
+                        # 回读发生在普通交换之间，不能把快照周期冒充发生周期。
+                        event = dict(zip(_IDENTITY, scope), name="management", event_version=EVENT_VERSION,
+                                     event_seq=status.get("event_seq"), cycle_seq=None, occurred_ns=row["time_ns"])
+                        for alert in self._parameter_events(entry, event, row):
+                            if len(self.buffered_alerts) == self.buffered_alerts.maxlen:
+                                entry.management_drops += 1
+                            self.buffered_alerts.append(alert)
             return self._status_for(entry)
 
     def _discovery_status(self, entry, result, status, *, remember=True):
@@ -358,8 +372,7 @@ class NativeServiceView:
             expected = get_value(state.config, parts)
         else:
             return []
-        if expected is None and parts[:3] == ["faults", "policies", "bus"]:
-            expected = dict(action="zero", voltage=0)
+        expected = expected_parameter(state.config, state.status, parts, expected)
 
         def notify(message, severity):
             details = dict(category="alarm", message=message, severity=severity, parameter=row, expected=expected)
@@ -388,6 +401,12 @@ class NativeServiceView:
         state = dict(entry.status)
         if entry.management is not None:
             state.update(entry.management.snapshot(connected=state["connection"] == "OP"))
+            bus_policies = entry.config["faults"]["policies"]["bus"]
+            if bus_policies:
+                state["parameter_readback"]["effective_policies"] = {
+                    ident: expected_parameter(entry.config, state, ["faults", "policies", "bus", ident], policy)
+                    for ident, policy in bus_policies.items()
+                }
         state.setdefault("diagnostic", {})
         state["typed"] = entry.typed
         state["management_event_drops"] = entry.management_drops
@@ -405,9 +424,9 @@ class NativeServiceView:
                 return status.get("cycle_seq") or 0
         return 0
 
-    def samples(self, native_samples):
+    def samples(self, native_samples, *, with_profiles=False):
         if not native_samples:
-            return []
+            return ([], {}) if with_profiles else []
         scope = native_samples[0].scope
         if any(sample.scope != scope for sample in native_samples):
             raise ContractError("mixed_ring_scope")
@@ -421,7 +440,8 @@ class NativeServiceView:
         rows = [sample_view(sample, catalog, profiles, session) for sample in native_samples]
         with self.lock:
             state.typed = rows[-1]["typed"]
-        return rows
+        # apply_settings replaces the document, never edits this snapshot in place.
+        return (rows, profiles) if with_profiles else rows
 
     def source_status(self, scope, latest=None, *, previous=None):
         with self.lock:

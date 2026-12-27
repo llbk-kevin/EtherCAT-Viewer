@@ -25,6 +25,19 @@ export class SampleBuffer {
   rows(): Sample[] {
     return Array.from({ length: this.count }, (_, index) => this.at(index)!)
   }
+  window(fromNs: number, toNs: number): Sample[] {
+    const lower = (ns: number) => {
+      let low = 0, high = this.count
+      while (low < high) {
+        const middle = (low + high) >>> 1
+        if (this.at(middle)!.time_ns < ns) low = middle + 1
+        else high = middle
+      }
+      return low
+    }
+    const first = Math.max(0, lower(fromNs) - 1), last = Math.min(this.count, lower(toNs) + 1)
+    return Array.from({ length: Math.max(0, last - first) }, (_, i) => this.at(first + i)!)
+  }
   setScope(scope: ConnectionScope) {
     if (sameConnection(this.scope, scope)) return
     this.scope = { bus_id: scope.bus_id, run_id: scope.run_id, session: scope.session, connection_epoch: scope.connection_epoch }

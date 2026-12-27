@@ -93,6 +93,22 @@ async def serve(server, requested, listener, startup=None):
 
 
 def main():
+    if "--verify-install" in sys.argv[1:]:
+        from viewer import __version__
+        from viewer.paths import frontend_root
+        from viewer.native.paths import native_binaries
+        from viewer.server import app
+        from viewer.replay import replay_path
+        if not app.routes or not (frontend_root() / "index.html").is_file():
+            raise FileNotFoundError("管理页面或服务路由不完整")
+        native_binaries()
+        if "connect-src 'none'" not in replay_path().read_text(encoding="utf-8"):
+            raise ValueError("缺少独立离线回放页")
+        print("viewer-package-ok", __version__)
+        return 0
+    if "--replay" in sys.argv[1:]:
+        from viewer.replay import main as offline
+        return offline()
     requested = Event()
     reason = "server_exit"
 

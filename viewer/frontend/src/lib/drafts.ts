@@ -9,8 +9,9 @@ export function sameValue(a: unknown, b: unknown): boolean {
 }
 export function valueAt(config: WireRecord, path: FieldPath): any {
   let value: any = config
-  for (const part of path) {
-    if (Array.isArray(value) && !['0', '1'].includes(String(part))) {
+  for (const [index, part] of path.entries()) {
+    const byCardId = index === 2 && path[0] === 'bridge' && path[1] === 'cards'
+    if (Array.isArray(value) && (byCardId || !['0', '1'].includes(String(part)))) {
       value = value.find(item => item?.id === part)
     } else value = value?.[part]
   }

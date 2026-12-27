@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, shallowRef, useId, watch } from 'vue'
 import HelpTip from './HelpTip.vue'
+import ImpactReview from './ImpactReview.vue'
 import { ApiError } from '../lib/api'
 import { sameValue, valueAt } from '../lib/drafts'
 import { useViewerStore } from '../stores/viewer'
@@ -19,8 +20,13 @@ const observation = computed(() => parameterObservation(
   store.state.parameter_readback, definition.path, store.sampleAvailability,
   (store.state.hardware_details ?? []).filter((item: { kind: string }) => item.kind === 'ai' || item.kind === 'ao').length,
 ))
-const drift = computed(() => observation.value.value !== undefined && saved.value !== 'current'
-    && !sameValue(observation.value.value, saved.value ?? definition.fallback))
+const busPolicy = computed(() => definition.kind === 'policy' && definition.path[2] === 'bus')
+const expected = computed(() => (busPolicy.value
+  ? store.state.parameter_readback?.effective_policies?.[definition.path[3]!]
+  : undefined) ?? saved.value ?? definition.fallback)
+const interlockPending = computed(() => busPolicy.value && store.state.zero_interlock_pending)
+const drift = computed(() => !interlockPending.value && observation.value.value !== undefined && saved.value !== 'current'
+    && !sameValue(observation.value.value, expected.value))
 
 const busy = ref(false)
 const instantKey = computed(() => JSON.stringify([
@@ -61,7 +67,16 @@ const feedback = computed(() => {
   const stored = format(saved.value ?? definition.fallback)
   const actual = format(observation.value.value)
   if (definition.compact || definition.kind === 'switch') {
-    return notice || (drift.value ? '设备回读为 ' + actual + '，与已保存值 ' + stored + ' 不一致。' : '')
+    if (notice) return notice
+    if (interlockPending.value) return '正在核对硬件替代值，暂未确认。'
+    if (busPolicy.value && !sameValue(expected.value, saved.value ?? definition.fallback)) {
+      if (drift.value) return '设备回读为 ' + actual + '，当前应为 ' + format(expected.value) + '。'
+      if (store.state.connection !== 'OP' || observation.value.value === undefined) return '硬件替代值尚未确认。'
+      return store.state.manual_zero_channels?.includes(definition.path[3])
+        ? '锁定期间替代目标为 0 V。重新授权后才启用已保存的故障策略。'
+        : '指定值与校准零点对应相同的硬件码值。'
+    }
+    return drift.value ? '设备回读为 ' + actual + '，与已保存值 ' + stored + ' 不一致。' : ''
   }
   return '已保存：' + stored + (notice ? ' · ' + notice
     : observation.value.value !== undefined ? ' · 实际：' + actual : '')
@@ -239,7 +254,8 @@ async function apply() {
     }
     submitted = true
     row.status = 'saving'
-    await store.requestSetting('apply_settings', { changes: [request], approved: plan.changes })
+    await store.requestSetting('apply_settings', { changes: [request], approved: plan.changes,
+      review: { mode: plan.mode, impacts: plan.impacts } })
     preview.value = undefined
   } catch (failure) {
     preview.value = undefined
@@ -414,8 +430,7 @@ function moduleLabel(path: readonly (number | string)[]) {
     <div v-if="feedback" class="setting-values field-values muted">{{ feedback }}</div>
     <div v-if="preview && (related.length || preview.mode === 'reconnect')" class="setting-plan" role="status">
       <div v-for="change in related" :key="change.path.join('/')">同时调整 {{ relatedChangeText(change, moduleLabel(change.path)) }}</div>
-      <div v-if="preview.mode === 'reconnect'">将停止发布并确认全路零输出，重连后保持锁定<span
-        v-if="preview.impacts?.cards?.length"> · 影响 {{ preview.impacts.cards.length }} 张虚拟卡</span></div>
+      <ImpactReview :plan="preview" />
     </div>
     <p v-if="entry?.conflict || fieldError" class="field-error" role="status">{{
       unknown ? fieldError : entry?.conflict ? '后台现值已变化，草稿保留。请先选择处理方式。' : fieldError

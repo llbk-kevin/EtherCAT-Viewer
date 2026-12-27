@@ -3,13 +3,12 @@ from collections import deque, OrderedDict
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import datetime
-import csv
-import io
+from tempfile import SpooledTemporaryFile
 import json
 from pathlib import Path
 from queue import Empty, Full
 import secrets
+from subprocess import SubprocessError
 import time
 import uuid
 import zipfile
@@ -17,7 +16,8 @@ from itertools import count, islice
 from urllib.parse import urlencode
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from starlette.background import BackgroundTask
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -25,9 +25,11 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from . import __version__
 from .bridge.runtime import Bridge
 from .bridge.config import local_addresses, validate_config
-from .calibration import two_point, engineering_voltage
+from .calibration import two_point, engineering_voltage, reviewed_output
 from .console import BusConsole, console_message, log_stop
-from .diagnostics import History, Journal, ClipTracker, BoundedCSVWriter
+from .diagnostics import History, Journal, ClipTracker
+from .recording import RecordingSession, csv_rows
+from .releases import update_command
 from .alarms import ChannelAlarms
 from .supervision import TaskHealth
 from .requests import (SINGLE_STEP_DEVICE_ACTIONS, RequestLedger, StaleWrite, SupersededWrite, WriteIntent, advance_write_scope,
@@ -35,8 +37,8 @@ from .requests import (SINGLE_STEP_DEVICE_ACTIONS, RequestLedger, StaleWrite, Su
 from .contracts.state import status_order
 from .adapters import adapters, check_adapter
 from .paths import data_root
-from .settings import Settings, BusSettings, validate_bus as validate
-from .configuration import SettingError, get_value, make_plan, merge_cards
+from .settings import Settings, BusSettings, display_settings, validate_bus as validate, defaults as settings_defaults
+from .configuration import SettingError, changed_impact, get_value, make_plan, merge_cards
 from .system import login_status, set_login, open_config_directory
 from .timing import TimingWindow
 
@@ -53,17 +55,21 @@ _UI_TELEMETRY_TIMEOUT = 1.0
 _BOOT_RETRY_DELAYS = (.25, .5, 1, 2, 4)
 _BOOT_ATTEMPTS = 8
 _BOOT_WINDOW = 30
+_PRIORITY_ACTIONS = frozenset({"zero", "disconnect", "bridge_release", "bridge_remove",
+                               "bridge_disable", "bridge_stop", "runtime_fault", "link_fault",
+                               "web_presence", "lock_channel", "stop_wave"})
 # These native guards run before control.command changes any card or output.
 _BOOT_ADMISSION_ERRORS = {"等待通信连续正常 1 秒", "等待输出看门狗回读确认", "已有控制命令正在等待回执"}
 _web_device_actions = frozenset({"arm", "lock_channel", "set_output", "wave", "stop_wave",
                                  "encoder_preset", "zero", "disconnect"})
-_web_actions = _web_device_actions | {
+_update_actions = {"check_update","download_update","show_update"}
+_web_actions = _web_device_actions | _update_actions | {
     "claim", "bus_add", "bus_remove", "bus_rename", "scan", "confirm_topology", "connect",
-    "preview_settings", "apply_settings", "config_save", "set_period", "calibration_two_point",
+    "preview_settings", "apply_settings", "config_save", "recovery_preview", "set_period", "calibration_two_point",
     "open_config_directory", "clear_diagnostics", "maintenance_read", "record_start", "record_stop",
     "bridge_preset", "bridge_save", "bridge_start", "bridge_authorize", "bridge_stop",
 }
-_unscoped_actions = {"claim", "zero", "disconnect", "clear_diagnostics", "open_config_directory",
+_unscoped_actions = _update_actions | {"claim", "zero", "disconnect", "clear_diagnostics", "open_config_directory",
                      "preview_settings", "calibration_two_point"}
 
 
@@ -108,21 +114,7 @@ def connect_outcome(service, result):
     return "failed",f"连接未进入 OP。{reason}"
 
 
-def csv_rows(samples):
-    stream = io.StringIO(newline="")
-    writer = csv.writer(stream)
-    for s in samples:
-        writer.writerow([s["seq"],s["time_ns"],s["mode"],s["wkc"],s["expected_wkc"],*s["raw"],*s["ai"],
-                         *s["valid"],*(json.dumps(f) for f in s["flags"]),*s["ao"],s["ao_valid"],s["period_ms"],
-                         s["interval_ms"],s["roundtrip_ms"],s.get("host_send_ns"),s.get("host_return_ns"),
-                         *s.get("engineering",[]),*s.get("ao_engineering",[]),s.get("bus_id",""),json.dumps(s.get("typed",[]),ensure_ascii=False),
-                         s.get("run_id"),s.get("connection_epoch"),s.get("cycle_seq",s.get("seq")),
-                         json.dumps(s.get("output_confirmation"),ensure_ascii=False),s.get("planned_ns"),s.get("finished_ns"),
-                         s.get("published_ns"),s.get("consumed_ns"),s.get("scheduled_seq"),s.get("missed_slots",0)])
-    return stream.getvalue()
-
-
-class Service:
+class Service(RecordingSession):
     def __init__(self, settings=None, journal=None, hub=None):
         self.hub = hub
         self.emergency_seq = 0
@@ -167,6 +159,8 @@ class Service:
         self.publish_intent = {}
         self.boot_scope = None
         self.manual_lock = False
+        self.presence_revision = 0
+        self.protection_error = ""
         self.nic = {}
         self.last_nic = 0
         self.fault_clips = ClipTracker(self.history,self.journal)
@@ -195,6 +189,7 @@ class Service:
                                     shutdown_log=data_root()/"logs"/"backend-shutdown.jsonl")
         self.status = self.worker.view.status()
         self._select_telemetry_scope(self.worker.current_scope,self.status["session"])
+        self.protections = getattr(self.worker, "protections", self.worker.commands)
         for name in ("commands","events","telemetry","source","results"):
             setattr(self,name,getattr(self.worker,name))
         self.heartbeat()
@@ -206,7 +201,8 @@ class Service:
         self.worker.heartbeat(self.generation,time.perf_counter_ns() if healthy else None)
 
     def can_authorize(self):
-        return not self.service_error and self.task_health.healthy() and not self.journal.persistence_error
+        return not (self.service_error or getattr(self, "protection_error", "") or
+                    getattr(getattr(self, "settings", None), "error", "")) and self.task_health.healthy() and not self.journal.persistence_error
 
     def spawn_task(self, coroutine, name, critical=False):
         task = asyncio.create_task(coroutine,name=name)
@@ -232,6 +228,9 @@ class Service:
     def critical_zero(self):
         self.manual_lock = True
         self.publish_intent = {}
+        if (getattr(self, "operation", None) or {}).get("state") == "retrying" and self.operation_task:
+            self.operation_task.cancel()
+            self.operation.update(state="cancelled",message="人工操作已停止自动连接")
         # 保持当前代次直到原生端观察紧急屏障。新代次仅由后续明确授权产生。
         self.emergency_seq = self.worker.emergency()
         self.heartbeat()
@@ -247,6 +246,8 @@ class Service:
                 self.heartbeat()
                 await asyncio.sleep(.005)
                 intent.check(self)
+            if getattr(self, "protection_error", "") or getattr(getattr(self,"settings",None), "error", ""):
+                raise ValueError("保护结果待确认或配置需恢复，暂不接受授权")
             if self.service_error or not self.task_health.healthy() or (outputs and self.journal.persistence_error):
                 raise ValueError("管理服务或关键日志异常，不能新增输出授权")
             intent.check_submission(time.monotonic())
@@ -282,7 +283,13 @@ class Service:
         try:
             await self.bridge_request("runtime_fault",dict(reason=reason))
         except Exception as exc:
-            self.journal.log("runtime",f"无法请求通信故障策略：{exc}","error")
+            self.unconfirmed_protection(f"无法请求通信故障策略：{exc}")
+
+    def unconfirmed_protection(self, message):
+        self.protection_error = message or "失联保护回执未知"
+        self.critical_zero()
+        self.bridge.suspend(self.protection_error)
+        self.journal.log("runtime", self.protection_error + "，已请求独立清零，等待人工确认", "error")
 
     def set_bridge_configuration(self, data):
         self.bridge.config = deepcopy(data)
@@ -327,19 +334,24 @@ class Service:
 
 
     def settings_plan(self, changes):
-        status = dict(self.status,bridge=self.bridge.status())
+        status = dict(self.status, bridge=self.bridge.status(),
+                      recording_id=self.recording_id if getattr(self,"recording",None) else None)
         return make_plan(self.settings.data,changes,status)
 
-    async def apply_settings(self, changes, approved):
+    async def apply_settings(self, changes, approved, *, impact=None):
         async with self.config_lock:
-            check_write(self)
+            intent = check_write(self)
             plan = self.settings_plan(changes)
+            if plan["mode"]=="reconnect" and impact is None and intent and intent.controller is not None:
+                raise SettingError("需要重新预览清零重连的影响范围")
             wanted = [(c["path"],c["value"]) for c in plan["changes"]]
             if not isinstance(approved,list) or any(not isinstance(c,dict) or not isinstance(c.get("path"),list) for c in approved):
                 raise SettingError("应用方案格式无效")
             accepted = [(c.get("path"),c.get("value")) for c in approved]
             if wanted != accepted:
                 raise SettingError("关联变化已更新，请重新查看应用方案", [c["path"] for c in plan["changes"]])
+            if impact is not None and changed_impact(plan, impact):
+                raise SettingError("重连的任务影响已变化，请重新核对输出通道和监听卡", [c["path"] for c in plan["changes"]])
             for change in approved:
                 actual = get_value(self.settings.data,change["path"])
                 if actual != change.get("base") and actual != change["value"]:
@@ -356,13 +368,15 @@ class Service:
             operation = dict(id=secrets.token_hex(8),state="running",message="正在应用所选参数",
                              paths=[c["path"] for c in plan["changes"]])
             # 普通字段仅由调用行显示进度，避免启动开关触发全局连接提示。
-            if plan["mode"] == "reconnect":
-                self.operation = operation
             persistence_only = all(path[0] == "startup" or path[:2] == ["bridge", "cards"]
                                    or len(path) == 3 and path[0] == "channels" and path[2] == "name"
                                    for path in operation["paths"])
+            period_change = before["hardware"]["period_ms"] != config["hardware"]["period_ms"]
             try:
+                if period_change and getattr(self.bridge, "active", False):
+                    self.bridge.check_period(config["hardware"]["period_ms"])
                 if plan["mode"]=="reconnect":
+                    self.operation = operation
                     owned_zero(self)
                     generation = self.generation
                     emergency_seq = self.emergency_seq
@@ -397,6 +411,8 @@ class Service:
                 saved = await asyncio.to_thread(self.settings.save,config,before["revision"])
                 if saved["bridge"] != before["bridge"]:
                     self.set_bridge_configuration(saved["bridge"])
+                if period_change and hasattr(self.bridge,"source_status"):
+                    self.bridge.source_status = dict(self.bridge.source_status,period_ms=saved["hardware"]["period_ms"])
                 operation.update(state="done",message="参数已应用并回读" if plan["mode"]=="reconnect" else "参数已保存")
                 self.journal.log("control","逐项应用参数",paths=operation["paths"],mode=plan["mode"],config_revision=saved["revision"])
                 return dict(config=saved,noop=False,mode=plan["mode"])
@@ -428,6 +444,9 @@ class Service:
                 if setup_failed:
                     raise HTTPException(exc.status_code,dict(detail,paths=operation["paths"])) from exc
                 raise SettingError(str(exc),operation["paths"]) from exc
+            finally:
+                if period_change and hasattr(self.bridge, "pending_period"):
+                    self.bridge.pending_period = None
 
     async def save_config(self,data,revision):
         async with self.config_lock:
@@ -475,50 +494,26 @@ class Service:
         if self.controller == token:
             self.controller = None
             self.heartbeat()
-        if not self.clients and hasattr(self,"settings"):
-            self.spawn_task(self.presence(False),"web-presence")
+            if hasattr(self,"settings"):
+                self.spawn_task(self.presence(False),"web-presence")
 
     async def presence(self,present):
-        try:
-            await self.bridge_request("web_presence",dict(present=present))
-        except (ValueError,HTTPException):
-            pass
+        self.presence_revision = revision = getattr(self, "presence_revision", 0) + 1
+        for delay in (0, .02, .05, .10):
+            if delay:
+                await asyncio.sleep(delay)
+            if revision != self.presence_revision or getattr(self, "stopping", False):
+                return
+            try:
+                await self.bridge_request("web_presence",dict(present=present))
+                return
+            except (ValueError, HTTPException) as exc:
+                reason = str(exc)
+        if revision == self.presence_revision and not present and self.status.get("connection") in ("OP","STALE"):
+            self.unconfirmed_protection("网页失联保护未确认：" + reason)
 
     def record_start(self):
-        if self.recording:
-            raise ValueError("正在记录")
-        if self.csv_writer and not self.csv_writer.finished.is_set():
-            raise ValueError("上一段记录仍在写入，请稍后重试")
-        folder = data_root()/"recordings"
-        folder.mkdir(parents=True,exist_ok=True)
-        target = folder/f"{self.settings.data.get('id','bus')}-live-{datetime.now():%Y%m%d-%H%M%S-%f}.csv"
-        nai = len(self.status.get("channels",{}).get("ai",[0]*4))
-        nao = len(self.status.get("ao",[0]*4))
-        header = ["seq","monotonic_ns","mode","wkc","expected_wkc",
-                *[f"{field}{i}" for field in ("raw","ai_v","valid","flags") for i in range(1,nai+1)],
-                *[f"ao_v{i}" for i in range(1,nao+1)],"ao_valid","target_period_ms","interval_ms","roundtrip_ms",
-                "host_send_ns","host_return_ns",*[f"ai_engineering{i}" for i in range(1,nai+1)],
-                *[f"ao_engineering{i}" for i in range(1,nao+1)],"bus_id","typed_channels_json",
-                "run_id","connection_epoch","cycle_seq","output_confirmation_json","planned_ns","finished_ns","published_ns","consumed_ns","scheduled_seq","missed_slots"]
-        self.csv_writer = BoundedCSVWriter(target,header,csv_rows)
-        self.recording,self.record_error = target,None
-        self.record_stop_reason = None
-        self.recording_scope = self.worker.current_scope
-
-    def record_stop(self):
-        if self.csv_writer:
-            self.csv_writer.stop()
-        self.recording = None
-
-    def recording_status(self):
-        if not self.csv_writer:
-            return "idle"
-        if self.csv_writer.finished.is_set():
-            if not self.csv_writer.error:
-                self.last_recording = self.csv_writer.path
-                return "complete"
-            return "failed"
-        return "recording" if self.recording else "flushing"
+        self.begin_recording(data_root() / "recordings")
 
     def invalidate_worker_state(self, reason):
         confirmation = dict(self.status.get("output_confirmation") or {})
@@ -567,24 +562,60 @@ class Service:
 
     def status_for(self,token,*,incremental=False):
         self.check_ui_telemetry_timeout()
-        config = self.settings.data
-        record_state = self.recording_status() if hasattr(self,"csv_writer") else "idle"
+        config = display_settings(self.settings)
+        recording = self.recording_fields()
         snapshot = dict(self.status,bus_id=config.get("id"),bus_name=config.get("name"),app_version=__version__,controller=self.controller==token,controller_busy=bool(self.controller),
-                    recording=self.recording is not None,recording_state=record_state,export=self.last_recording is not None,record_error=self.record_error,
-                    record_stop_reason=getattr(self,"record_stop_reason",None),
+                    **recording,
                     viewer_drops=self.viewer_drops.get(token,0),config_revision=config["revision"],operation=deepcopy(self.operation),
                     journal_error=self.journal.error,manual_lock=self.manual_lock,service_error=self.service_error,
+                    protection_error=getattr(self,"protection_error",""),
                     authorization_available=self.can_authorize(),page_revision=next(_page_revisions))
         for field in ("output_owners", "targets", "output_confirmation", "ordinary_output_confirmation",
                       "last_exchange_confirmation", "safety_receipt"):
             if field in snapshot:
                 snapshot[field] = deepcopy(snapshot[field])
+        snapshot["output_permissions"] = [
+            dict(owner_type=owner if owner in ("web","locked") else "tcp",
+                 card_id=None if owner in ("web","locked") else owner)
+            for owner in snapshot.get("output_owners", [])]
         if incremental:
             return page_status_fields(snapshot, _page_live_fields)
         return dict(snapshot,buses=self.hub.summaries() if self.hub else [],timing=self.timing_summary,bridge=self.bridge.status(),
                     config_error=self.settings.error,channel_profiles=config["channels"],nic=self.nic,
-                    events=[{k:e[k] for k in ("id","time_ms","time","category","severity","message")} for e in self.journal.list()[-30:]],
+                    events=[{k:e[k] for k in ("id","time_ms","time","category","severity","message") if k in e}
+                            for e in self.journal.list(bus_id=config.get("id"),limit=30)],
                     task_health=self.task_health.snapshot())
+
+    async def wait_for_adapter(self, interface, *, automatic=False, boot=False):
+        """Only retry adapter readiness. Never retry identity/configuration failures here."""
+        def still_requested(retry):
+            check_write(self)
+            if not automatic:
+                return
+            current = self.settings.data
+            if (self.manual_lock or self.stopping or current["hardware"]["interface"] != interface
+                    or boot and not current["startup"]["auto_connect"]
+                    or (retry or not boot) and not current["faults"]["auto_reconnect"]):
+                raise ValueError("自动连接已取消或固定网卡配置已改变")
+
+        for n, delay in enumerate((0, 1, 2, 5, 10, 30, 30)):
+            if delay:
+                self.operation.update(state="retrying",retry_s=delay,
+                    message=f"等待已保存的专用网卡 · {delay} 秒后第 {n} 次重试 · {reason}")
+                await asyncio.sleep(delay)
+            still_requested(n)
+            try:
+                await asyncio.to_thread(check_adapter,interface)
+            except (ValueError, OSError, RuntimeError, SubprocessError) as exc:
+                if not automatic or not self.settings.data["faults"]["auto_reconnect"] or n == 6:
+                    raise
+                reason = str(exc) or type(exc).__name__
+                if n == 0:
+                    self.journal.log("connection","等待固定网卡建立链路","warning",reason=reason)
+            else:
+                still_requested(n)
+                self.operation.update(state="running",retry_s=0,message="网卡就绪，正在核对从站")
+                return lambda: still_requested(n)
 
     async def begin_connect(self,interface,recover=False,*,boot_cards=None):
         if self.operation_task and not self.operation_task.done():
@@ -601,16 +632,18 @@ class Service:
                     check_write(self)
                     if self.bridge.active and not recover:
                         await self.bridge.stop("更换接口")
-                    await asyncio.to_thread(check_adapter,interface)
+                    verify_target = await self.wait_for_adapter(interface, automatic=recover or boot_cards is not None,
+                                                               boot=boot_cards is not None)
                     await self.bridge_request("disconnect",{})
                     async with self.config_lock:
-                        check_write(self)
+                        verify_target()
                         config = deepcopy(self.settings.data)
                         config["hardware"]["interface"] = interface
                         await self.bridge_request("configure",dict(config=config))
-                        check_write(self)
+                        verify_target()
                         await asyncio.to_thread(self.settings.save,config,config["revision"])
-                    result = await self.bridge_request("connect",dict(interface=interface))
+                        verify_target()
+                        result = await self.bridge_request("connect",dict(interface=interface))
                     state,message = connect_outcome(self,result)
                     self.operation.update(state=state,message=message)
                     if boot_cards and self.publish_intent is boot_cards and not self.manual_lock:
@@ -619,12 +652,20 @@ class Service:
                             self.boot_scope = WriteIntent.capture(self, submit_before=time.monotonic() + _BOOT_WINDOW)
                         else:
                             boot_cards.clear()
+            except asyncio.CancelledError:
+                self.operation.update(state="cancelled",message="连接操作已取消")
+                if self.status.get("connection") == "CONNECTING":
+                    self.status.update(connection="DISCONNECTED", reason=self.operation["message"])
+                raise
             except Exception as exc:
                 if boot_cards is not None:
                     boot_cards.clear()
                 detail = getattr(exc,"detail",None)
                 message = detail.get("message") if isinstance(detail,dict) else detail
                 self.operation.update(state="failed",message=str(message or str(exc) or type(exc).__name__))
+                if self.status.get("connection") == "CONNECTING":
+                    self.status.update(connection="DISCONNECTED",reason=self.operation["message"])
+                self.journal.log("connection",self.operation["message"],"error")
         self.operation_task = self.spawn_task(run(),"connect-operation")
 
     def consume_source(self):
@@ -653,6 +694,7 @@ class Service:
                 sample["source_published_ns"] = packet.get("published_ns",sample.get("published_ns"))
                 sample["published_ns"] = sample["source_published_ns"]
             state["channel_profiles"] = self.settings.channel_profiles
+            state["sample_profiles"] = packet.get("sample_profiles")
             self.bridge.feed(state,samples)
         return progressed
 
@@ -749,7 +791,7 @@ class Service:
                     self.heartbeat()
                     self.task_health.wait("supervise","重建通信进程",20)
                     await self.bridge_request("configure",dict(config=self.settings.data))
-                    if desired and not self.manual_lock:
+                    if desired and not self.manual_lock and self.settings.data["faults"]["auto_reconnect"]:
                         await self.begin_connect(self.settings.data["hardware"]["interface"],recover=True)
                     retry_at = 0
             if self.status.get("ready") and not self.manual_lock:
@@ -777,8 +819,11 @@ class Service:
                     self.nic = dict(time_ms=time.time()*1000,items=self.adapter_cache["items"],error=self.adapter_cache.get("error"))
                     interface = self.status.get("interface")
                     item = next((i for i in self.adapter_cache["items"] if i.get("interface")==interface),None)
-                    if item and item.get("status") != "Up" and self.status.get("connection") == "OP":
-                        await self.bridge_request("link_fault",dict(reason="网卡链路已断开"))
+                    if item and item.get("status") != "Up" and self.status.get("connection") in ("OP","STALE"):
+                        try:
+                            await self.bridge_request("link_fault",dict(reason="网卡链路已断开"))
+                        except (ValueError,HTTPException) as fault_error:
+                            self.unconfirmed_protection("网卡断链保护未确认：" + str(fault_error))
                 except Exception as exc:
                     self.nic = dict(time_ms=time.time()*1000,error=str(exc))
             await asyncio.sleep(.25)
@@ -862,7 +907,8 @@ class Service:
                 for sample in rows:
                     for alarm in tracker.observe(sample,catalog):
                         restored = alarm["restored"]
-                        record = self.journal.log("alarm","通道报警已恢复" if restored else "通道报警状态变化",
+                        message = "通道报警已恢复" if restored else "通道报警状态变化"
+                        record = self.journal.log("alarm",alarm["channel_name"]+" · "+message,
                                                   "info" if restored else "warning",
                                                   fragment_state="none" if restored else "collecting",**alarm)
                         if not restored:
@@ -890,6 +936,7 @@ class Service:
                 descriptions = {"complete":"该代采样环已排空","missing":"该代尾部有采样缺失",
                                 "unknown":"该代尾部完整性无法确认","new_samples":"已收到新代采样"}
                 self.record_stop_reason = f"已结束该连接代次的 CSV 记录，{descriptions[recording_drain]}"
+                self.record_tail = recording_drain if recording_drain in ("complete","missing") else "unknown"
                 self.record_stop()
                 severity = "warning" if recording_drain in ("unknown","missing") else "info"
                 self.journal.log("control",self.record_stop_reason,severity,recording_scope=self.recording_scope,
@@ -907,14 +954,15 @@ class Service:
             self.clip_task = self.spawn_task(asyncio.to_thread(self.fault_clips.advance),"fault-fragments")
         if batches or now-self.last_broadcast >= .25:
             self.last_broadcast = now
-            page_scope = (*status_scope(self.status), self.settings.data["revision"])
+            page_scope = (*status_scope(self.status), display_settings(self.settings)["revision"])
             incremental = now-self.last_full_broadcast < .25 and self.last_page_scope == page_scope
             if not incremental:
                 self.last_full_broadcast, self.last_page_scope = now, page_scope
+            common = self.status_for(None, incremental=incremental) if self.clients else None
             for token,queue in tuple(self.clients.items()):
                 if queue.full():
                     self.viewer_drops[token] += len(queue.get_nowait()["samples"])
-                snapshot = self.status_for(token, incremental=incremental)
+                snapshot = dict(common, controller=self.controller==token, viewer_drops=self.viewer_drops.get(token,0))
                 queue.put_nowait(dict(status=snapshot, samples=current, incremental=incremental))
 
     def drain_tail(self):
@@ -926,11 +974,6 @@ class Service:
         while True:
             self.consume_worker_updates()
             await asyncio.sleep(.01)
-
-
-def append_recording(path,content):
-    with path.open("a",encoding="utf-8",newline="") as stream:
-        stream.write(content)
 
 
 @asynccontextmanager
@@ -988,9 +1031,10 @@ async def worker_request(service,action,args,generation=0):
     intent = None if action == "command_result" else check_write(service)
     if not service.worker.is_alive():
         raise HTTPException(503,"工作进程已退出")
-    limit = 256 if action in ("zero","disconnect","command_result") else 248
+    priority = action in _PRIORITY_ACTIONS
+    limit = 256 if priority or action == "command_result" else 224
     if len(service.pending) >= limit:
-        if action in ("zero","disconnect"):
+        if action in ("zero","disconnect") and not getattr(service,"manual_lock", False):
             service.critical_zero()
         raise HTTPException(503,"待确认通信命令达到上限；请查询已有结果或清零停止")
     ident = secrets.token_hex(12)
@@ -1006,7 +1050,8 @@ async def worker_request(service,action,args,generation=0):
         # remains meaningful after that deadline.
         if intent is not None:
             intent.check_submission(time.monotonic())
-        service.commands.put_nowait(dict(id=ident,action=action,args=args,owner=generation,
+        queue = getattr(service,"protections",service.commands) if priority else service.commands
+        queue.put_nowait(dict(id=ident,action=action,args=args,owner=generation,
                                          run_id=service.run_id,bus_id=service.settings.data["id"],
                                          connection_epoch=epoch,command_id=sequence,write_generation=generation,
                                          emergency_seq=emergency_seq,deadline_ns=time.perf_counter_ns()+15_000_000_000))
@@ -1072,21 +1117,43 @@ async def config(request:Request):
 
 @app.get("/api/diagnostics/history")
 async def history(request:Request,start:float|None=None,end:float|None=None,limit:int=4000):
-    return await asyncio.to_thread(request.app.state.service.runtime(request.query_params.get("bus_id")).history.query,start,end,limit)
+    samples = request.app.state.service.runtime(request.query_params.get("bus_id")).history
+    try:
+        return await asyncio.to_thread(samples.query,start,end,limit)
+    except (ValueError, OverflowError) as exc:
+        raise HTTPException(422, "诊断时间范围无效") from exc
+
+
+def event_scope(request):
+    scope = request.query_params.get("scope", "bus")
+    if scope not in ("bus", "all"):
+        raise HTTPException(400, "请选择本总线或所有总线")
+    return request.query_params.get("bus_id") if scope == "bus" else None
+
 
 @app.get("/api/events")
-async def events(request:Request,category:str="",after:int=0):
+async def events(request:Request,category:str="",after:int=0,offset:int=0,limit:int=2000,version:str=""):
     journal = request.app.state.service.journal
-    selected_bus = request.query_params.get("bus_id")
-    rows = [event for event in journal.list(category,after) if not selected_bus or event.get("bus_id") == selected_bus]
-    return dict(events=rows,generation=journal.generation,error=journal.error,dropped=journal.dropped)
+    selected_bus = event_scope(request)
+    with journal.lock:
+        stamp = f"{journal.generation}/{journal.summary_revision}/{selected_bus}/{category}/{after}/{offset}/{limit}"
+        if stamp == version:
+            return dict(events=None,version=stamp,all_count=len(journal.events),generation=journal.generation,
+                        error=journal.error,dropped=journal.dropped)
+        rows = journal.list(category,after,bus_id=selected_bus)
+        end = max(0,len(rows)-max(0,offset))
+        return dict(events=rows[max(0,end-min(2000,max(1,limit))):end],total=len(rows),all_count=len(journal.events),version=stamp,
+                    generation=journal.generation,error=journal.error,dropped=journal.dropped)
 
 @app.get("/api/events/{event_id}")
 async def event_detail(event_id:str,request:Request,generation:str|None=None):
     journal = request.app.state.service.journal
     generation = generation or journal.generation
+    selected_bus = event_scope(request)
     try:
         detail = await asyncio.to_thread(journal.detail,event_id,generation)
+        if selected_bus and detail.get("bus_id") != selected_bus:
+            raise KeyError("当前总线下没有此事件")
         return dict(event=detail,generation=generation)
     except KeyError as exc:
         raise HTTPException(404,str(exc)) from exc
@@ -1095,35 +1162,64 @@ async def event_detail(event_id:str,request:Request,generation:str|None=None):
     except OSError as exc:
         raise HTTPException(503,str(exc)) from exc
 
+_export_lock = asyncio.Lock()
+
+
 @app.get("/api/diagnostics/export")
-async def export_diagnostics(request:Request):
-    service = request.app.state.service.runtime(request.query_params.get("bus_id"))
-    output = io.BytesIO()
+async def export_diagnostics(request:Request, scope:str="bus"):
+    manager = request.app.state.service
+    if scope not in ("bus", "all"):
+        raise HTTPException(400,"请选择本总线或所有总线")
+    if _export_lock.locked():
+        raise HTTPException(409,"已有诊断导出正在执行，请稍后再试")
+    selected = manager.runtime(request.query_params.get("bus_id"))
+    bus = display_settings(selected.settings)["id"] if scope=="bus" else None
+    # 只在管理循环取得一次状态。压缩、抽稀和读盘都由后台任务完成。
+    snapshots = []
+    for runtime in ([selected] if bus else list(manager.runtimes.values())):
+        snapshot = runtime.status_for("")
+        if bus:
+            snapshot["buses"] = [item for item in snapshot.get("buses",[]) if item["id"]==bus]
+        snapshots.append((snapshot, runtime.history))
     def build():
-        with zipfile.ZipFile(output,"w",zipfile.ZIP_DEFLATED) as z:
-            z.writestr("诊断状态.json",json.dumps(service.status_for(""),ensure_ascii=False,indent=2))
-            z.writestr("诊断历史.json",json.dumps(service.history.query(time.time()*1000-1800000,limit=20000),ensure_ascii=False))
-            with service.journal.disk_lock:
-                for p in service.journal.folder.glob("events*.jsonl"):
-                    z.write(p,"日志/"+p.name)
-        return output.getvalue()
-    return Response(await asyncio.to_thread(build),media_type="application/zip",headers={"Content-Disposition":"attachment; filename=ethercat-diagnostics.zip"})
+        output = SpooledTemporaryFile(max_size=4*1024*1024)
+        try:
+            end = time.time()*1000
+            with zipfile.ZipFile(output,"w",zipfile.ZIP_DEFLATED) as z:
+                for snapshot, samples in snapshots:
+                    prefix = "" if bus else snapshot["bus_id"]+"/"
+                    z.writestr(prefix+"诊断状态.json", json.dumps(snapshot, ensure_ascii=False, indent=2))
+                    data = samples.query(end-1800000, end, limit=20000)
+                    z.writestr(prefix+"诊断历史.json", json.dumps(dict(data,bus_id=snapshot["bus_id"]),ensure_ascii=False))
+                manager.journal.export_logs(z, bus)
+            output.seek(0)
+            return output
+        except BaseException:
+            output.close()
+            raise
+    async with _export_lock:
+        output = await asyncio.to_thread(build)
+    return StreamingResponse(iter(lambda: output.read(256*1024),b""), media_type="application/zip",
+            headers={"Content-Disposition":f"attachment; filename=ethercat-diagnostics-{scope}.zip","Cache-Control":"no-store"},
+            background=BackgroundTask(output.close))
 
 @app.post("/api/commands")
 async def commands(command:Command,request:Request):
     manager = request.app.state.service
     token = request.headers.get("x-viewer-session")
-    service = manager.runtime(command.args.get("bus_id")) if hasattr(manager,"runtime") else manager
+    service = manager.runtime(None if command.action == "zero" else command.args.get("bus_id")) if hasattr(manager,"runtime") else manager
     if request.headers.get("origin") != f"http://{request.headers.get('host')}" or token not in service.clients:
         raise HTTPException(403,"请求需要同源浏览器会话")
     if command.action not in _web_actions or "internal" in command.args:
         raise HTTPException(403,"该操作不属于网页命令接口")
     if command.action != "claim" and service.controller != token:
         raise HTTPException(403,"本页为只读，请先切换管理到本页")
+    revoked = set()
     def urgent():
         for runtime in getattr(manager,"runtimes",{"current":service}).values():
             if command.action == "zero" or runtime is service:
                 runtime.critical_zero()
+                revoked.add(id(runtime))
     if not hasattr(service,"http_requests"):
         service.http_requests = RequestLedger()
     # Capture before the ledger schedules its Task. A retry resolves the original
@@ -1133,7 +1229,7 @@ async def commands(command:Command,request:Request):
         if command.action in ("arm","bridge_authorize") and not service.can_authorize():
             raise HTTPException(503,"服务任务或关键日志持久化异常，暂停新增输出授权；清零和停止仍可用")
         if intent is None:
-            return await execute_command(command,request)
+            return await execute_command(command,request,revoked=revoked)
         with bind_write(intent):
             try:
                 return await execute_command(command,request)
@@ -1159,10 +1255,10 @@ async def command_result(command_id:str,request:Request):
     return service.http_requests.query(token,command_id)
 
 
-async def execute_command(command:Command,request:Request):
+async def execute_command(command:Command,request:Request,*,revoked=()):
     manager = request.app.state.service
     token = request.headers.get("x-viewer-session")
-    service = manager.runtime(command.args.get("bus_id")) if hasattr(manager,"runtime") else manager
+    service = manager.runtime(None if command.action == "zero" else command.args.get("bus_id")) if hasattr(manager,"runtime") else manager
     if request.headers.get("origin") != f"http://{request.headers.get('host')}" or token not in service.clients:
         raise HTTPException(403,"请求需要同源浏览器会话")
     action,args = command.action,dict(command.args)
@@ -1175,9 +1271,15 @@ async def execute_command(command:Command,request:Request):
             manager.claim(token)
         else:
             service.controller = token
+        if hasattr(manager, "presence"):
+            await manager.presence(True)
         return dict(id=command.id,ok=True,result=service.status_for(token))
     if service.controller != token:
         raise HTTPException(403,"本页为只读，请先切换管理到本页")
+    if getattr(getattr(service,"settings",None), "error", "") and action not in _update_actions | {
+            "recovery_preview", "config_save", "zero", "disconnect", "open_config_directory",
+            "record_stop", "bridge_stop", "clear_diagnostics"}:
+        raise HTTPException(409,"本机配置无法读取，请先在系统设置中恢复备份或重建配置")
     if action not in _unscoped_actions:
         check_write(service)
         if args.get("connection_epoch") != service.worker.current_scope[2]:
@@ -1186,20 +1288,49 @@ async def execute_command(command:Command,request:Request):
     try:
         extra = {}
         if hasattr(manager,"manage_command") and action in ("bus_add","bus_remove","bus_rename","scan","confirm_topology","zero"):
-            extra.update(await manager.manage_command(action,args,token))
-            service = manager.runtime(extra.get("selected_bus_id") or args.get("bus_id"))
+            if action == "zero":
+                extra.update(await manager.manage_command(action,args,token,revoked=revoked))
+                service = manager.runtimes.get(args.get("bus_id")) or manager.runtime()
+            else:
+                extra.update(await manager.manage_command(action,args,token))
+                service = manager.runtime(extra.get("selected_bus_id") or args.get("bus_id"))
         elif action == "preview_settings":
             plan = service.settings_plan(args["changes"])
             return dict(id=command.id,ok=True,plan={k:v for k,v in plan.items() if k!="config"})
         elif action == "apply_settings":
-            extra.update(await service.apply_settings(args["changes"],args.get("approved")))
+            if "review" in args and not isinstance(args["review"],dict):
+                raise ValueError("重连影响预览格式无效")
+            review = {"impact":args["review"]} if "review" in args else {}
+            extra.update(await service.apply_settings(args["changes"],args.get("approved"),**review))
+        elif action == "recovery_preview":
+            if not manager.settings.error:
+                raise ValueError("当前配置正常，无需恢复")
+            if args.get("source") == "backup":
+                extra["proposed"] = await asyncio.to_thread(manager.settings.backup)
+            elif args.get("source") == "defaults":
+                extra["proposed"] = settings_defaults()
+            else:
+                raise ValueError("请选择有效备份或默认配置")
+        elif action in _update_actions:
+            # No user-supplied path, URL or executable can reach the downloader.
+            allowed = {"bus_id","connection_epoch"}
+            if action=="download_update":
+                allowed.add("version")
+            if args.keys()-allowed:
+                raise ValueError("更新入口只允许使用项目正式版本")
+            extra["update"] = await asyncio.to_thread(update_command,action,args.get("version"))
         elif action == "open_config_directory":
             await asyncio.to_thread(open_config_directory)
         elif action == "clear_diagnostics":
             # 不接收路径参数，也不清空连续诊断历史、CSV 或退出日志。
-            extra["diagnostics"] = await asyncio.to_thread(service.journal.clear)
+            scope = args.get("scope", "bus" if hasattr(manager,"runtime") else "all")
+            if scope not in ("bus","all"):
+                raise ValueError("清理范围无效")
+            affected = args.get("bus_id") if scope=="bus" else None
+            extra["diagnostics"] = await asyncio.to_thread(service.journal.clear, affected)
             for runtime in getattr(manager,"runtimes",{"current":service}).values():
-                runtime.fault_clips.clear()
+                if not affected or runtime is service:
+                    runtime.fault_clips.clear()
         elif action == "maintenance_read":
             if args.get("target") not in ("parameter","diagnostic"):
                 raise ValueError("请选择参数或诊断维护读取")
@@ -1215,7 +1346,16 @@ async def execute_command(command:Command,request:Request):
             extra.update(await service.apply_settings(changes,plan["changes"]))
         elif action == "config_save":
             if hasattr(manager,"import_configuration") and "buses" in args["config"]:
-                extra["document"] = await manager.import_configuration(args["config"],args["revision"])
+                before = getattr(manager, "last_import_stop", None)
+                try:
+                    extra["document"] = await manager.import_configuration(args["config"], args["revision"])
+                except (OSError, ValueError, RuntimeError) as exc:
+                    evidence = getattr(manager, "last_import_stop", None)
+                    if evidence is before or not evidence:
+                        raise
+                    raise HTTPException(409, dict(message=f"导入未完成，请核对配置与各总线状态。{exc}",
+                                                  bus_results=evidence)) from exc
+                extra["bus_results"] = manager.last_import_stop
                 service = manager.runtime()
                 extra.update(config=service.settings.data,selected_bus_id=service.settings.data["id"])
             else:
@@ -1260,20 +1400,18 @@ async def execute_command(command:Command,request:Request):
             getattr(service,action)()
         elif action in _web_device_actions:
             if action in ("zero","disconnect"):
-                service.critical_zero()
+                if id(service) not in revoked:
+                    service.critical_zero()
                 await service.bridge.stop("全部清零并锁定",emergency=True)
             if action=="disconnect":
                 if service.operation_task:
                     service.operation_task.cancel()
-            if action=="set_output" and "engineering" in args:
-                rows = service.status.get("channels",{}).get("ao",[])
-                ident = args.get("channel_id")
-                source = next((row for row in rows if row["id"]==ident),None)
-                if source is None:
-                    raise ValueError("通道无效")
-                if "channel" in args and args["channel"] != rows.index(source)+1:
-                    raise ValueError("通道标识与下标不一致")
-                args["voltage"] = engineering_voltage(args["engineering"],service.settings.data["channels"].get(ident,{}))
+            if action in ("set_output","wave"):
+                profile = reviewed_output(service.settings.data,service.status,args)
+                if action=="set_output" and "engineering" in args:
+                    if "voltage" in args:
+                        raise ValueError("目标只能使用一种输入单位")
+                    args["voltage"] = engineering_voltage(args.pop("engineering"),profile)
             if action in ("arm","encoder_preset"):
                 await service.prepare_authorization()
             answer = await worker_request(service,action,args,service.generation)
@@ -1283,11 +1421,19 @@ async def execute_command(command:Command,request:Request):
                 raise ValueError(answer["error"])
             check_write(service)
             update_worker_status(service,answer.get("result"))
+            if action == "disconnect":
+                closed = (answer.get("result") or {}).get("safety_receipt") or {}
+                extra["close_receipt"] = closed
+                if closed.get("kind") == "close_zero":
+                    service.unconfirmed_close = closed.get("state") != "acknowledged"
+                    service.journal.log("control","断开接口 · "+("输出状态无法确认" if service.unconfirmed_close else "零目标已确认"),
+                                        "warning" if service.unconfirmed_close else "info",safety_receipt=closed)
             if action=="arm":
                 service.manual_lock = False
         else:
             raise HTTPException(400,"当前管理服务不支持此网页操作")
-        if action not in ("claim","calibration_two_point","clear_diagnostics","apply_settings"):
+        if (action not in _update_actions and action not in ("claim","calibration_two_point","clear_diagnostics","apply_settings")
+                and not (action == "zero" and "bus_results" in extra)):
             labels = {"connect":"连接接口","disconnect":"断开接口","zero":"全部清零并锁定","arm":"允许网页控制","lock_channel":"清零并锁定通道","set_output":"应用输出目标","wave":"启动波形","stop_wave":"停波清零","record_start":"开始记录","record_stop":"停止记录","bridge_save":"保存虚拟卡配置","bridge_start":"开始监听虚拟卡","bridge_stop":"停止虚拟卡","bridge_authorize":"授权 TCP 控制","apply_settings":"应用参数","config_save":"保存配置","open_config_directory":"打开配置文件夹"}
             service.journal.log("control",labels.get(action,"管理操作"),operation=action,channels=args.get("channels"))
         result = dict(id=command.id,ok=True,result=service.status_for(token),**extra)
@@ -1302,11 +1448,17 @@ async def execute_command(command:Command,request:Request):
 @app.get("/api/recording")
 async def recording(request:Request):
     runtime = request.app.state.service.runtime(request.query_params.get("bus_id"))
-    runtime.recording_status()
-    path = runtime.last_recording
-    if not path or not path.is_file():
-        raise HTTPException(404,"尚无已完成的记录")
-    return FileResponse(path,filename=path.name,media_type="text/csv")
+    fmt = request.query_params.get("format", "csv")
+    try:
+        path = runtime.recorded_file(request.query_params.get("recording_id"), fmt)
+    except KeyError as exc:
+        raise HTTPException(404, exc.args[0]) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if not path.is_file():
+        raise HTTPException(404, "记录文件已移走")
+    return FileResponse(path, filename=path.name, media_type="text/csv" if fmt=="csv" else "application/json",
+                        headers={"Cache-Control":"no-store"})
 
 def session_token(resume, known, clients, hiding):
     return resume if resume in known and (resume not in clients or resume in hiding) else secrets.token_urlsafe(24)
@@ -1328,7 +1480,9 @@ _page_live_fields = (*_page_minimal_fields, "bus_name", "app_version", "interfac
                      "wkc", "expected_wkc", "reason", "zero", "errors", "missed", "source_drops", "dropped",
                      "output_owners", "targets", "wave_tasks", "output_confirmation", "manual_lock",
                      "authorization_available", "operation", "recording", "recording_state", "export",
-                     "record_error", "record_stop_reason", "service_error", "journal_error")
+                     "record_error", "record_stop_reason", "recording_id", "recording_info", "record_tail",
+                     "previous_recording", "service_error", "journal_error", "protection_error",
+                     "manual_zero_channels", "zero_interlock_pending", "close_receipt", "output_permissions")
 _page_status_fields = (*_page_live_fields, "timing", "bridge", "buses")
 
 
@@ -1482,7 +1636,8 @@ async def websocket(ws:WebSocket):
             runtime = service.runtime()
     else:
         runtime = service
-    runtime.spawn_task(service.presence(True),"web-presence")
+    if token == service.controller:
+        runtime.spawn_task(service.presence(True),"web-presence")
     async def receive():
         while True:
             message = await ws.receive_text()

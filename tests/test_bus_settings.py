@@ -65,7 +65,7 @@ def test_same_adapter_cannot_belong_to_two_buses():
         validate(data)
 
 
-def test_old_file_is_preserved_and_archived_on_first_native_save(tmp_path,monkeypatch):
+def test_old_file_is_preserved_until_explicit_rebuild(tmp_path,monkeypatch):
     target = tmp_path/"settings.json"
     old = '{"version": 3, "revision": 42, "hardware": {"interface": "old"}}'
     target.write_text(old,encoding="utf-8")
@@ -73,9 +73,11 @@ def test_old_file_is_preserved_and_archived_on_first_native_save(tmp_path,monkey
     store = Settings()
     assert store.error and target.read_text(encoding="utf-8") == old
     assert not store.data["buses"][0]["startup"]["auto_connect"]
-    store.save(store.data,0)
+    with pytest.raises(ValueError, match="暂停保存"):
+        store.save(store.data,0)
+    store.replace_invalid(store.data,0)
     assert target.with_name("settings-before-v4.json").read_text(encoding="utf-8") == old
-    assert target.with_suffix(".backup.json").read_text(encoding="utf-8") == old
+    assert not target.with_suffix(".backup.json").exists()
     assert json.loads(target.read_text(encoding="utf-8"))["version"] == 4
 
 

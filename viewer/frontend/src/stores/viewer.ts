@@ -39,6 +39,7 @@ export const useViewerStore = defineStore('viewer', () => {
   const documentConfig = computed(() => envelope.value?.document ?? null)
   const configPath = computed(() => envelope.value?.path ?? '')
   const login = computed(() => envelope.value?.login ?? null)
+  const configError = computed(() => envelope.value?.error || state.value.config_error || '')
   const drafts = computed(() => view(selectedBusId.value).drafts)
   const samples = computed(() => view(selectedBusId.value).samples)
   const sampleVersion = ref(0)
@@ -54,7 +55,8 @@ export const useViewerStore = defineStore('viewer', () => {
     !!state.value.run_id && state.value.connection_epoch != null &&
     (!buses.value.length || buses.value.some(bus => bus.id === selectedBusId.value)) && !state.value.status_pending)
   const canOutput = (index: number) => canManage.value && state.value.connection === 'OP' && state.value.ready === true &&
-    !state.value.manual_lock && state.value.output_owners?.[index] === 'web' && !pending.value
+    !state.value.manual_lock && !state.value.zero_interlock_pending && !state.value.protection_error &&
+    state.value.output_owners?.[index] === 'web' && !pending.value && sampleAvailability.value !== 'stale'
 
   let active = false, selection = 0, session = 0, authority = 0, protection = 0
   let controllerRevision = 0, listRevision = 0, zeroRevision = 0
@@ -331,7 +333,8 @@ export const useViewerStore = defineStore('viewer', () => {
     const id = crypto.randomUUID(), sequenceNumber = ++sequence
     const targetBus = urgent && buses.value.length && !buses.value.some(item => item.id === scope.id) ? buses.value[0].id : scope.id
     writeSession('viewer-command-sequence', String(sequenceNumber))
-    pending.value++
+    const background = ['check_update','download_update','show_update'].includes(action)
+    if (!background) pending.value++
     try {
       onSubmit?.(id)
       const response = await postCommand({ id, sequence: sequenceNumber, action,
@@ -370,10 +373,10 @@ export const useViewerStore = defineStore('viewer', () => {
       if (urgent || claiming) scope.assertView()
       else scope.assertAuthority()
       throw error
-    } finally { pending.value-- }
+    } finally { if (!background) pending.value-- }
   }
   async function command(action: string, args: WireRecord = {}) {
-    if (pending.value && action !== 'zero') throw Error('请等待前一条命令完成')
+    if (pending.value && !['zero','stop_wave','lock_channel','disconnect'].includes(action)) throw Error('请等待前一条命令完成')
     return requestSetting(action, args)
   }
   const claim = () => command('claim', { takeover: true })
@@ -408,7 +411,8 @@ export const useViewerStore = defineStore('viewer', () => {
         ensureCurrent()
       }
       mark('saving')
-      return await requestSetting('apply_settings', { changes, approved: plan.changes })
+      return await requestSetting('apply_settings', { changes, approved: plan.changes,
+        review: { mode: plan.mode, impacts: plan.impacts } })
     } catch (error) {
       mark(error instanceof ApiError && ['pending', 'unknown', 'expired_or_unknown', 'partial'].includes(error.outcome ?? '') ? 'unknown' : 'error',
         error instanceof Error ? error.message : String(error), error instanceof ApiError ? error.commandId : undefined)
@@ -416,7 +420,7 @@ export const useViewerStore = defineStore('viewer', () => {
     }
   }
   return { state, config, document: documentConfig, capabilities, moduleCatalog, configPath, login, buses, selectedBusId,
-    drafts, samples, sampleVersion, lastSample, sampleAvailability, transport, switchingBus, pending, lastError,
+    drafts, samples, sampleVersion, lastSample, sampleAvailability, transport, switchingBus, pending, lastError, configError,
     hasManagement, canManage, canOutput, get, captureScope, loadConfig, switchBus, start, stop, command, claim,
     requestSetting, commandResult, applyFields }
 })

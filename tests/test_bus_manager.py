@@ -6,6 +6,14 @@ import pytest
 from viewer.buses import BusManager
 
 
+def zero_status(ident):
+    return dict(bus_id=ident, run_id="run", connection_epoch="epoch", connection="OP",
+                channels={"ao":[{"id":"AO1"},{"id":"AO2"}]}, manual_zero_channels=["AO1","AO2"],
+                output_owners=["locked","locked"], targets=[0,0], zero_interlock_pending=False,
+                zero="confirmed", wkc=3, expected_wkc=3, safety_receipt=dict(
+                    kind="zero_request", state="acknowledged", requested=[0.,0.], wkc=3))
+
+
 def test_global_zero_revokes_every_lease_before_waiting_for_acknowledgements():
     actions = []
     manager = BusManager.__new__(BusManager)
@@ -17,14 +25,32 @@ def test_global_zero_revokes_every_lease_before_waiting_for_acknowledgements():
             assert actions[:2] == [("A","revoke"),("B","revoke")]
             if fail:
                 raise TimeoutError("测试回执超时")
-            return {"zero":"confirmed"}
+            return zero_status(name)
         return SimpleNamespace(critical_zero=lambda:actions.append((name,"revoke")),
+                               worker=SimpleNamespace(current_scope=("run",name,"epoch")),
                                bridge=SimpleNamespace(stop=stop),bridge_request=request,status={})
     manager.runtimes = {"A":runtime("A"),"B":runtime("B",True)}
     result = asyncio.run(manager.manage_command("zero",{},"manager"))
     assert result["bus_results"][0]["ok"]
     assert not result["bus_results"][1]["ok"]
     assert result["bus_results"][1]["zero"] == "输出状态无法确认"
+
+
+@pytest.mark.parametrize("changed", [
+    {"bus_id":"other"}, {"connection_epoch":"other"}, {"run_id":"other"}, {"connection":"FAULT"},
+    {"zero_interlock_pending":True}, {"wkc":-1}, {"output_owners":["locked","web"]},
+    {"manual_zero_channels":["AO1"]}, {"targets":[0,.5]}, {"targets":[False,False]},
+    {"safety_receipt":None},
+    {"safety_receipt":{"kind":"fault_policy","state":"acknowledged","wkc":3,"requested":[0,0]}},
+    {"safety_receipt":{"kind":"zero_request","state":"unknown","wkc":3,"requested":[0,0]}},
+    {"safety_receipt":{"kind":"zero_request","state":"acknowledged","wkc":3,"requested":[0]}},
+    {"safety_receipt":{"kind":"zero_request","state":"acknowledged","wkc":3,"requested":[0,.5]}},
+])
+def test_zero_confirmation_needs_this_epoch_and_all_zero_targets(changed):
+    from viewer.buses import confirmed_zero
+    runtime = SimpleNamespace(worker=SimpleNamespace(current_scope=("run","A","epoch")))
+    assert confirmed_zero(runtime, "A", zero_status("A"))
+    assert not confirmed_zero(runtime, "A", dict(zero_status("A"), **changed))
 
 
 def test_physical_interface_cannot_be_assigned_to_two_buses():

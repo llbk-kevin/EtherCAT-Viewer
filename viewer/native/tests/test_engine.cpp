@@ -106,6 +106,8 @@ struct DeviceTrace {
     json scan_errors = arr, configure_errors = arr;
     std::deque<int> replies;
     std::vector<double> drives;
+    std::vector<double> last_drives;
+    size_t output_count = 1;
     std::vector<bool> closes;
     int opens = 0, configurations=0, counter_requests = 0, counter_cycles = 0, parameter_reads = 0;
     bool counter_pending = false, esc_nonop = false, needs_window = true, close_ack = true, scan_fails=false;
@@ -115,6 +117,7 @@ struct DeviceTrace {
     bool* device_destroyed = nullptr;
     std::optional<int> al_read_wkc;
     std::function<void(json&)> on_management_read;
+    std::function<bool(const std::vector<uint8_t>&)> on_interlocks;
     std::function<void(PdoEscRead&)> on_attached_read;
     std::function<void(json&)> on_attached_result;
     std::vector<PdoEscRead> attached_reads;
@@ -136,7 +139,8 @@ struct FakeBus final : BusDevice {
     }
     void configure(const json&,const std::vector<double>& zero,const std::vector<double>& fail) override {
         ++trace.configurations;
-        expect(zero.size()==1 && fail.size()==1 && zero[0]==0 && fail[0]==-0.5,"calibrated configuration");
+        expect(zero==std::vector<double>(trace.output_count,0) && fail==std::vector<double>(trace.output_count,-0.5),
+               "calibrated configuration");
         setup_errors=trace.configure_errors;
         if (trace.identity_failure)
             throw IdentityVerificationError(*trace.identity_failure, "model identity verification failure");
@@ -150,6 +154,7 @@ struct FakeBus final : BusDevice {
     const CycleData& exchange(const std::vector<double>& drive, TraceExchange* times=nullptr,
                               soem_pdo_trace_t* raw=nullptr, PdoEscRead* read=nullptr) override {
         failed={};
+        trace.last_drives=drive;
         trace.drives.push_back(drive.at(0)); int wkc = 3;
         if (!trace.replies.empty()) { wkc = trace.replies.front(); trace.replies.pop_front(); }
         if (wkc == -999) throw std::runtime_error("model exchange error");
@@ -196,6 +201,9 @@ struct FakeBus final : BusDevice {
     }
     ExchangeEvidence failed_exchange() const noexcept override { return failed; }
     void set_timing(uint64_t,int) override {}
+    bool zero_interlocks(const std::vector<uint8_t>& mask) override {
+        return !trace.on_interlocks || trace.on_interlocks(mask);
+    }
     void request_counter(const std::string&,int64_t) override {
         ++trace.counter_requests; trace.counter_pending = true; trace.counter_cycles = 0;
     }
@@ -446,6 +454,160 @@ void test_fault_and_recovery() {
     expect(f.result(set.payload.at("command_id")).at("outcome")=="unknown","lost original finalized result");
 }
 
+void test_every_new_master_starts_zero_locked() {
+    enum class Prior { authorized, untouched, zeroed };
+    for (const auto prior : {Prior::authorized,Prior::untouched,Prior::zeroed}) {
+        std::vector<uint8_t> staged;
+        Fixture f;
+        f.hw.on_interlocks=[&](const std::vector<uint8_t>& mask) {
+            if (f.hw.configurations<f.hw.opens) staged.push_back(mask.at(0));
+            return true;
+        };
+        f.open();
+        expect(staged==std::vector<uint8_t>{1} && f.engine.status().at("manual_zero_channels")==json::array({"AO"}),
+               "new master entered OP with the saved nonzero substitute before authorization");
+        if (prior==Prior::authorized) f.arm();
+        if (prior==Prior::zeroed) {
+            f.send(f.make("zero")); f.engine.step();
+            expect(f.result(f.serial).at("ok")==true,"explicit zero on a never-authorized channel failed");
+        }
+        f.hw.replies={1,1,1,3}; f.tick(3);
+        const double target=prior==Prior::authorized ? -0.5 : 0;
+        expect(f.port.latest.safety==SampleReceipt::acknowledged && f.port.last_ao.safety_target==target &&
+               f.hw.drives.back()==target,"nonzero bus policy did not follow confirmed ownership");
+        const auto old=f.port.scope.connection_epoch;
+        f.tick(2010);
+        expect(f.port.scope.connection_epoch!=old && staged==std::vector<uint8_t>{1,1} &&
+               f.engine.status().at("ready")==true && f.engine.status().at("manual_zero_channels")==json::array({"AO"}),
+               "replacement master inherited authorization or staged the nonzero policy");
+        f.send(f.make("set_output",{{"channel_id","AO"},{"voltage",1.25}}));
+        expect(f.result(f.serial).at("ok")==false,"new master accepted an output without fresh authorization");
+        f.hw.replies={1,1,1,-1}; f.tick(3);
+        const auto status=f.engine.status();
+        expect(f.hw.drives.back()==0 && f.port.last_ao.safety_target==0 && f.port.latest.safety==SampleReceipt::unknown &&
+               status.at("safety_receipt").at("state")=="unknown" && status.at("output_confirmation").at("state")=="unknown",
+               "missing protection frame restored a nonzero value or claimed the replacement master's zero was confirmed");
+    }
+}
+
+void test_acknowledged_manual_zero_survives_later_link_failure() {
+    for (bool global : {true,false}) {
+        Fixture f; f.open(); f.arm();
+        f.send(f.make("set_output",{{"channel_id","AO"},{"voltage",1}})); f.tick();
+        expect(f.result(f.serial).at("ok")==true && f.hw.drives.back()==1,"manual protection needs a live output");
+        const auto start=f.hw.drives.size();
+        f.send(global ? f.make("zero") : f.make("lock_channel",{{"channel_ids",{"AO"}}}));
+        f.tick();
+        expect(f.result(f.serial).at("ok")==true && f.port.latest.output==SampleReceipt::acknowledged &&
+               f.hw.drives.back()==0 && f.engine.status().at("output_owners").at(0)=="locked",
+               "manual zero did not reach the bus and revoke ownership");
+        f.tick(2);
+        f.hw.replies={1,1,1,3}; f.tick(3);
+        expect(f.engine.status().at("connection")=="FAULT" && f.port.latest.output==SampleReceipt::unknown &&
+               (f.port.latest.flags&sample_safety_attempted) && f.port.latest.safety==SampleReceipt::acknowledged &&
+               f.port.last_ao.safety_target==0 &&
+               std::all_of(f.hw.drives.begin()+start,f.hw.drives.end(),[](double v){return v==0;}),
+               global ? "bus fallback defeated acknowledged global zero" : "bus fallback defeated acknowledged channel lock");
+    }
+}
+
+void test_interlock_receipts_and_reconnect() {
+    Fixture f; f.open(); f.arm();
+    f.send(f.make("set_output",{{"channel_id","AO"},{"voltage",1}})); f.tick();
+    const auto before=f.hw.drives.size();
+    std::vector<uint8_t> masks;
+    f.hw.on_interlocks=[&](const std::vector<uint8_t>& mask) {
+        masks.push_back(mask.at(0));
+        return masks.size()!=1; // Simulate another channel awaiting the next PDO.
+    };
+    f.send(f.make("lock_channel",{{"channel_ids",{"AO"}}}));
+    expect(masks.empty() && f.hw.drives.back()==1,"hardware lock preceded the first zero PDO");
+    const auto responses=f.port.results.size();
+    f.tick();
+    expect(masks==std::vector<uint8_t>{1} && f.hw.drives.size()==before+1 && f.hw.drives.back()==0 &&
+           f.port.latest.output==SampleReceipt::acknowledged && f.port.results.size()==responses &&
+           f.engine.status().at("zero_interlock_pending")==true && f.engine.status().at("ready")==false,
+           "a PDO ACK completed the command before all substitute values were verified");
+    f.tick();
+    expect(masks==std::vector<uint8_t>{1,1} && f.result(f.serial).at("ok")==true &&
+           f.engine.status().at("zero_interlock_pending")==false,"verified channel lock never completed");
+    f.send(f.make("link_fault")); f.tick(2010);
+    expect(f.hw.opens==2 && masks==std::vector<uint8_t>{1,1,1} && f.engine.status().at("ready")==true,
+           "automatic reconnect dropped or repeatedly programmed the saved lock");
+    f.arm();
+    expect(masks==std::vector<uint8_t>{1,1,1,0},"confirmed reauthorization did not restore the hardware policy");
+
+    masks.clear();
+    f.send(f.make("zero")); f.hw.replies={1,3}; f.tick();
+    expect(masks.empty() && f.result(f.serial).at("outcome")=="unknown",
+           "failed zero PDO allowed a substitute write or confirmed the command");
+    f.tick(2);
+    expect(masks==std::vector<uint8_t>{1,1} && f.result(f.serial).at("outcome")=="unknown",
+           "a later successful lock replaced the original unknown receipt");
+}
+
+void test_wkc_loss_during_interlock_reauthorization() {
+    for (bool tcp : {false,true}) for (bool link_failure : {true,false}) {
+        Fixture f; f.open();
+        f.send(f.make("zero")); f.engine.step();
+        expect(f.result(f.serial).at("ok")==true,"initial manual zero was not acknowledged");
+        ++f.port.generation;
+        if (tcp) {
+            f.send(f.make("bridge_setup",{{"cards",json::array({json{{"id","card"},{"outputs",{0}}}})}})); f.tick();
+            expect(f.result(f.serial).at("ok")==true,"card registration failed");
+        }
+        std::vector<uint8_t> masks;
+        f.hw.on_interlocks=[&](const std::vector<uint8_t>& mask) {
+            masks.push_back(mask.at(0));
+            return masks.size()>1;
+        };
+        f.send(tcp ? f.make("bridge_authorize",{{"card","card"}}) : f.make("arm",{{"channel_ids",{"AO"}}}));
+        const auto grant=f.serial;
+        f.tick();
+        const auto waiting=f.engine.status();
+        expect(masks==std::vector<uint8_t>{0} && waiting.at("zero_interlock_pending")==true &&
+               f.port.latest.output==SampleReceipt::acknowledged && f.hw.drives.back()==0,
+               "test did not reach a partially restored substitute after the zero PDO");
+        expect(waiting.at("output_owners").at(0)=="locked" && waiting.at("manual_zero_channels")==json::array({"AO"}),
+               "authorization became visible before all hardware substitutes were verified");
+        if (link_failure) {
+            f.hw.replies={1,1,1,3}; f.tick(3);
+            expect(f.engine.status().at("connection")=="FAULT" && f.hw.drives.back()==0 &&
+                   f.port.latest.safety==SampleReceipt::acknowledged && f.port.last_ao.safety_target==0,
+                   "link failure applied a nonzero policy before reauthorization completed");
+            expect(masks.back()==1 && !f.engine.status().at("zero_interlock_pending").get<bool>(),
+                   "fault left partially restored, nonzero hardware substitutes in place");
+        } else {
+            f.hw.replies={1,3}; f.tick(1010);
+            expect(f.engine.status().at("ready")==true && masks.back()==1,
+                   "recovery did not reapply the hardware lock after an interrupted grant");
+            f.send(tcp ? f.make("bridge_claim",{{"card","card"},{"token","late"}})
+                       : f.make("set_output",{{"channel_id","AO"},{"voltage",1.25}}));
+            f.tick();
+            expect(f.result(f.serial).at("ok")==false && f.hw.drives.back()==0,
+                   "recovery activated a grant whose final PDO was never acknowledged");
+        }
+        expect(f.result(grant).at("ok")==false && f.engine.status().at("output_owners").at(0)=="locked" &&
+               f.engine.status().at("manual_zero_channels")==json::array({"AO"}),
+               "failed reauthorization removed the previous manual lock");
+    }
+}
+
+void test_interlock_readback_failure_revokes_grant() {
+    Fixture f; f.open();
+    f.send(f.make("zero")); f.engine.step(); // The protective PDO is due immediately.
+    expect(f.result(f.serial).at("ok")==true && f.engine.status().at("ready")==true,"zero lock precondition failed");
+    ++f.port.generation;
+    f.hw.on_interlocks=[](const std::vector<uint8_t>&) -> bool { throw std::runtime_error("substitute mismatch"); };
+    f.send(f.make("arm",{{"channel_ids",{"AO"}}})); f.tick();
+    const auto status=f.engine.status();
+    expect(f.port.latest.output==SampleReceipt::acknowledged && f.result(f.serial).at("outcome")=="unknown" &&
+           status.at("connection")=="FAULT" && status.at("recovery_intent")=="zero_interlock_failure" &&
+           status.at("desired_connected")==false && status.at("output_owners").at(0)=="locked" &&
+           status.at("manual_zero_channels")==json::array({"AO"}) && f.hw.drives.back()==0 &&
+           f.hw.closes==std::vector<bool>{true},"failed substitute readback granted control or skipped zero cleanup");
+}
+
 void test_ledger_and_priority() {
     Fixture f; f.open(); f.arm();
     auto set=f.make("set_output",{{"channel_id","AO"},{"voltage",2}});
@@ -574,6 +736,20 @@ void test_retired_protection_lookup() {
     expect(f.result(f.serial).at("ok")==true,"retired protection unavailable after lost notification");
     q["connection_epoch"]="another-retired-epoch"; f.send({FrameKind::query,q});
     expect(f.result(f.serial).at("error")=="expired_id","retired query leaked another epoch's result");
+}
+
+void test_configure_disables_scheduled_reconnect() {
+    Fixture f; f.open();
+    f.send(f.make("link_fault"));
+    const auto retry=f.engine.status().at("reconnect_at_ns").get<uint64_t>();
+    expect(retry>f.port.now && f.hw.opens==1,"link fault did not schedule a retry");
+    const auto epoch=f.port.scope.connection_epoch;
+    auto cfg=configuration(); cfg["faults"]["auto_reconnect"]=false;
+    f.send(f.make("configure",{{"config",cfg}}));
+    expect(f.result(f.serial).at("ok")==true,"offline configure during retry backoff failed");
+    f.port.now=retry; f.port.heartbeat=retry; f.engine.step(); f.tick();
+    expect(f.hw.opens==1 && f.port.scope.connection_epoch==epoch && f.engine.status().at("reconnect_at_ns")==0,
+           "disabling auto reconnect did not cancel the outstanding retry");
 }
 
 void test_retry_preserves_unacknowledged_epoch() {
@@ -1189,7 +1365,7 @@ void test_deferred_management_refusals_and_boundaries() {
 
 void test_deferred_management_late_hazard() {
     for (const bool reject : {false,true}) {
-        LateAl model; model.next(); model.next();
+        LateAl model; model.f.arm(); model.next(); model.next();
         const auto pending_cycle=model.f.port.latest.cycle_seq;
         model.f.port.reject_event=[reject](const Frame& frame) { return reject && frame.payload.at("name")=="management"; };
         model.f.port.on_event=[&](const Frame& frame) {
@@ -1466,7 +1642,7 @@ void test_attached_management_obeys_pdo_and_urgent_boundaries() {
 }
 
 void test_runtime_access_evidence() {
-    Fixture f; f.open();
+    Fixture f; f.open(); f.arm();
     f.hw.al_read_wkc=0;
     f.tick(150);
     auto status=f.engine.status();
@@ -1489,7 +1665,7 @@ void test_runtime_access_evidence() {
     f.tick(150);
     expect(f.engine.status().at("connection")=="FAULT","test AL transition did not execute protection");
 
-    Fixture post; post.open();
+    Fixture post; post.open(); post.arm();
     post.hw.al_read_wkc=-1;
     post.send(post.make("link_fault"));
     const auto& after=post.port.significant.back().payload.at("details");
@@ -1528,8 +1704,60 @@ const json& fault_snapshot(const Fixture& f) {
     return fault_diagnostic(f,"device_diagnostic").at("details").at("device_diagnostic");
 }
 
+void test_partial_grant_fault_rollback_receipts() {
+    enum class Failure { none, first_pdo, second_pdo, readback };
+    for (auto failure : {Failure::none,Failure::first_pdo,Failure::second_pdo,Failure::readback}) {
+        Fixture f;
+        auto config=configuration();
+        f.hw.output_count=4;
+        f.hw.raw[0]["channel_count"]=4;
+        config["topology"]["modules"][0]["channel_count"]=4;
+        for (const auto id : {"AO2","AO3","AO4"}) {
+            config["topology"]["channels"]["ao"].push_back({{"id",id}});
+            config["faults"]["policies"]["bus"][id]={{"action","value"},{"voltage",-0.5}};
+        }
+        f.open(config);
+        f.send(f.make("arm",{{"channel_ids",{"AO4"}}})); f.tick();
+        expect(f.result(f.serial).at("ok")==true,"independent channel authorization failed");
+        // Two substitutes have changed when WKC drops. AO3 has not been written yet.
+        std::vector<uint8_t> hardware{1,1,1,0};
+        std::vector<size_t> writes;
+        f.hw.on_interlocks=[&](const std::vector<uint8_t>& mask) {
+            expect(mask.size()==hardware.size(),"substitute mask omitted a channel");
+            const auto item=std::mismatch(hardware.begin(),hardware.end(),mask.begin(),mask.end());
+            if (item.first==hardware.end()) return true;
+            writes.push_back(f.hw.drives.size());
+            *item.first=*item.second;
+            if (failure==Failure::readback && *item.second) throw std::runtime_error("rollback readback missing");
+            return hardware==mask;
+        };
+        f.send(f.make("arm",{{"channel_ids",{"AO","AO2","AO3"}}})); f.tick(2);
+        expect(hardware==std::vector<uint8_t>{0,0,1,0} && f.engine.status().at("zero_interlock_pending")==true,
+               "grant was not interrupted after two partial substitute writes");
+        const auto start=f.hw.drives.size();
+        f.hw.replies={1,1,1,failure==Failure::first_pdo ? -1 : 3,failure==Failure::second_pdo ? -1 : 3};
+        f.tick(3);
+        const auto status=f.engine.status();
+        const auto& receipt=fault_diagnostic(f,"safety_receipt").at("details").at("safety_receipt");
+        const bool verified=failure==Failure::none;
+        const bool pdo_ok=verified || failure==Failure::readback;
+        expect(!f.result(f.serial).at("ok").get<bool>() && f.hw.closes==std::vector<bool>{false} &&
+               f.hw.last_drives==std::vector<double>{0,0,0,-0.5} && status.at("output_confirmation").at("state")=="unknown",
+               "fault restored an incomplete grant, erased the independent policy or claimed a live terminal state");
+        expect(receipt.at("state")== (pdo_ok ? "acknowledged" : "unknown") && status.at("safety_receipt")==receipt &&
+               receipt.at("interlock_state")== (verified ? "verified" : "unknown") &&
+               receipt.contains("interlock_error")==!verified && status.at("zero_interlock_pending")==!verified,
+               "PDO and substitute verification were conflated in fault evidence");
+        std::vector<size_t> expected{start-1,start};
+        if (failure!=Failure::first_pdo) expected.push_back(start+4);
+        if (verified) expected.push_back(start+5);
+        expect(writes==expected && (!verified || hardware==std::vector<uint8_t>{1,1,1,0}),
+               "substitute rollback skipped a channel or wrote without an individual successful protection PDO");
+    }
+}
+
 void test_fault_snapshot_order_and_receipts() {
-    Fixture f; open_fault_topology(f,8);
+    Fixture f; open_fault_topology(f,8); f.arm();
     f.hw.on_management_read=[&](json& row) {
         expect(f.hw.drives.back()==-0.5 && f.hw.closes.empty() && row.at("sub").is_null(),
                "fault snapshot must follow the protection PDO and precede close using register reads");
@@ -1648,9 +1876,14 @@ int main(int argc, char* argv[]) {
         test_startup_reason_follows_readiness();
         test_frozen_status_survives_reconfiguration_and_shutdown();
         test_fault_and_recovery(); test_ledger_and_priority(); test_lease_counter_and_exit();
+        test_every_new_master_starts_zero_locked();
+        test_acknowledged_manual_zero_survives_later_link_failure();
+        test_interlock_receipts_and_reconnect(); test_interlock_readback_failure_revokes_grant();
+        test_wkc_loss_during_interlock_reauthorization();
         test_review_and_maintenance(); test_scheduler_and_link_intent();
         test_epoch_barrier_and_watchdog_gap(); test_priority_controls_and_maintenance_failure();
         test_retired_protection_lookup();
+        test_configure_disables_scheduled_reconnect();
         test_retry_preserves_unacknowledged_epoch();
         test_web_protection_replaces_a_pending_target();
         test_partial_exchange_evidence();
@@ -1663,6 +1896,7 @@ int main(int argc, char* argv[]) {
         test_deferred_management_late_hazard();
         test_attached_management_protection(); test_attached_management_obeys_pdo_and_urgent_boundaries();
         test_runtime_access_evidence();
+        test_partial_grant_fault_rollback_receipts();
         test_fault_snapshot_order_and_receipts(); test_fault_snapshot_limits();
         test_fault_snapshot_priority(); test_fault_snapshot_invalid_responses();
         std::cout<<"native engine state machine passed\n"; return 0;

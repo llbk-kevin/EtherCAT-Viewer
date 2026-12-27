@@ -85,7 +85,9 @@ def validate_bus(data):
     if data.get("version", 4) != 4:
         raise ValueError("总线配置版本必须为 4")
     ident = data.get("id")
-    if not isinstance(ident, str) or not ident or len(ident) > 64:
+    if (not isinstance(ident, str) or not ident or len(ident) > 64 or
+            ident in {"__proto__", "constructor", "prototype", ".", ".."} or
+            any(c in '<>:"/\\|?*' or ord(c) < 32 for c in ident)):
         raise ValueError("总线 ID 无效")
     out = bus_defaults(ident, str(data.get("name", "总线"))[:100])
     for section in ("hardware", "faults", "startup", "topology"):
@@ -142,7 +144,12 @@ def validate_bus(data):
     profile_data = object_value(data.get("channels", {}), "通道配置")
     if set(profile_data) - all_channels:
         raise ValueError("配置引用了未核对的通道")
-    out["channels"] = {key: validate_profile(profile_data.get(key, {})) for key in sorted(voltage_ids)}
+    out["channels"] = {}
+    for key in sorted(voltage_ids):
+        try:
+            out["channels"][key] = validate_profile(profile_data.get(key, {}))
+        except ValueError as exc:
+            raise ValueError(f"通道 {key} 设置无效，{exc}") from exc
     for key in sorted(all_channels - voltage_ids):
         profile = object_value(profile_data.get(key, {}), "计数或温度通道配置")
         if set(profile) - {"name"}:
@@ -221,8 +228,8 @@ def validate(data):
     if set(startup) != set(GLOBAL_STARTUP) or any(type(value) is not bool for value in startup.values()):
         raise ValueError("系统启动配置无效")
     buses = data.get("buses")
-    if not isinstance(buses, list):
-        raise ValueError("配置必须包含总线列表")
+    if not isinstance(buses, list) or not buses:
+        raise ValueError("配置至少包含一条总线")
     result, identifiers, adapters, endpoints, card_ids = [], set(), set(), set(), set()
     for source in buses:
         bus = validate_bus(source)
@@ -276,7 +283,9 @@ class Settings:
             self._committed = validate(json.loads(self.path.read_text(encoding="utf-8"))), ""
         except FileNotFoundError:
             self._committed = defaults(), ""
-        except (ValueError, OSError) as exc:
+        except PermissionError as exc:
+            self._committed = defaults(), f"没有读取配置的权限，请先核对目录访问权限：{exc}"
+        except (ValueError, OSError, RecursionError) as exc:
             self._committed = defaults(), f"配置需要重新核对，原文件已保留：{exc}"
 
     def _snapshot(self):
@@ -293,13 +302,27 @@ class Settings:
     def error(self):
         return self._snapshot()[1]
 
+    def backup(self):
+        """只读验证同目录的已知备份。失败时不替换当前文档。"""
+        backup = self.path.with_suffix(".backup.json")
+        return validate(json.loads(backup.read_text(encoding="utf-8")))
+
+    def replace_invalid(self, data, revision):
+        with self._write_lock:
+            if not self.error:
+                raise ValueError("配置状态已变化，请重新核对")
+            committed = self._save_locked(data, revision, recovery=True)
+        return deepcopy(committed)
+
     def save(self, data, revision):
         with self._write_lock:
             committed = self._save_locked(data, revision)
         return deepcopy(committed)
 
-    def _save_locked(self, data, revision):
+    def _save_locked(self, data, revision, *, recovery=False):
         current, error = self._snapshot()
+        if error and not recovery:
+            raise ValueError("配置读取失败，已暂停保存。请在系统设置中恢复备份、导入或明确重建配置")
         if type(revision) is not int or revision != current["revision"]:
             raise ValueError("配置已被其他页面修改，请重新读取后保存")
         checked = validate(data)
@@ -312,13 +335,23 @@ class Settings:
         with _staged_file(self.path, encoded) as temporary:
             if self.path.exists():
                 previous = self.path.read_bytes()
-                backup = self.path.with_suffix(".backup.json")
+                source = None
+                try:
+                    source = json.loads(previous.decode("utf-8"))
+                    validate(source)
+                except (ValueError, RecursionError):
+                    if not recovery:
+                        raise ValueError("磁盘配置已损坏，已停止保存并保留可用备份，请重启后恢复") from None
+                    backup = self.path.with_name("settings-damaged-" + uuid4().hex + ".json")
+                    if isinstance(source, dict) and source.get("version") in (1, 2, 3):
+                        legacy = self.path.with_name("settings-before-v4.json")
+                        backup = legacy if not legacy.exists() else legacy.with_stem(legacy.stem + "-" + uuid4().hex)
+                else:
+                    if recovery:
+                        raise ValueError("磁盘配置已恢复，请先重启核对")
+                    backup = self.path.with_suffix(".backup.json")
                 with _staged_file(backup, previous) as candidate:
                     candidate.replace(backup)
-                archived = self.path.with_name("settings-before-v4.json")
-                if error and not archived.exists():
-                    with _staged_file(archived, previous) as candidate:
-                        candidate.replace(archived)
             temporary.replace(self.path)
         with self._snapshot_lock:
             self._committed = checked, ""
@@ -339,6 +372,7 @@ class BusSettings:
         self.store, self.bus_id = store, bus_id
         self._profile_lock = Lock()
         self._profile_cache = None
+        self._display_cache = None
 
     @property
     def path(self):
@@ -371,6 +405,19 @@ class BusSettings:
             raise ValueError("总线配置已删除")
         return bus
 
+    def display(self):
+        """修订内只读投影。状态推送不克隆拓扑、卡配置及校准历史。"""
+        with self._profile_lock:
+            document, _ = self.store._snapshot()
+            key = self.store, self.bus_id, document["revision"]
+            if self._display_cache is None or self._display_cache[0] != key:
+                bus = self._bus(document)
+                profiles = {channel: {k:deepcopy(v) for k,v in row.items() if k != "measurements"}
+                            for channel,row in bus["channels"].items()}
+                self._display_cache = key, dict(id=bus["id"], name=bus["name"], revision=document["revision"],
+                                                hardware={"interface":bus["hardware"]["interface"]}, channels=profiles)
+            return self._display_cache[1]
+
     def _project(self, document):
         result = deepcopy(self._bus(document))
         result.update(version=4, revision=document["revision"])
@@ -390,3 +437,7 @@ class BusSettings:
             document["startup"].update({key:checked["startup"][key] for key in GLOBAL_STARTUP})
             committed = self.store._save_locked(document, revision)
         return self._project(committed)
+
+
+def display_settings(settings):
+    return settings.display() if isinstance(settings, BusSettings) else settings.data

@@ -424,6 +424,17 @@ struct Hardware::Impl {
     std::vector<uint8_t> image;
     std::vector<SlaveModule> modules;
     std::vector<double> zeros;
+    struct Substitute {
+        uint16_t station, index;
+        size_t channel;
+        uint16_t normal_raw, zero_raw;
+        bool locked, zero_ack = false;
+        uint64_t verified_ns = 0;
+    };
+    std::vector<uint8_t> initial_locks;
+    std::vector<Substitute> substitutes;
+    bool used_interlock_budget = false;
+    bool sync_substitutes(const std::vector<uint8_t>& locked);
     CycleData cycle;
     ExchangeEvidence evidence;
     std::vector<std::variant<DeviceAccessFailure,ProcessImageReport>> setup_access_errors;
@@ -505,17 +516,18 @@ struct Hardware::Impl {
         drain_soem_errors();
         return data;
     }
-    void checked_write(uint16_t pos, uint16_t index, uint8_t sub, uint32_t value, int size) {
+    void checked_write(uint16_t pos, uint16_t index, uint8_t sub, uint32_t value, int size,
+                       int timeout = startup_sdo_timeout) {
         check_stop();
         drain_soem_errors();
         const auto started = monotonic_ns();
-        const int wkc = ecx_SDOwrite(&m.ctx, pos, index, sub, FALSE, size, &value, startup_sdo_timeout);
+        const int wkc = ecx_SDOwrite(&m.ctx, pos, index, sub, FALSE, size, &value, timeout);
         const auto occurred = monotonic_ns();
         if (wkc != 1)
-            fail_sdo({"SDO write","configure",pos,m.slaves[pos].configadr,index,size,startup_sdo_timeout,wkc,occurred,
+            fail_sdo({"SDO write","configure",pos,m.slaves[pos].configadr,index,size,timeout,wkc,occurred,
                       SdoFailure{sub,started,std::nullopt,std::nullopt,std::nullopt,{}}});
         drain_soem_errors();
-        sdo(pos,index,sub,size,"configure_readback",startup_sdo_timeout,value);
+        sdo(pos,index,sub,size,"configure_readback",timeout,value);
     }
     void check_fixed_wkc(int wkc, const char* operation, const char* stage, uint16_t pos,
                          uint16_t address, int size, int timeout) {
@@ -795,10 +807,21 @@ void Hardware::Impl::configure_analog(SlaveModule& mod, const json& config, cons
               "engine drive value disagrees with physical calibration/watchdog policy");
         auto raw = dac_raw(substitute);
         const uint16_t index = 0x8000 + i*16;
+        // Hold already holds the acknowledged zero. Only configured nonzero
+        // substitutes need a different terminal setting while manually locked.
+        if (action == "value" && raw != dac_raw(zero)) {
+            const bool locked = n < initial_locks.size() && initial_locks[n];
+            substitutes.push_back({p,index,n,static_cast<uint16_t>(raw),
+                                  static_cast<uint16_t>(dac_raw(zero)),locked});
+            if (locked) raw = dac_raw(zero);
+        }
         checked_write(p, index, 0x13, static_cast<uint16_t>(raw), 2);
         checked_write(p, index, 5, action == "hold" ? 2 : 0, 1);
-        outputs.push_back({{"channel",i+1},{"watchdog_action",action},{"default_raw",raw},{"zero_command_v",zero}});
-        parameters["faults/policies/bus/" + channel] = {{"action", action}, {"voltage", physical}};
+        if (!substitutes.empty() && substitutes.back().channel == n)
+            substitutes.back().verified_ns = monotonic_ns();
+        const auto actual = action == "value" && raw == dac_raw(zero) ? "zero" : action;
+        outputs.push_back({{"channel",i+1},{"watchdog_action",actual},{"default_raw",raw},{"zero_command_v",zero}});
+        parameters["faults/policies/bus/" + channel] = {{"action", actual}, {"voltage", actual == "zero" ? 0.0 : physical}};
     }
 }
 
@@ -1176,6 +1199,8 @@ const CycleData& Hardware::Impl::exchange(const std::vector<double>& drive, Trac
     cycle.wkc = EC_NOFRAME;
     cycle.send_ns = cycle.receive_ns = 0;
     if (!opened || !ready || drive.size() != zeros.size()) throw std::invalid_argument("invalid PDO exchange");
+    used_interlock_budget = false;
+    for (auto& item : substitutes) item.zero_ack = false;
     const auto now = monotonic_ns();
     for (auto& mod : modules) {
         auto* output = m.slaves[mod.position].outputs;
@@ -1209,6 +1234,8 @@ const CycleData& Hardware::Impl::exchange(const std::vector<double>& drive, Trac
     const bool ack = cycle.wkc == cycle.expected_wkc;
     if (ack) last_acknowledged_send_ns = cycle.send_ns;
     cycle.zero_ack = ack && drive == zeros;
+    for (auto& item : substitutes)
+        item.zero_ack = ack && drive[item.channel] == zeros[item.channel];
     for (auto& mod : modules) {
         auto* input = m.slaves[mod.position].inputs;
         if (mod.type.kind == ModuleKind::ai)
@@ -1220,6 +1247,48 @@ const CycleData& Hardware::Impl::exchange(const std::vector<double>& drive, Trac
     return cycle;
 }
 
+bool Hardware::Impl::sync_substitutes(const std::vector<uint8_t>& locked) {
+    owner_check();
+    if (!ready) { initial_locks = locked; return true; }
+    check(locked.size() == zeros.size(), "manual zero mask size mismatch");
+    for (auto& item : substitutes) {
+        const bool target = locked.at(item.channel) != 0;
+        if (item.locked == target) continue;
+        if (used_interlock_budget) return false;
+        check(item.zero_ack, "该输出尚无本轮零目标回执，禁止改变硬件替代值");
+        const auto [state,minimum] = watchdog_limit();
+        const auto now = monotonic_ns();
+        check(state==WatchdogState::enabled && last_acknowledged_send_ns && now>=last_acknowledged_send_ns &&
+              now-last_acknowledged_send_ns + 25'000'000 + period_ns < minimum,
+              "输出看门狗余量不足，无法确认锁定替代值");
+        // Before restoring a non-zero value, a partial write must also cause
+        // close() to retry the zero substitute. A failed read is never an ACK.
+        item.locked = false;
+        item.verified_ns = 0;
+        used_interlock_budget = true;
+        checked_write(item.station,item.index,0x13,target ? item.zero_raw : item.normal_raw,2,5000);
+        sdo(item.station,item.index,5,1,"interlock_readback",5000,0u);
+        item.locked = target;
+        item.verified_ns = monotonic_ns();
+    }
+    return true;
+}
+
+bool Hardware::zero_interlocks(const std::vector<uint8_t>& locked) {
+    return impl_->sync_substitutes(locked);
+}
+
+std::vector<VerifiedSubstitute> Hardware::verified_substitutes() const {
+    impl_->owner_check();
+    std::vector<VerifiedSubstitute> values;
+    values.reserve(impl_->substitutes.size());
+    for (const auto& item : impl_->substitutes) {
+        if (item.verified_ns)
+            values.push_back({item.channel,item.locked ? item.zero_raw : item.normal_raw,item.verified_ns});
+    }
+    return values;
+}
+
 bool Hardware::Impl::close(bool safe) {
     owner_check();
     if (!opened) return false;
@@ -1227,7 +1296,15 @@ bool Hardware::Impl::close(bool safe) {
     bool ack = false;
     for (auto& mod : modules) if (mod.codec) mod.codec->cancel_counters();
     if (safe && ready) {
-        try { ack = exchange(zeros).zero_ack && all_in(EC_STATE_OPERATIONAL); }
+        try {
+            ack = exchange(zeros).zero_ack && all_in(EC_STATE_OPERATIONAL);
+            if (ack && !substitutes.empty()) {
+                const std::vector<uint8_t> locked(zeros.size(), 1);
+                while (!sync_substitutes(locked)) {
+                    if (!exchange(zeros).zero_ack) { ack=false; break; }
+                }
+            }
+        }
         catch (...) { ack = false; }
     }
     if (m.count > 0) {

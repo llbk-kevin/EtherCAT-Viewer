@@ -169,6 +169,11 @@ def from_descriptors(descriptors, bus_id="", previous=None):
     used = Counter(match["id"] for match, _, _ in matches if match)
     station, identity_issues, review_required = None, [], False
     for row, (match, basis, conflict) in zip(rows, matches):
+        if match and (match.get("revision") != row.get("revision") or
+                      match.get("pdo", {}) != row.get("pdo", {})):
+            row["identity_issues"].append("Revision 或 PDO 布局已改变，需要重设通道参数与映射")
+            row["requires_new_parameters"] = True
+            conflict = True
         if match and used[match["id"]] > 1:
             row["identity_issues"].append("多个当前设备竞争同一已保存身份，需人工核对")
             match, basis, conflict = None, "new", True
@@ -235,4 +240,6 @@ def confirm(topology):
     result["confirmed"] = True
     result["changed"] = False
     result["identity_review_required"] = False
+    for row in result.get("modules", ()):
+        row.pop("requires_new_parameters",None)
     return result

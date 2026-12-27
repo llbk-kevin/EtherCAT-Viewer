@@ -29,6 +29,7 @@ struct ControlSnapshot {
     bool tcp = false;
     std::vector<double> targets, confirmed;
     std::vector<std::size_t> web_channels;
+    std::vector<std::string> manual_zero_channels;
     std::vector<Card> cards;
     std::vector<Wave> waves;
     json render() const;
@@ -45,11 +46,16 @@ public:
                  std::uint64_t now_ns, std::uint64_t period_ns);
 
     void tick(std::uint64_t now_ns) noexcept;
-    void ack() noexcept;
+    void ack(bool wait_for_hardware = false) noexcept;
+    void commit_grants() noexcept;
     void uncertain() noexcept;
     void pause(std::uint64_t now_ns) noexcept;
     void recover(std::uint64_t now_ns) noexcept;
-    void zero() noexcept;
+    void zero(bool manual = true) noexcept;
+    bool zero_interlocked(std::size_t i) const noexcept;
+    bool take_interlock_change() noexcept {
+        bool changed = interlock_changed_; interlock_changed_ = false; return changed;
+    }
     void apply_policy(FaultSource source, std::string_view card = {}) noexcept;
     void decode_ai(const std::vector<AnalogSample>& samples) noexcept;
     void decode_ai(const std::vector<double>& raw_volts) noexcept;
@@ -113,6 +119,8 @@ private:
         bool pending_wave = false;
         bool protected_target = false;
         bool protected_zero = false;
+        // Independent of the one-exchange protection flags and waveform state.
+        bool manual_zero = false;
     };
     struct Card {
         std::shared_ptr<const CardLayout> layout;
@@ -149,6 +157,7 @@ private:
     std::optional<std::size_t> pending_card_;
     bool confirmation_known_ = false, has_confirmation_ = false;
     bool web_policy_applied_ = false;
+    bool interlock_changed_ = false;
 };
 
 } // namespace viewer

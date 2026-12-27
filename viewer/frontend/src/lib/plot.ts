@@ -24,7 +24,12 @@ export function downsample(rows: readonly Sample[], origin: number, from: number
   const end = Math.min(rows.length, firstAt(rows, origin + to * 1e9) + 1)
   for (let index = begin; index < end; index++) {
     const row = rows[index], time = (row.time_ns - origin) / 1e9
-    if (previous && (row.seq !== previous.seq + 1 || row.connection_epoch !== previous.connection_epoch || row.session !== previous.session || row.run_id !== previous.run_id)) gap(((previous.time_ns + row.time_ns) / 2 - origin) / 1e9)
+    if (previous && (row.seq !== previous.seq + 1 || row.connection_epoch !== previous.connection_epoch ||
+        row.bus_id !== previous.bus_id || row.session !== previous.session || row.run_id !== previous.run_id ||
+        (row.scheduled_seq != null && previous.scheduled_seq != null && row.scheduled_seq > previous.scheduled_seq + 1) ||
+        (row.missed_slots != null && previous.missed_slots != null && row.missed_slots > previous.missed_slots) ||
+        (row.period_ms > 0 && previous.period_ms > 0 && row.time_ns - previous.time_ns > 1.5e6 * Math.max(row.period_ms, previous.period_ms))))
+      gap(((previous.time_ns + row.time_ns) / 2 - origin) / 1e9)
     const next = Math.floor((time - from) * pixels / Math.max(.001, to - from))
     if (next !== bucket) { flush(); bucket = next }
     const value = read(row)

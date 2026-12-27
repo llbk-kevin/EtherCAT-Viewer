@@ -56,12 +56,14 @@ def test_page_channel_id_selects_engineering_profile_and_preserves_unknown(monke
     service=SimpleNamespace(clients={"page":None},controller="page",http_requests=RequestLedger(),generation=1,
                             worker=SimpleNamespace(current_scope=("run","bus","epoch")),emergency_seq=0,
                             status=dict(connection_epoch="epoch",channels={"ao":[dict(id="one"),dict(id="two")]}),
-                            settings=SimpleNamespace(data={"channels":{"two":profile}}),heartbeat=lambda:None)
+                            settings=SimpleNamespace(data={"channels":{"two":profile},
+                                "topology":{"channels":{"ao":[dict(id="one"),dict(id="two")]}}}),heartbeat=lambda:None)
     incoming=Request(dict(type="http",query_string=b"",app=SimpleNamespace(state=SimpleNamespace(service=service)),
                           headers=[(b"host",b"127.0.0.1"),(b"origin",b"http://127.0.0.1"),(b"x-viewer-session",b"page")]))
     async def check():
         command=Command(id="physical",sequence=1,action="set_output",
-                        args=dict(connection_epoch="epoch",channel_id="two",engineering=50))
+                        args=dict(connection_epoch="epoch",channel_id="two",engineering=50,
+                                  profile_review={key:profile[key] for key in ("calibration","engineering")}))
         with pytest.raises(HTTPException) as error:await commands(command,incoming)
         assert error.value.status_code==504 and error.value.detail["outcome"]=="unknown"
         assert calls[0]["voltage"]==5
