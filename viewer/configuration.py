@@ -1,8 +1,28 @@
 """按字段比较、关联规划与应用类别；不接触硬件或磁盘。"""
 from copy import deepcopy
+from .calibration import drive_voltage
+from .pdo import raw_voltage
 from .settings import validate_bus as validate, module_models, MODULE_DEFAULTS
 
 MISSING = None
+
+
+def expected_parameter(config, status, path, saved):
+    """保存的故障电压仅在授权后生效。比较时使用当前锁定状态及 DAC 量化结果。"""
+    if list(path[:3]) != ["faults", "policies", "bus"]:
+        return saved
+    zero = dict(action="zero", voltage=0)
+    if not saved or saved.get("action") == "zero":
+        return zero
+    if saved["action"] == "hold":
+        return dict(action="hold", voltage=0)
+    ident = path[-1]
+    if ident in status.get("manual_zero_channels", ()):
+        return zero
+    profile = config["channels"].get(ident, {})
+    if raw_voltage(drive_voltage(saved["voltage"], profile)) == raw_voltage(drive_voltage(0, profile)):
+        return zero
+    return saved
 
 
 class SettingError(ValueError):
@@ -202,7 +222,9 @@ def make_plan(current, requested, status=None):
     paths = [c["path"] for c in changes]
     online = status.get("connection") == "OP"
     observed = status.get("parameter_readback", {}).get("values", {})
-    drift = any("/".join(c["path"]) in observed and c["value"] != "current" and observed["/".join(c["path"])] != c["value"] for c in changes)
+    drift = any("/".join(c["path"]) in observed and c["value"] != "current"
+                and observed["/".join(c["path"])] != expected_parameter(checked, status, c["path"], c["value"])
+                for c in changes)
     reconnect = reconnect_required(paths, status, current)
     return dict(config=checked, changes=changes,
                 mode="reconnect" if online and reconnect else "live" if online else "offline",

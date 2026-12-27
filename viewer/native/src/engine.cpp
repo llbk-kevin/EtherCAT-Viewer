@@ -376,6 +376,7 @@ struct StatusSnapshot : StatusFields {
     ControlSnapshot controls;
     bool connected, is_ready;
     uint64_t now, assembly_failures, revision;
+    std::vector<VerifiedSubstitute> substitute_reads;
     json render() const;
 };
 
@@ -617,6 +618,10 @@ json StatusSnapshot::render() const {
         {"dc_error_ns",dc_enabled && seq ? json(dc_error) : json(nullptr)},
         {"output_confirmation",confirmation()},{"ordinary_output_confirmation",confirmation(true)},
         {"last_protection",*protection},{"safety_receipt",*protection}});
+    for (const auto& item : substitute_reads) {
+        const auto id = top.at("channels").at("ao").at(item.channel).at("id").get<std::string>();
+        out["parameter_readback"]["substitute_reads"][id] = {{"raw",item.raw},{"time_ns",item.time_ns}};
+    }
     if (!connected) {
         out["last_exchange_confirmation"] = out["output_confirmation"];
         auto& current = out["output_confirmation"]; current["state"] = "unknown";
@@ -630,7 +635,8 @@ json StatusSnapshot::render() const {
 }
 
 StatusSnapshot Engine::Impl::capture_status(uint64_t now) const {
-    return {*this,control.capture(),online(),ready(now),now,port.status_build_failures(),++status_revision};
+    return {*this,control.capture(),online(),ready(now),now,port.status_build_failures(),++status_revision,
+            online() ? bus->verified_substitutes() : std::vector<VerifiedSubstitute>{}};
 }
 
 json Engine::Impl::status() const {

@@ -49,7 +49,8 @@ const policies = computed<ParameterDefinition[]>(() => [
 ].map(([key, label]) => ({
   path: ['faults', 'policies', key, props.channel.id], kind: 'policy', label, compact: true,
   fallback: { action: key === 'web' ? 'continue' : 'zero', voltage: 0 }, allowContinue: key === 'web',
-  help: key === 'bus' ? '总线策略同时配置硬件替代值。人工清零和正常退出始终请求物理 0 V。'
+  help: key === 'bus' ? '授权后突发总线故障才使用指定电压。人工锁定和每次重新连接优先请求物理 0 V。'
+    : key === 'web' ? '管理页断开后开始计时，其他只读页不延长等待时间。只处置网页拥有的通道。'
     : '只影响该通道，其他控制者的通道继续运行。',
 })))
 const name = computed<ParameterDefinition>(() => ({

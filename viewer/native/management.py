@@ -83,6 +83,7 @@ class NativeManagementCache:
                 path = f"{pos}/sm2_control"
                 self._jobs["diagnostic", path] = FieldRead(pos, path, "sm2_control", (Access(0x0814, 3),))
         self._versions = {}
+        self._substitute_ns = {}
         self._latest = {}
         self._success = {("parameter", path): (None, value) for path, value in values.items()
                          if ("parameter", path) in self._jobs}
@@ -105,6 +106,33 @@ class NativeManagementCache:
             state.configuration = deepcopy(config)
             state.parameter_values.update(software_values)
             self._snapshot = None
+
+    def apply_substitute_reads(self, reads):
+        """合并主站写入后实际成功的成对回读，禁止老状态或补发事件回退较新的观察。"""
+        changed = []
+        with self._lock:
+            for ident, proof in reads.items():
+                path = "faults/policies/bus/" + ident
+                key = ("parameter", path)
+                job = self._jobs.get(key)
+                if job is None or job.name != "policy" or not isinstance(proof, dict):
+                    raise ContractError("invalid_substitute_channel")
+                stamp = integer(proof.get("time_ns"), 1)
+                previous = self._parameter_fields.get(path, {})
+                if stamp <= max(self._substitute_ns.get(path, 0), previous.get("polling", previous).get("time_ns", 0)):
+                    continue
+                # 仅 :05=0 的替代值在人工锁零时切换。原生端同时检查 :05 和 :13。
+                value = self._decode("parameter", job, [0, integer(proof.get("raw"), 0, 65535)])
+                row = dict(category="parameter", field="policy", path=path, position=job.position,
+                           status="ok", value=value, time_ns=stamp, last_success_ns=stamp, last_success_value=value,
+                           freshness="fresh", source="interlock", error=None)
+                self._substitute_ns[path] = stamp
+                self._success[key] = (stamp, value)
+                self._parameter_fields[path] = row
+                self._decoder.bus.parameter_values[path] = value
+                self._snapshot = None
+                changed.append(row)
+        return changed
 
     def _decode(self, kind, job, values):
         parts = _parts(job, values)
@@ -158,6 +186,8 @@ class NativeManagementCache:
         if status == "error" and not result.get("error"):
             result["error"] = "设备管理读取失败"
         sampled = integer(result["time_ns"])
+        if kind == "parameter" and sampled <= self._substitute_ns.get(path, -1):
+            return None
         for stamp in ("queued_ns", "device_ns"):
             if result.get(stamp) is not None:
                 integer(result[stamp])

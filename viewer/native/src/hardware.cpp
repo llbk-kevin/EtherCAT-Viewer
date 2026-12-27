@@ -429,6 +429,7 @@ struct Hardware::Impl {
         size_t channel;
         uint16_t normal_raw, zero_raw;
         bool locked, zero_ack = false;
+        uint64_t verified_ns = 0;
     };
     std::vector<uint8_t> initial_locks;
     std::vector<Substitute> substitutes;
@@ -816,8 +817,11 @@ void Hardware::Impl::configure_analog(SlaveModule& mod, const json& config, cons
         }
         checked_write(p, index, 0x13, static_cast<uint16_t>(raw), 2);
         checked_write(p, index, 5, action == "hold" ? 2 : 0, 1);
-        outputs.push_back({{"channel",i+1},{"watchdog_action",action},{"default_raw",raw},{"zero_command_v",zero}});
-        parameters["faults/policies/bus/" + channel] = {{"action", action}, {"voltage", physical}};
+        if (!substitutes.empty() && substitutes.back().channel == n)
+            substitutes.back().verified_ns = monotonic_ns();
+        const auto actual = action == "value" && raw == dac_raw(zero) ? "zero" : action;
+        outputs.push_back({{"channel",i+1},{"watchdog_action",actual},{"default_raw",raw},{"zero_command_v",zero}});
+        parameters["faults/policies/bus/" + channel] = {{"action", actual}, {"voltage", actual == "zero" ? 0.0 : physical}};
     }
 }
 
@@ -1260,16 +1264,29 @@ bool Hardware::Impl::sync_substitutes(const std::vector<uint8_t>& locked) {
         // Before restoring a non-zero value, a partial write must also cause
         // close() to retry the zero substitute. A failed read is never an ACK.
         item.locked = false;
+        item.verified_ns = 0;
         used_interlock_budget = true;
         checked_write(item.station,item.index,0x13,target ? item.zero_raw : item.normal_raw,2,5000);
         sdo(item.station,item.index,5,1,"interlock_readback",5000,0u);
         item.locked = target;
+        item.verified_ns = monotonic_ns();
     }
     return true;
 }
 
 bool Hardware::zero_interlocks(const std::vector<uint8_t>& locked) {
     return impl_->sync_substitutes(locked);
+}
+
+std::vector<VerifiedSubstitute> Hardware::verified_substitutes() const {
+    impl_->owner_check();
+    std::vector<VerifiedSubstitute> values;
+    values.reserve(impl_->substitutes.size());
+    for (const auto& item : impl_->substitutes) {
+        if (item.verified_ns)
+            values.push_back({item.channel,item.locked ? item.zero_raw : item.normal_raw,item.verified_ns});
+    }
+    return values;
 }
 
 bool Hardware::Impl::close(bool safe) {

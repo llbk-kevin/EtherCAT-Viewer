@@ -582,6 +582,10 @@ void zero_interlock_tests() {
     {
         Hardware bus(adapter);
         configure_interlocks(bus,unlock_all);
+        const auto original=bus.verified_substitutes();
+        expect(original.size()==2 && original[0].channel==0 && original[0].raw==normal &&
+               original[1].channel==2 && original[1].raw==third && original[0].time_ns,
+               "only paired readbacks may populate the two changeable substitutes");
         expect(sim.params[{0x8000,0x13}]==normal && sim.params[{0x8020,0x13}]==third,
                "unlocked setup lost a nonzero substitute");
         sim.wkc=1;
@@ -594,6 +598,10 @@ void zero_interlock_tests() {
         const auto& partial=bus.exchange({-.5,2,3,4});
         expect(partial.wkc==2 && !partial.zero_ack && bus.zero_interlocks(first),
                "a different live channel prevented the acknowledged AO1 lock");
+        const auto locked=bus.verified_substitutes();
+        expect(locked[0].raw==zero && locked[0].time_ns>=original[0].time_ns &&
+               locked[1].raw==third && locked[1].time_ns==original[1].time_ns,
+               "substitute readback did not advance independently by channel");
         expect_substitute_writes(sim.receives,{0x8000});
         expect(sim.params[{0x8000,0x13}]==zero && sim.params[{0x8020,0x13}]==third &&
                sim.params[{0x8010,5}]==2 && sim.last_frame[2]==dac_raw(3),
@@ -653,6 +661,9 @@ void zero_interlock_failure_tests() {
         if (failure==3) sim.sdo_read_replies[{2,0x8000,5}]={EC_NOFRAME,std::nullopt,{}};
         if (failure==4) sim.params[{0x8000,5}]=2;
         rejects([&]{ bus.zero_interlocks({0,1,1,1}); });
+        const auto verified=bus.verified_substitutes();
+        expect(verified.size()==1 && verified[0].channel==2,
+               "an incomplete write or readback returned a valid substitute proof");
         expect(sim.op_sdos.size()==(failure==0 ? 1 : failure<3 ? 2 : 3) &&
                sim.params[{0x8000,0x13}]==uint16_t(dac_raw(failure==0 ? -.5 : 1)),
                "failed write was confused with an applied but unverified substitute");

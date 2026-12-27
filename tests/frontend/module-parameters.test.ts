@@ -43,6 +43,36 @@ function plan(changes: ChangeRequest[], mode = 'live'): SettingPlan {
 afterEach(() => vi.useRealTimers())
 
 describe('逐项参数保存', () => {
+  it('区分锁定时的有效替代值、已保存的非零故障目标和真正的回读异常', async () => {
+    const store = testStore()
+    const path = ['faults', 'policies', 'bus', 'ao:AO1']
+    const policy = { action: 'value', voltage: -0.5 }
+    const zero = { action: 'zero', voltage: 0 }
+    Object.assign(store.config, { faults: { policies: { bus: { 'ao:AO1': policy } } } })
+    store.state.manual_zero_channels = ['ao:AO1']
+    store.state.parameter_readback = {
+      values: { [path.join('/')]: zero },
+      effective_policies: { 'ao:AO1': zero },
+    }
+    const definition = { label: '总线故障', path, kind: 'policy' as const, compact: true, fallback: zero }
+    const wrapper = mount(ParameterField, { props: { definition }, global: { stubs } })
+    expect(wrapper.text()).toContain('锁定期间替代目标为 0 V')
+    expect(wrapper.get('button').attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).not.toContain('不一致')
+    store.state.zero_interlock_pending = true
+    await nextTick()
+    expect(wrapper.text()).toContain('暂未确认')
+    store.state.zero_interlock_pending = false
+    store.state.parameter_readback.values[path.join('/')] = policy
+    await nextTick()
+    expect(wrapper.text()).toContain('当前应为')
+    store.state.manual_zero_channels = []
+    store.state.parameter_readback.effective_policies['ao:AO1'] = policy
+    await nextTick()
+    expect(wrapper.text()).not.toMatch(/暂未确认|当前应为|不一致|锁定期间/)
+    expect(store.requestSetting).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
 
   it.each([
     ['OP', 'live', '应用'],
