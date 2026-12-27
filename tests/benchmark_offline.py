@@ -24,11 +24,15 @@ def metric(values):
 
 
 def profile(channel, count):
-    return dict(name=channel, calibration=dict(enabled=True, gain=1.002, offset=.001),
-                engineering=dict(enabled=True, unit="kPa", voltage1=0, voltage2=10, value1=0, value2=100),
-                measurements=[dict(observed_v=i * .05, requested_v=i * .05 + .001,
-                                   wall_time_ms=1_700_000_000_000 + i, method="two-point")
-                              for i in range(count)])
+    from viewer.calibration import validate_profile
+
+    # 与网页保存的两点测量结构相同。两个待比较版本均应接受它。
+    return validate_profile(dict(
+        name=channel, calibration=dict(enabled=True, gain=1.002, offset=.001),
+        engineering=dict(enabled=True, unit="kPa", voltage1=0, voltage2=10, value1=0, value2=100),
+        measurements=[dict(date=f"2026-01-01T00:00:00.{i:03d}Z", type="two_point",
+                           x1=0, y1=.001, x2=1, y2=1.003, gain=1.002, offset=.001)
+                      for i in range(count)]))
 
 
 def offline_history(repetitions):
