@@ -360,6 +360,9 @@ class NativeServiceView:
             return []
         if expected is None and parts[:3] == ["faults", "policies", "bus"]:
             expected = dict(action="zero", voltage=0)
+        if (parts[:3] == ["faults","policies","bus"] and parts[-1] in state.status.get("manual_zero_channels", ())
+                and expected.get("action") == "value"):
+            expected = dict(action="zero", voltage=0)
 
         def notify(message, severity):
             details = dict(category="alarm", message=message, severity=severity, parameter=row, expected=expected)

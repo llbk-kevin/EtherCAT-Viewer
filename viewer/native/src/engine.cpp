@@ -344,6 +344,7 @@ struct StatusFields {
     DeferredCounters deferred_counts;
     SampleHeader last;
     bool desired = false, dc_enabled = false;
+    bool interlock_pending = false;
     uint64_t period = 10 * ms, seq = 0, scheduled = 0, missed = 0, bad_since = 0;
     uint64_t ack_seq = 0, effective_ack_seq = 0, safety_seq = 0, emergency = 0, retry_at = 0;
     uint64_t event_seq = 0, lost_events = 0, lost_results = 0, lost_status = 0, drops = 0;
@@ -410,6 +411,11 @@ struct Engine::Impl : StatusFields {
     bool watchdog_known = true;
     std::vector<uint8_t> bytes;
     bool stopped = false, handshook = false, need_zero = false;
+    std::vector<uint8_t> lock_mask;
+    void capture_locks() {
+        for (size_t i=0; i<lock_mask.size(); ++i)
+            lock_mask[i] = control.zero_interlocked(i) ? 1 : 0;
+    }
     bool autoreconnect = true, dirty_samples = false;
     uint64_t birth, next = 0, next_notify = 0, next_status = 0;
     uint64_t good_since = 0, last_good = 0;
@@ -433,7 +439,7 @@ struct Engine::Impl : StatusFields {
         ledgers.push_back({scope.connection_epoch});
     }
     bool online() const { return bus && connection == "OP"; }
-    bool ready(uint64_t now) const { return online() && health == "NORMAL" && good_since && now-good_since >= second; }
+    bool ready(uint64_t now) const { return online() && !interlock_pending && health == "NORMAL" && good_since && now-good_since >= second; }
     bool lease_ok(uint64_t now) const {
         auto stamp = port.lease_ns();
         return stamp && (stamp >= now || now-stamp < lease_timeout);
@@ -599,6 +605,7 @@ json StatusSnapshot::render() const {
         {"recovery_intent",intent},{"desired_connected",desired},
         {"reconnect_at_ns",retry_at},{"connection_errors",connection_errors},{"recovery",observation.stats()},
         {"bad_count",bad},{"bad_duration_ms",bad ? double(now-bad_since)/ms : 0},
+        {"zero_interlock_pending",interlock_pending},
         {"management_status",std::move(management)},{"management_deferred_events",deferred_counts.render()},
         {"status_cost_ns",status_cost},
         {"status_captured_ns",now},{"status_revision",revision},{"status_enqueue_drops",lost_status},
@@ -728,6 +735,11 @@ void Engine::Impl::apply_config(const json& candidate, bool live) {
     if (period_ns != period) { dc_integral = 0; next = clock()+period_ns; }
     scaling = std::move(maps); config = freeze(std::move(saved)); period = period_ns;
     autoreconnect = reconnect; max_bad = unsigned(consecutive); max_bad_time = uint64_t(duration)*ms;
+    if (!autoreconnect && retry_at) {
+        retry_at = retry_index = 0;
+        desired = false;
+        intent = "reconnect_disabled";
+    }
 }
 
 void Engine::Impl::build_reads() {
@@ -803,7 +815,7 @@ void Engine::Impl::build_reads() {
 }
 
 void Engine::Impl::zero(const std::string& why) {
-    control.zero(); need_zero = true; reason = why;
+    control.zero(false); need_zero = true; reason = why;
     if (bus) bus->cancel_counters(why);
     end_pending("unknown",why);
     end_protections(false,why);
@@ -929,6 +941,11 @@ json Engine::Impl::connect(const std::string& interface) {
 
 void Engine::Impl::enter_op() {
     control.configure(*config);
+    lock_mask.resize(ao.size());
+    capture_locks();
+    bus->zero_interlocks(lock_mask);
+    control.take_interlock_change();
+    interlock_pending = false;
     bus->configure(*config,control.zero_drive(),control.bus_failure_drive());
     require(!interrupted() && !command_expired(),"设备配置完成前命令已过期或收到保护请求");
     hardware = freeze(bus->describe());
@@ -1065,6 +1082,7 @@ void Engine::Impl::execute(const Key& key, const json& p, uint64_t now) {
         if (connection=="CONNECTING") {
             desired=false; retry_at=0; safe_close(true); connection="DISCONNECTED"; health="NORMAL";
         }
+        control.zero();
         zero("人工清零已请求");
         require(online(),"当前离线，输出状态无法确认");
         pending = Pending{key,gen,deadline,action,{}};
@@ -1303,10 +1321,34 @@ void Engine::Impl::fault(const std::string& message, const char* cause, uint64_t
     // Protect before queueing any notification or issuing a diagnostic read.
     if (bus) bus->cancel_counters(message);
     bool force_zero=interrupted() || std::string_view(cause)=="watchdog_interval_exceeded" ||
-        std::string_view(cause)=="watchdog_changed" || std::string_view(cause)=="maintenance_zero_failure";
+        std::string_view(cause)=="watchdog_changed" || std::string_view(cause)=="maintenance_zero_failure" ||
+        std::string_view(cause)=="zero_interlock_failure";
     if (force_zero) control.zero();
     else control.apply_policy(FaultSource::bus);
     auto protected_output = safety_exchange(force_zero ? "fault_zero" : "fault_policy",anchor!=0);
+    // A fault can interrupt a multi-channel grant between two SDOs. Undo
+    // partially restored substitutes without overwriting other channels'
+    // chosen fault actions. A PDO receipt alone cannot certify this rollback.
+    if (control.take_interlock_change() || interlock_pending) {
+        capture_locks();
+        interlock_pending = true;
+        std::string error;
+        try {
+            for (size_t step=0; step<=lock_mask.size() && online() && !interrupted(); ++step) {
+                if (protected_output.at("state")!="acknowledged") break;
+                if (bus->zero_interlocks(lock_mask)) {
+                    interlock_pending=false;
+                    break;
+                }
+                if (step<lock_mask.size())
+                    protected_output=safety_exchange("fault_interlock",anchor!=0);
+            }
+        } catch (const std::exception& e) { error=e.what(); }
+        protected_output["interlock_state"]=interlock_pending ? "unknown" : "verified";
+        if (interlock_pending)
+            protected_output["interlock_error"]=error.empty() ? "硬件锁零替代值未确认" : error;
+        protection=freeze(protected_output);
+    }
     std::optional<FaultSnapshot> following;
     if (online() && !fault_reads.empty()) {
         following.emplace();
@@ -1318,7 +1360,7 @@ void Engine::Impl::fault(const std::string& message, const char* cause, uint64_t
     }
     const bool priority_zero = (following && following->priority) || interrupted();
     if (priority_zero) control.zero();
-    safe_close(priority_zero);
+    safe_close(priority_zero || std::string_view(cause)=="zero_interlock_failure");
     if (pending_acknowledged)
         end_pending("unknown","本轮输出目标已有 WKC 回执，随后执行了故障保护",
                     {{"output_confirmation",ordinary},{"safety_receipt",protected_output}});
@@ -1397,7 +1439,7 @@ std::optional<ReadSelection> Engine::Impl::cycle(uint64_t now, TraceStep* trace,
         std::any_of(pending->outputs.begin(),pending->outputs.end(),[&](size_t i){return control.web_policy_replaced(i);});
     std::copy(control.targets().begin(),control.targets().end(),last_request.begin());
     const auto select_started = clock();
-    const auto selected = need_zero || web_protection || !protections.empty() ? std::nullopt :
+    const auto selected = need_zero || web_protection || interlock_pending || !protections.empty() ? std::nullopt :
         select_management(select_started);
     const auto* read = selected ? &reads[selected->index] : nullptr;
     const bool esc_read = read && read->sub < 0;
@@ -1448,7 +1490,7 @@ std::optional<ReadSelection> Engine::Impl::cycle(uint64_t now, TraceStep* trace,
     last.error = ok ? SampleError::none : !exception.empty() ? SampleError::exchange_error :
                  last.wkc < 0 ? SampleError::no_frame : SampleError::wkc_mismatch;
     if (output_ack) {
-        control.ack(); effective_ack_seq = seq;
+        control.ack(true); effective_ack_seq = seq;
         std::copy(last_request.begin(),last_request.end(),effective_ack_targets.begin());
     } else control.uncertain();
     ack_seq = effective_ack_seq;
@@ -1556,7 +1598,23 @@ std::optional<ReadSelection> Engine::Impl::cycle(uint64_t now, TraceStep* trace,
         const auto& targets = control.targets();
         zero_status = std::any_of(targets.begin(),targets.end(),[](double v){return v!=0.0;}) ?
                       "有非零目标" : "零目标已收到 WKC 确认";
-        if (pending && !interrupted()) {
+        if (control.take_interlock_change()) {
+            capture_locks();
+            interlock_pending = true;
+        }
+        if (interlock_pending && !interrupted()) {
+            const auto started = clock();
+            try {
+                interlock_pending = !bus->zero_interlocks(lock_mask);
+            } catch (const std::exception& e) {
+                control.zero();
+                fault(std::string("锁零替代值无法确认，已撤权并请求零输出：")+e.what(),
+                      "zero_interlock_failure",clock(),seq,true);
+            }
+            management_cost += clock()-started;
+        }
+        if (pending && !interlock_pending && !interrupted()) {
+            control.commit_grants();
             if (pending->counter.empty()) end_pending("completed","",status());
             else {
                 auto counters = bus->counter_status();
@@ -1569,7 +1627,7 @@ std::optional<ReadSelection> Engine::Impl::cycle(uint64_t now, TraceStep* trace,
             }
         }
     }
-    if(!protections.empty() && !interrupted())
+    if(!protections.empty() && (!ok || !interlock_pending) && !interrupted())
         end_protections(ok,"本轮保护目标缺少回执，设备可能已收到请求");
     if (management) {
         const auto started = clock();
@@ -1905,6 +1963,7 @@ uint64_t Engine::Impl::step(TraceStep* trace, soem_pdo_trace_t* soem_trace) {
     if (generation != emergency) {
         emergency = generation;
         output_generation_floor = std::max(output_generation_floor,port.write_generation());
+        control.zero();
         zero("优先清零已请求"); port.acknowledge_emergency(generation);
         if (connection=="CONNECTING") {
             desired=false; retry_at=0; safe_close(true); connection="DISCONNECTED"; health="NORMAL";
@@ -1968,7 +2027,7 @@ uint64_t Engine::Impl::step(TraceStep* trace, soem_pdo_trace_t* soem_trace) {
         handle(*frame,now); command_cost += clock()-now;
     }
     now=clock();
-    if (!bus && retry_at && now >= retry_at && desired && port.ready() && lease_ok(now) && !interrupted()) {
+    if (!bus && retry_at && now >= retry_at && desired && autoreconnect && port.ready() && lease_ok(now) && !interrupted()) {
         try { connect(interface_name); } catch (const std::exception&) { /* connect retained evidence and backoff */ }
     }
     now = clock();

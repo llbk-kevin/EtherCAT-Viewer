@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <initializer_list>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -193,6 +194,8 @@ struct SdoReply {
     std::vector<ec_errort> errors;
 };
 using SdoKey = std::tuple<uint16_t,uint16_t,uint8_t>;
+// Operation, slave, object, subindex, width, and the preceding PDO receive number.
+using OpSdo = std::tuple<char,uint16_t,uint16_t,uint8_t,int,int>;
 struct SimBus {
     bool opened = false, request_op = false, corrupt_mapping = false, corrupt_readback = false;
     ecx_portt* port=nullptr;
@@ -210,6 +213,7 @@ struct SimBus {
     std::map<uint16_t,std::deque<int>> write_wkc;
     std::map<SdoKey,SdoReply> sdo_read_replies, sdo_write_replies;
     std::map<SdoKey,unsigned> sdo_read_counts;
+    std::vector<OpSdo> op_sdos;
     std::deque<ec_errort> soem_errors;
     std::vector<ec_errort> map_errors;
     int map_calls = 0, map_output_bytes = 8, map_output_bits = 64, map_output_offset = 0;
@@ -306,6 +310,7 @@ boolean ecx_poperror(ecx_contextt*,ec_errort* error) {
     return TRUE;
 }
 int ecx_SDOread(ecx_contextt*,uint16 pos,uint16 index,uint8 sub,boolean,int* size,void* data,int) {
+    if (sim.state==EC_STATE_OPERATIONAL) sim.op_sdos.emplace_back('R',pos,index,sub,*size,sim.receives);
     ++sim.reads;
     const SdoKey key{pos,index,sub};
     ++sim.sdo_read_counts[key];
@@ -331,6 +336,7 @@ int ecx_SDOread(ecx_contextt*,uint16 pos,uint16 index,uint8 sub,boolean,int* siz
     return 1;
 }
 int ecx_SDOwrite(ecx_contextt*,uint16 pos,uint16 index,uint8 sub,boolean,int size,const void* data,int) {
+    if (sim.state==EC_STATE_OPERATIONAL) sim.op_sdos.emplace_back('W',pos,index,sub,size,sim.receives);
     if (auto it = sim.sdo_write_replies.find({pos,index,sub}); it != sim.sdo_write_replies.end()) {
         const auto& reply = it->second;
         sim.soem_errors.insert(sim.soem_errors.end(),reply.errors.begin(),reply.errors.end());
@@ -539,7 +545,125 @@ void attached_hardware_tests() {
     expect(wd.status==PdoEscStatus::deferred && !wd.wkc && !wd.verified_watchdog_timeout_ns &&
            bus.attached_management_result(wd).at("status")=="deferred" && sim.reads==base_reads,
            "expired job attached, claimed an ACK or issued a separate FPRD");
-    expect(bus.close() && !sim.port->pdo_esc_read,"close retained an ordinary attachment");
+    expect(!bus.close() && !sim.port->pdo_esc_read && !sim.opened && sim.state==EC_STATE_INIT && sim.op_sdos.empty(),
+           "unknown watchdog allowed a substitute write, confirmed close or retained an attachment or device");
+}
+
+const std::vector<double> interlock_zeros{-.5,0,0,0}, interlock_fallback{1,0,1.5,0};
+const std::vector<uint8_t> lock_all{1,1,1,1}, unlock_all{0,0,0,0};
+
+void configure_interlocks(Hardware& bus, const std::vector<uint8_t>& locks) {
+    auto config=config_for(bus.scan());
+    auto& policy=config["faults"]["policies"]["bus"];
+    // AO1 has gain 2 and offset 1. Physical 3 V and 0 V use +1 V and -0.5 V drives.
+    policy["terminal:AO1"]={{"action","value"},{"voltage",3.0}};
+    policy["terminal:AO4"]={{"action","value"},{"voltage",0.0}};
+    expect(bus.zero_interlocks(locks),"PREOP did not stage the saved manual locks");
+    bus.configure(config,interlock_zeros,interlock_fallback);
+    expect(sim.op_sdos.empty(),"setup deferred a substitute change until OP");
+}
+
+void expect_substitute_writes(int first_receipt, std::initializer_list<uint16_t> indices, uint16_t slave=2) {
+    std::vector<OpSdo> expected;
+    for (auto index : indices) {
+        expected.emplace_back('W',slave,index,0x13,2,first_receipt);
+        expected.emplace_back('R',slave,index,0x13,2,first_receipt);
+        expected.emplace_back('R',slave,index,0x05,1,first_receipt);
+        ++first_receipt;
+    }
+    expect(sim.op_sdos==expected,"each substitute needs its own PDO followed by value and mode verification");
+    sim.op_sdos.clear();
+}
+
+void zero_interlock_tests() {
+    sim={};
+    const auto zero=uint16_t(dac_raw(-.5)), normal=uint16_t(dac_raw(1)), third=uint16_t(dac_raw(1.5));
+    const std::vector<uint8_t> first{1,0,0,0};
+    {
+        Hardware bus(adapter);
+        configure_interlocks(bus,unlock_all);
+        expect(sim.params[{0x8000,0x13}]==normal && sim.params[{0x8020,0x13}]==third,
+               "unlocked setup lost a nonzero substitute");
+        sim.wkc=1;
+        expect(!bus.exchange(interlock_zeros).zero_ack,"missing WKC was acknowledged");
+        rejects([&]{ bus.zero_interlocks(first); });
+        sim.wkc=2;
+        bus.exchange({1,0,0,0});
+        rejects([&]{ bus.zero_interlocks(first); });
+        expect(sim.op_sdos.empty(),"a missing WKC or a nonzero target permitted a substitute change");
+        const auto& partial=bus.exchange({-.5,2,3,4});
+        expect(partial.wkc==2 && !partial.zero_ack && bus.zero_interlocks(first),
+               "a different live channel prevented the acknowledged AO1 lock");
+        expect_substitute_writes(sim.receives,{0x8000});
+        expect(sim.params[{0x8000,0x13}]==zero && sim.params[{0x8020,0x13}]==third &&
+               sim.params[{0x8010,5}]==2 && sim.last_frame[2]==dac_raw(3),
+               "manual lock lost calibrated zero or disturbed an unrelated channel");
+        expect(bus.exchange(interlock_zeros).zero_ack && bus.zero_interlocks(lock_all),"remaining locks did not finish");
+        expect_substitute_writes(sim.receives,{0x8020});
+        expect(bus.zero_interlocks(lock_all) && sim.op_sdos.empty() && sim.params[{0x8020,0x13}]==0,
+               "repeating a confirmed mask reprogrammed the device");
+        expect(bus.exchange(interlock_zeros).zero_ack && !bus.zero_interlocks(unlock_all),
+               "two nonzero substitutes completed on one PDO");
+        expect_substitute_writes(sim.receives,{0x8000});
+        expect(sim.params[{0x8000,0x13}]==normal && sim.params[{0x8020,0x13}]==0,
+               "partial reauthorization updated the wrong channel");
+        expect(!bus.zero_interlocks(unlock_all) && sim.op_sdos.empty(),"a PDO receipt was used for two SDO writes");
+        expect(bus.exchange(interlock_zeros).zero_ack && bus.zero_interlocks(unlock_all) &&
+               sim.params[{0x8020,0x13}]==third,"second reauthorization did not restore the saved value");
+        expect_substitute_writes(sim.receives,{0x8020});
+        bus.exchange({1,2,3,4});
+        const int before=sim.receives;
+        expect(bus.close() && !sim.opened && sim.state==EC_STATE_INIT && sim.last_frame[0]==dac_raw(-.5) &&
+               sim.params[{0x8000,0x13}]==zero && sim.params[{0x8020,0x13}]==0,"safe close left a nonzero substitute");
+        expect_substitute_writes(before+1,{0x8000,0x8020});
+    }
+    Hardware reopened(adapter);
+    configure_interlocks(reopened,first);
+    expect(sim.params[{0x8000,0x13}]==zero && sim.params[{0x8020,0x13}]==third,
+           "reconnect ignored the saved channel lock or locked an unrelated output");
+    sim.wkc=1;
+    expect(!reopened.close() && !sim.opened && sim.state==EC_STATE_INIT && sim.op_sdos.empty(),
+           "failed final zero PDO permitted an SDO write or a successful close");
+}
+
+void zero_interlock_station_isolation() {
+    sim={}; sim.ao_count=2; sim.wkc=4;
+    Hardware bus(adapter);
+    auto config=config_for(bus.scan());
+    config["faults"]["policies"]["bus"]["second:AO3"]={{"action","value"},{"voltage",-2}};
+    bus.configure(config,{-.5,0,0,0,0,0,0,0},{-.5,0,1.5,0,0,0,-2,0});
+    expect(sim.second_params[{0x8020,0x13}]==uint16_t(dac_raw(-2)),"second terminal setup lost its substitute");
+    bus.exchange({-.5,0,3,0,0,0,0,0});
+    expect(bus.zero_interlocks({1,0,0,0,0,0,1,0}) && sim.params[{0x8020,0x13}]==uint16_t(dac_raw(1.5)) &&
+           sim.second_params[{0x8020,0x13}]==0,"locking AO3 crossed terminals with the same object index");
+    expect_substitute_writes(sim.receives,{0x8020},3);
+    expect(bus.close(),"two-terminal safe close failed");
+    expect_substitute_writes(sim.receives,{0x8020});
+}
+
+void zero_interlock_failure_tests() {
+    for (int failure=0; failure<5; ++failure) {
+        sim={};
+        Hardware bus(adapter);
+        configure_interlocks(bus,lock_all);
+        expect(bus.exchange(interlock_zeros).zero_ack,"reauthorization needs an acknowledged zero");
+        if (failure==0) sim.sdo_write_replies[{2,0x8000,0x13}]={0,std::nullopt,{}};
+        if (failure==1) sim.sdo_read_replies[{2,0x8000,0x13}]={1,1,{}};
+        if (failure==2) sim.corrupt_readback=true;
+        if (failure==3) sim.sdo_read_replies[{2,0x8000,5}]={EC_NOFRAME,std::nullopt,{}};
+        if (failure==4) sim.params[{0x8000,5}]=2;
+        rejects([&]{ bus.zero_interlocks({0,1,1,1}); });
+        expect(sim.op_sdos.size()==(failure==0 ? 1 : failure<3 ? 2 : 3) &&
+               sim.params[{0x8000,0x13}]==uint16_t(dac_raw(failure==0 ? -.5 : 1)),
+               "failed write was confused with an applied but unverified substitute");
+        sim.sdo_write_replies.clear(); sim.sdo_read_replies.clear(); sim.corrupt_readback=false;
+        sim.op_sdos.clear();
+        const bool closed=bus.close();
+        expect(closed==(failure!=4) && !sim.opened && sim.state==EC_STATE_INIT &&
+               sim.params[{0x8000,0x13}]==uint16_t(dac_raw(-.5)),
+               "safe close skipped the zero retry or reported success with a persistent mode mismatch");
+        expect_substitute_writes(sim.receives,{0x8000});
+    }
 }
 
 void watchdog_tests() {
@@ -989,7 +1113,9 @@ void process_image_evidence_tests() {
 }
 
 int main() {
-    try { codec_tests(); hardware_tests(); attached_hardware_tests(); watchdog_tests(); esc_access_evidence_tests(); sdo_access_evidence_tests();
+    try { codec_tests(); hardware_tests(); attached_hardware_tests();
+          zero_interlock_tests(); zero_interlock_station_isolation(); zero_interlock_failure_tests();
+          watchdog_tests(); esc_access_evidence_tests(); sdo_access_evidence_tests();
           identity_verification_tests(); final_pdo_identity_verification_tests(); process_image_evidence_tests(); }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
     return 0;

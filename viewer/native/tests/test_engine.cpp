@@ -115,6 +115,7 @@ struct DeviceTrace {
     bool* device_destroyed = nullptr;
     std::optional<int> al_read_wkc;
     std::function<void(json&)> on_management_read;
+    std::function<bool(const std::vector<uint8_t>&)> on_interlocks;
     std::function<void(PdoEscRead&)> on_attached_read;
     std::function<void(json&)> on_attached_result;
     std::vector<PdoEscRead> attached_reads;
@@ -196,6 +197,9 @@ struct FakeBus final : BusDevice {
     }
     ExchangeEvidence failed_exchange() const noexcept override { return failed; }
     void set_timing(uint64_t,int) override {}
+    bool zero_interlocks(const std::vector<uint8_t>& mask) override {
+        return !trace.on_interlocks || trace.on_interlocks(mask);
+    }
     void request_counter(const std::string&,int64_t) override {
         ++trace.counter_requests; trace.counter_pending = true; trace.counter_cycles = 0;
     }
@@ -446,6 +450,124 @@ void test_fault_and_recovery() {
     expect(f.result(set.payload.at("command_id")).at("outcome")=="unknown","lost original finalized result");
 }
 
+void test_acknowledged_manual_zero_survives_later_link_failure() {
+    for (bool global : {true,false}) {
+        Fixture f; f.open(); f.arm();
+        f.send(f.make("set_output",{{"channel_id","AO"},{"voltage",1}})); f.tick();
+        expect(f.result(f.serial).at("ok")==true && f.hw.drives.back()==1,"manual protection needs a live output");
+        const auto start=f.hw.drives.size();
+        f.send(global ? f.make("zero") : f.make("lock_channel",{{"channel_ids",{"AO"}}}));
+        f.tick();
+        expect(f.result(f.serial).at("ok")==true && f.port.latest.output==SampleReceipt::acknowledged &&
+               f.hw.drives.back()==0 && f.engine.status().at("output_owners").at(0)=="locked",
+               "manual zero did not reach the bus and revoke ownership");
+        f.tick(2);
+        f.hw.replies={1,1,1,3}; f.tick(3);
+        expect(f.engine.status().at("connection")=="FAULT" && f.port.latest.output==SampleReceipt::unknown &&
+               (f.port.latest.flags&sample_safety_attempted) && f.port.latest.safety==SampleReceipt::acknowledged &&
+               f.port.last_ao.safety_target==0 &&
+               std::all_of(f.hw.drives.begin()+start,f.hw.drives.end(),[](double v){return v==0;}),
+               global ? "bus fallback defeated acknowledged global zero" : "bus fallback defeated acknowledged channel lock");
+    }
+}
+
+void test_interlock_receipts_and_reconnect() {
+    Fixture f; f.open(); f.arm();
+    f.send(f.make("set_output",{{"channel_id","AO"},{"voltage",1}})); f.tick();
+    const auto before=f.hw.drives.size();
+    std::vector<uint8_t> masks;
+    f.hw.on_interlocks=[&](const std::vector<uint8_t>& mask) {
+        masks.push_back(mask.at(0));
+        return masks.size()!=1; // Simulate another channel awaiting the next PDO.
+    };
+    f.send(f.make("lock_channel",{{"channel_ids",{"AO"}}}));
+    expect(masks.empty() && f.hw.drives.back()==1,"hardware lock preceded the first zero PDO");
+    const auto responses=f.port.results.size();
+    f.tick();
+    expect(masks==std::vector<uint8_t>{1} && f.hw.drives.size()==before+1 && f.hw.drives.back()==0 &&
+           f.port.latest.output==SampleReceipt::acknowledged && f.port.results.size()==responses &&
+           f.engine.status().at("zero_interlock_pending")==true && f.engine.status().at("ready")==false,
+           "a PDO ACK completed the command before all substitute values were verified");
+    f.tick();
+    expect(masks==std::vector<uint8_t>{1,1} && f.result(f.serial).at("ok")==true &&
+           f.engine.status().at("zero_interlock_pending")==false,"verified channel lock never completed");
+    f.send(f.make("link_fault")); f.tick(2010);
+    expect(f.hw.opens==2 && masks==std::vector<uint8_t>{1,1,1} && f.engine.status().at("ready")==true,
+           "automatic reconnect dropped or repeatedly programmed the saved lock");
+    f.arm();
+    expect(masks==std::vector<uint8_t>{1,1,1,0},"confirmed reauthorization did not restore the hardware policy");
+
+    masks.clear();
+    f.send(f.make("zero")); f.hw.replies={1,3}; f.tick();
+    expect(masks.empty() && f.result(f.serial).at("outcome")=="unknown",
+           "failed zero PDO allowed a substitute write or confirmed the command");
+    f.tick(2);
+    expect(masks==std::vector<uint8_t>{1,1} && f.result(f.serial).at("outcome")=="unknown",
+           "a later successful lock replaced the original unknown receipt");
+}
+
+void test_wkc_loss_during_interlock_reauthorization() {
+    for (bool tcp : {false,true}) for (bool link_failure : {true,false}) {
+        Fixture f; f.open();
+        f.send(f.make("zero")); f.engine.step();
+        expect(f.result(f.serial).at("ok")==true,"initial manual zero was not acknowledged");
+        ++f.port.generation;
+        if (tcp) {
+            f.send(f.make("bridge_setup",{{"cards",json::array({json{{"id","card"},{"outputs",{0}}}})}})); f.tick();
+            expect(f.result(f.serial).at("ok")==true,"card registration failed");
+        }
+        std::vector<uint8_t> masks;
+        f.hw.on_interlocks=[&](const std::vector<uint8_t>& mask) {
+            masks.push_back(mask.at(0));
+            return masks.size()>1;
+        };
+        f.send(tcp ? f.make("bridge_authorize",{{"card","card"}}) : f.make("arm",{{"channel_ids",{"AO"}}}));
+        const auto grant=f.serial;
+        f.tick();
+        const auto waiting=f.engine.status();
+        expect(masks==std::vector<uint8_t>{0} && waiting.at("zero_interlock_pending")==true &&
+               f.port.latest.output==SampleReceipt::acknowledged && f.hw.drives.back()==0,
+               "test did not reach a partially restored substitute after the zero PDO");
+        expect(waiting.at("output_owners").at(0)=="locked" && waiting.at("manual_zero_channels")==json::array({"AO"}),
+               "authorization became visible before all hardware substitutes were verified");
+        if (link_failure) {
+            f.hw.replies={1,1,1,3}; f.tick(3);
+            expect(f.engine.status().at("connection")=="FAULT" && f.hw.drives.back()==0 &&
+                   f.port.latest.safety==SampleReceipt::acknowledged && f.port.last_ao.safety_target==0,
+                   "link failure applied a nonzero policy before reauthorization completed");
+            expect(masks.back()==1 && !f.engine.status().at("zero_interlock_pending").get<bool>(),
+                   "fault left partially restored, nonzero hardware substitutes in place");
+        } else {
+            f.hw.replies={1,3}; f.tick(1010);
+            expect(f.engine.status().at("ready")==true && masks.back()==1,
+                   "recovery did not reapply the hardware lock after an interrupted grant");
+            f.send(tcp ? f.make("bridge_claim",{{"card","card"},{"token","late"}})
+                       : f.make("set_output",{{"channel_id","AO"},{"voltage",1.25}}));
+            f.tick();
+            expect(f.result(f.serial).at("ok")==false && f.hw.drives.back()==0,
+                   "recovery activated a grant whose final PDO was never acknowledged");
+        }
+        expect(f.result(grant).at("ok")==false && f.engine.status().at("output_owners").at(0)=="locked" &&
+               f.engine.status().at("manual_zero_channels")==json::array({"AO"}),
+               "failed reauthorization removed the previous manual lock");
+    }
+}
+
+void test_interlock_readback_failure_revokes_grant() {
+    Fixture f; f.open();
+    f.send(f.make("zero")); f.engine.step(); // The protective PDO is due immediately.
+    expect(f.result(f.serial).at("ok")==true && f.engine.status().at("ready")==true,"zero lock precondition failed");
+    ++f.port.generation;
+    f.hw.on_interlocks=[](const std::vector<uint8_t>&) -> bool { throw std::runtime_error("substitute mismatch"); };
+    f.send(f.make("arm",{{"channel_ids",{"AO"}}})); f.tick();
+    const auto status=f.engine.status();
+    expect(f.port.latest.output==SampleReceipt::acknowledged && f.result(f.serial).at("outcome")=="unknown" &&
+           status.at("connection")=="FAULT" && status.at("recovery_intent")=="zero_interlock_failure" &&
+           status.at("desired_connected")==false && status.at("output_owners").at(0)=="locked" &&
+           status.at("manual_zero_channels")==json::array({"AO"}) && f.hw.drives.back()==0 &&
+           f.hw.closes==std::vector<bool>{true},"failed substitute readback granted control or skipped zero cleanup");
+}
+
 void test_ledger_and_priority() {
     Fixture f; f.open(); f.arm();
     auto set=f.make("set_output",{{"channel_id","AO"},{"voltage",2}});
@@ -574,6 +696,20 @@ void test_retired_protection_lookup() {
     expect(f.result(f.serial).at("ok")==true,"retired protection unavailable after lost notification");
     q["connection_epoch"]="another-retired-epoch"; f.send({FrameKind::query,q});
     expect(f.result(f.serial).at("error")=="expired_id","retired query leaked another epoch's result");
+}
+
+void test_configure_disables_scheduled_reconnect() {
+    Fixture f; f.open();
+    f.send(f.make("link_fault"));
+    const auto retry=f.engine.status().at("reconnect_at_ns").get<uint64_t>();
+    expect(retry>f.port.now && f.hw.opens==1,"link fault did not schedule a retry");
+    const auto epoch=f.port.scope.connection_epoch;
+    auto cfg=configuration(); cfg["faults"]["auto_reconnect"]=false;
+    f.send(f.make("configure",{{"config",cfg}}));
+    expect(f.result(f.serial).at("ok")==true,"offline configure during retry backoff failed");
+    f.port.now=retry; f.port.heartbeat=retry; f.engine.step(); f.tick();
+    expect(f.hw.opens==1 && f.port.scope.connection_epoch==epoch && f.engine.status().at("reconnect_at_ns")==0,
+           "disabling auto reconnect did not cancel the outstanding retry");
 }
 
 void test_retry_preserves_unacknowledged_epoch() {
@@ -1648,9 +1784,13 @@ int main(int argc, char* argv[]) {
         test_startup_reason_follows_readiness();
         test_frozen_status_survives_reconfiguration_and_shutdown();
         test_fault_and_recovery(); test_ledger_and_priority(); test_lease_counter_and_exit();
+        test_acknowledged_manual_zero_survives_later_link_failure();
+        test_interlock_receipts_and_reconnect(); test_interlock_readback_failure_revokes_grant();
+        test_wkc_loss_during_interlock_reauthorization();
         test_review_and_maintenance(); test_scheduler_and_link_intent();
         test_epoch_barrier_and_watchdog_gap(); test_priority_controls_and_maintenance_failure();
         test_retired_protection_lookup();
+        test_configure_disables_scheduled_reconnect();
         test_retry_preserves_unacknowledged_epoch();
         test_web_protection_replaces_a_pending_target();
         test_partial_exchange_evidence();

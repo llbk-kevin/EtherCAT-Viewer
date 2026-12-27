@@ -68,6 +68,9 @@ public:
     // any subsequent exchange, including protection or close.
     virtual ExchangeEvidence failed_exchange() const noexcept { return {}; }
     virtual void set_timing(uint64_t period_ns, int receive_timeout_us) = 0;
+    // During setup, stage the saved lock mask. In OP change at most one
+    // substitute value per acknowledged PDO, returning false if more remain.
+    virtual bool zero_interlocks(const std::vector<uint8_t>&) { return true; }
     virtual void request_counter(const std::string& channel_id, int64_t value) = 0;
     virtual void cancel_counters(const std::string& reason) = 0;
     virtual json counter_status() const = 0;
@@ -96,6 +99,7 @@ public:
     json attached_management_result(const PdoEscRead& attached) override;
     ExchangeEvidence failed_exchange() const noexcept override;
     void set_timing(uint64_t period_ns, int receive_timeout_us) override;
+    bool zero_interlocks(const std::vector<uint8_t>& locked) override;
     void request_counter(const std::string& channel_id, int64_t value) override;
     void cancel_counters(const std::string& reason) override;
     json counter_status() const override;
