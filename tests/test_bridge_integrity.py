@@ -163,7 +163,7 @@ def test_source_profile_cache_preserves_adc_frames_and_refreshes_live(tmp_path, 
         assert first == protocol.legacy_adc(1,struct.pack("<720h",*([1638]*720)))
         return
 
-    async def verify_extended(frame):
+    async def verify_extended(frame, plain_profiles):
         reader = asyncio.StreamReader()
         reader.feed_data(frame)
         reader.feed_eof()
@@ -171,18 +171,20 @@ def test_source_profile_cache_preserves_adc_frames_and_refreshes_live(tmp_path, 
         assert opcode == protocol.DATA
         header_len = struct.unpack_from("<I",payload)[0]
         meta = json.loads(payload[4:4 + header_len])
-        plain_profiles = service.settings.data["channels"]
         expected = {"ai1": {key: plain_profiles["ai1"][key] for key in ("name","calibration","engineering")}}
         assert meta["channel_profiles"] == expected and meta["engineering"] == [1.0]
         assert frame == protocol.data_frame(dict(meta,channel_profiles=expected),payload[4 + header_len:])
 
-    asyncio.run(verify_extended(first))
+    original = service.settings.data["channels"]
+    asyncio.run(verify_extended(first,original))
     changed = service.settings.data
     changed["channels"]["ai1"]["calibration"]["gain"] = 3
     changed["channels"]["ai1"]["engineering"]["unit"] = "bar"
     service.settings.save(changed,changed["revision"])
     second = feed(sample(3,start + 20_000_000))
-    asyncio.run(verify_extended(second))
+    # 保持段的源是上一帧，必须沿用取得该样本时的换算关系。
+    asyncio.run(verify_extended(second,original))
+    asyncio.run(verify_extended(feed(sample(4,start+30_000_000)),service.settings.data["channels"]))
 
 
 @pytest.mark.parametrize("interruption", ["missing_batch", "invalid", "recovering", "duplicate", "scheduled"])

@@ -70,7 +70,7 @@ def reviewed_output(config, live, args):
     profile = config["channels"][ident]
     review = args.pop("profile_review",None)
     expected = {key:profile.get(key) for key in ("calibration","engineering")}
-    if review!=expected or any(type(group.get("enabled")) is not bool or
+    if review!=expected or any(not isinstance(group,dict) or type(group.get("enabled")) is not bool or
              any(type(v) is bool for k,v in group.items() if k!="enabled") for group in review.values()):
         raise ValueError("通道校准或物理量映射已变化，请重新核对目标后再应用")
     return profile

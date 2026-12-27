@@ -408,9 +408,9 @@ class NativeServiceView:
                 return status.get("cycle_seq") or 0
         return 0
 
-    def samples(self, native_samples):
+    def samples(self, native_samples, *, with_profiles=False):
         if not native_samples:
-            return []
+            return ([], {}) if with_profiles else []
         scope = native_samples[0].scope
         if any(sample.scope != scope for sample in native_samples):
             raise ContractError("mixed_ring_scope")
@@ -424,7 +424,8 @@ class NativeServiceView:
         rows = [sample_view(sample, catalog, profiles, session) for sample in native_samples]
         with self.lock:
             state.typed = rows[-1]["typed"]
-        return rows
+        # apply_settings replaces the document, never edits this snapshot in place.
+        return (rows, profiles) if with_profiles else rows
 
     def source_status(self, scope, latest=None, *, previous=None):
         with self.lock:

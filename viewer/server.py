@@ -694,6 +694,7 @@ class Service(RecordingSession):
                 sample["source_published_ns"] = packet.get("published_ns",sample.get("published_ns"))
                 sample["published_ns"] = sample["source_published_ns"]
             state["channel_profiles"] = self.settings.channel_profiles
+            state["sample_profiles"] = packet.get("sample_profiles")
             self.bridge.feed(state,samples)
         return progressed
 

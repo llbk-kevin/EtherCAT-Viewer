@@ -551,11 +551,12 @@ class NativeRuntime:
         self._metric("rollover_discarded_samples", value=transport.rollover_discarded_samples)
         return samples
 
-    def _publish_source(self, scope, samples):
+    def _publish_source(self, scope, samples, profiles=None):
         if scope != self.current_scope:
             return
         state = self.view.source_status(scope, samples[-1] if samples else None)
-        packet = dict(status=self._with_metrics(state), samples=samples, published_ns=time.perf_counter_ns(), scope=scope)
+        packet = dict(status=self._with_metrics(state), samples=samples, published_ns=time.perf_counter_ns(),
+                      scope=scope, sample_profiles=profiles)
         if not _offer(self.source, packet):
             self._metric("source_queue_drops", len(samples))
 
@@ -672,10 +673,10 @@ class NativeRuntime:
         for earlier in tuple(telemetry):
             if earlier != scope:
                 self._publish_telemetry(earlier, telemetry.pop(earlier))
-        samples = self.view.samples(pending)
+        samples, profiles = self.view.samples(pending,with_profiles=True)
         batch = telemetry.setdefault(scope, [])
         batch.extend(row.copy() for row in samples)
-        self._publish_source(scope, samples)
+        self._publish_source(scope, samples, profiles)
         if len(batch) >= _MAX_TELEMETRY_SAMPLES and not retiring:
             self._publish_telemetry(scope, telemetry.pop(scope))
 
