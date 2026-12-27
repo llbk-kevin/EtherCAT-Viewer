@@ -4,6 +4,7 @@ import json
 import uuid
 
 from ..paths import powershell_path
+from .subscription import check_capability_size
 
 
 def empty_config():
@@ -142,6 +143,7 @@ def validate_config(data, channels, fingerprint, addresses, bus_id=None, *, chec
             typed_descriptors = [c for c in channels.get("typed", []) if c["id"] in typed]
             if len(json.dumps(typed_descriptors, ensure_ascii=False).encode("utf-8")) + 512*len(typed) + 8192 > 1048576:
                 raise ValueError("类型化通道超过扩展 v1 的 1 MiB 单帧上限，请拆分虚拟卡")
+            check_capability_size(card, channels)
         result.append(card)
     return dict(version=1, fingerprint=fingerprint, cards=result)
 

@@ -256,6 +256,8 @@ def test_typed_only_card_keeps_integer_counts_and_never_substitutes_zero_for_inv
         bridge.replace_config(validate_config(bridge.config, bridge.channels, "topology", ["127.0.0.1"], "line"))
         caps = await request(session, p.CAPS)
         assert caps["channels"]["ai"] == caps["channels"]["ao"] == []
+        assert set(caps["supported"]) == {"info", "typed_read"}
+        assert caps["metadata_modes"] == []
         assert {row["id"] for row in caps["typed_channels"]} == {"count", "temp"}
         await request(session, p.TYPED_START, channels=["temp", "count"])
         await request(session, p.START, ok=False)
@@ -295,6 +297,8 @@ def test_filtered_capabilities_keep_empty_voltage_lists_and_selected_typed_chann
         caps = await request(session, p.CAPS)
         for kind, expected in (("ai", ai), ("ao", ao), ("typed", typed)):
             assert [entry["id"] for entry in caps["channels"][kind]] == expected
+        assert set(caps["supported"]) == {"info", "typed_read"} | ({"adc", "range"} if ai else set())
+        assert {"dc", "table_wave"} <= set(caps["unsupported"])
         await request(session, p.TYPED_START)
         session.feed([sample(1, session.typed_started_ns + 1_000)])
         session.flush_typed()
@@ -302,3 +306,34 @@ def test_filtered_capabilities_keep_empty_voltage_lists_and_selected_typed_chann
         assert [value["id"] for value in frame["values"]] == typed
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("outputs,flags,can_write", [
+    ([None], [True], False),
+    (["ao0", None], [False, True], False),
+    (["ao0", "ao1"], [False, True], True),
+])
+def test_caps_advertises_only_configured_functions_without_granting_control(outputs, flags, can_write):
+    async def exercise():
+        bridge, (session,) = bridge_with_cards("extended")
+        session.card.config.update(ao=outputs, ao_writable=flags, typed=[])
+        bridge.replace_config(validate_config(bridge.config, bridge.channels, "topology", ["127.0.0.1"], "line"))
+        caps = await request(session, p.CAPS)
+        supported = set(caps["supported"])
+        assert supported == {"adc", "range", "info"} | ({"dc", "table_wave"} if can_write else set())
+        assert "typed_read" in caps["unsupported"]
+        assert supported.isdisjoint(caps["unsupported"])
+        assert not session.output_owner
+        await request(session, p.OUTPUT, ok=False, channels=[len(outputs)], volts=[.5])
+
+    asyncio.run(exercise())
+
+
+def test_config_preflights_e100_size_including_repeated_readonly_mappings():
+    bridge, (session,) = bridge_with_cards("extended")
+    ident = "a" * 36
+    bridge.channels["ao"] = [{"id": ident}]
+    config = session.card.config
+    config.update(ao=[ident] * 25_000, ao_writable=[False] * 25_000)
+    with pytest.raises(ValueError, match="E100"):
+        validate_config(bridge.config, bridge.channels, "topology", ["127.0.0.1"], "line")

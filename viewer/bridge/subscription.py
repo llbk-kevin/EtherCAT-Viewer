@@ -18,6 +18,29 @@ def mapped_catalog(card, channels):
     return result
 
 
+def card_capabilities(card, catalog):
+    """声明本卡可提供的接口。当前连接是否获准写入由控制租约另行判定。"""
+    channels = mapped_catalog(card, catalog)
+    outputs = {row["id"] for row in channels["ao"]}
+    can_write = any(key in outputs and allowed
+                    for key, allowed in zip(card["ao"], card.get("ao_writable", ())))
+    # 未映射的虚拟 AI 仍可订阅，按原约定返回 mapped=false 和无效值。
+    has_adc = bool(card["ai"])
+    functions = dict(adc=has_adc, dc=can_write, table_wave=can_write, range=has_adc,
+                     info=True, typed_read=bool(channels["typed"]))
+    unsupported = ["pwm", "dio", "counter_write", "uart", "trigger", "external_clock", "network_write"]
+    unsupported.extend(key for key, enabled in functions.items() if not enabled)
+    return dict(card=public_card(card), channels=channels, typed_channels=channels["typed"],
+                metadata_modes=list(METADATA_MODES) if has_adc else [],
+                supported=[key for key, enabled in functions.items() if enabled], unsupported=unsupported)
+
+
+def check_capability_size(card, catalog):
+    # E100 同时返回虚拟索引表和真实通道描述。为版本、运行参数和应答外层预留空间。
+    if len(wire.json_bytes(card_capabilities(card, catalog))) + 8192 > wire.MAX_PAYLOAD:
+        raise ValueError("E100 能力报文超过扩展 v1 的 1 MiB 上限，请拆分虚拟卡")
+
+
 def projected_receipt(receipt, indices):
     if not receipt:
         return receipt

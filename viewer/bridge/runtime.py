@@ -15,7 +15,7 @@ from ..generator import build_table
 from ..pdo import raw_voltage, volts
 from .config import empty_config, local_addresses, preset, validate_config
 from . import protocol as p
-from .subscription import METADATA_MODES, Profiles, public_card, mapped_catalog, projected_receipt
+from .subscription import Profiles, card_capabilities, projected_receipt
 from .sampling import (SOURCE_GAPS, Sampler, source_checkpoint, source_discontinuity,
                        source_identity, source_unavailable)
 
@@ -782,13 +782,10 @@ class Session:
                     latency_ms=getattr(self, "latency_ms", None))
 
     def capabilities(self):
-        channels = mapped_catalog(self.card.config, self.bridge.channels)
-        return dict(card=public_card(self.card.config), bus_id=self.bridge.bus_id, channels=channels,
-                    typed_channels=channels["typed"],metadata_modes=list(METADATA_MODES),
+        return dict(**card_capabilities(self.card.config, self.bridge.channels), bus_id=self.bridge.bus_id,
                     typed_encoding="json-native-number", typed_policy="native", typed_writable=False,
                     timestamp_source="host_pdo_exchange", target_period_ms=self.bridge.source_status.get("period_ms", 10),
-                    native_hz=self.bridge.native_hz, supported=["adc", "dc", "table_wave", "range", "info", "typed_read"],
-                    unsupported=["pwm", "dio", "counter_write", "uart", "trigger", "external_clock", "network_write"],
+                    native_hz=self.bridge.native_hz,
                     source_batch_ms=SOURCE_BATCH_MS, max_payload=p.MAX_PAYLOAD, max_clients=32)
 
     def output_map(self):
