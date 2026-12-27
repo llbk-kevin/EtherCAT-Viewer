@@ -5,7 +5,7 @@ import csv
 from datetime import datetime
 from dataclasses import dataclass
 from heapq import merge
-from itertools import groupby
+from itertools import groupby, islice
 import json
 import math
 from pathlib import Path
@@ -16,6 +16,7 @@ from tempfile import TemporaryFile
 import hashlib
 import uuid
 import time
+from . import journal_files
 
 FIELDS = ("time_ms", "interval_ms", "roundtrip_ms", "period_ms", "wkc", "expected_wkc", "session",
           "run_id", "bus_id", "connection_epoch", "cycle_seq", "host_send_ns", "host_return_ns",
@@ -108,7 +109,7 @@ def _decimate(rows, start, end, limit, anchors):
     width = max(0.001, (end-start) / max(1, min(20000, max(32, limit)) // 8))
     selected = []
     for _, group in groupby(rows, lambda row: int((row[0]-start)/width)):
-        extremes, pinned = {}, {}
+        extremes, pinned, breaks = {}, {}, {}
         for idx, row in enumerate(group):
             point = idx, row
             if idx == 0 or row[10] is not None and tuple(row[7:11]) in anchors:
@@ -116,6 +117,7 @@ def _decimate(rows, start, end, limit, anchors):
             for col in (1, 2, 4):
                 val = row[col]
                 if val is None:
+                    breaks.setdefault(col, []).append(point)
                     extremes.setdefault((col,"first_null"), point)
                     extremes[col,"last_null"] = point
                 else:
@@ -127,6 +129,17 @@ def _decimate(rows, start, end, limit, anchors):
                         extremes[col,"max"] = point
         pinned.update(extremes.values())
         pinned[idx] = row
+        # 每对保留的有效点之间至少保留一个真实缺口，避免两个故障锚点
+        # 跨越同一像素内第三、第四个缺口被错误地连成实线。
+        if breaks:
+            positions = sorted(pinned)
+            for column, missing in breaks.items():
+                inserted_after = -1
+                for pos, marker in missing:
+                    previous = positions[bisect_right(positions,pos)-1]
+                    if inserted_after != previous and pinned[previous][column] is not None:
+                        pinned.setdefault(pos, marker)
+                        inserted_after = previous
         selected.extend(pinned[i] for i in sorted(pinned))
     return selected
 
@@ -143,6 +156,9 @@ class History:
         self.evicted_through = -1
         self.late_revision = 0
         self.anchors = OrderedDict()
+        self._tile_lock = Lock()
+        self._tiles, self._cached_rows = OrderedDict(), 0
+        self._anchor_revision = 0
 
     def add(self, samples):
         for (stream, session), batch in groupby(samples, key=lambda s: (_stream(s), s.get("session"))):
@@ -158,15 +174,14 @@ class History:
             first, last = _send(batch[0]), _send(batch[-1])
             chunk = (first, last, stream, session, data)
             with self.lock:
-                if first < self.latest_ns:
+                if first <= self.latest_ns:
                     self.late_revision += 1
                 self.latest_ns = max(last, self.latest_ns)
                 cutoff = self.latest_ns - int(self.seconds*1e9)
                 if last < cutoff:
                     continue
-                if self.chunks and last < self.chunks[-1][1]:
-                    index = bisect_right(self.chunks, last, key=lambda c:c[1])
-                    self.chunks.insert(index, chunk)
+                if self.chunks and first < self.chunks[-1][1]:
+                    self._insert_late(chunk)
                 else:
                     self.chunks.append(chunk)
                 self.row_count += len(batch)
@@ -185,8 +200,36 @@ class History:
                     self.row_count -= size
                     self.evicted_through = max(self.evicted_through, last)
 
+    def _insert_late(self, incoming):
+        """晚到的小批次与重叠部分按行归并，保证最先淘汰的是最早发送的样本。"""
+        first, last = incoming[:2]
+        index = bisect_right(self.chunks, first, key=lambda c:c[1])
+        overlaps = []
+        while index < len(self.chunks) and self.chunks[index][0] <= last:
+            overlaps.append(self.chunks[index])
+            del self.chunks[index]
+        if not overlaps:
+            self.chunks.insert(index,incoming)
+            return
+        def packed(chunk):
+            start,end,key,session,buffer = chunk
+            data = memoryview(buffer)
+            for position in range(0,len(data),_CYCLE.size):
+                stamp = _CYCLE.unpack_from(data,position)[0]
+                yield stamp, (key,session), data[position:position+_CYCLE.size]
+        ordered = merge(*(packed(part) for part in [*overlaps,incoming]),key=lambda row:row[0])
+        for (key,session), values in groupby(ordered,key=lambda row:row[1]):
+            buffer = bytearray()
+            for stamp,_,row in values:
+                if not buffer:
+                    start = stamp
+                buffer.extend(row)
+            self.chunks.insert(index,(start,stamp,key,session,buffer))
+            index += 1
+
     def pin(self, key, generation):
         with self.lock:
+            self._anchor_revision += 1
             self.anchors[key] = generation
             self.anchors.move_to_end(key)
             if len(self.anchors) > 2000:
@@ -213,17 +256,66 @@ class History:
             last = max(last, chunk[1])
         yield from merge(*overlaps, key=lambda row:row[-1])
 
-    def _window(self, start_ns):
+    def _window(self, start_ns, *, chart=False):
         # 锁内只固定已发布批次的引用；过滤、解包和文件导出都在锁外。
         with self.lock:
-            snapshot, anchors = tuple(self.chunks), set(self.anchors)
+            snapshot, anchors = tuple(self.chunks), frozenset(self.anchors)
             cutoff = self.latest_ns-int(self.seconds*1e9)
+            version = (self.latest_ns, self.late_revision, self.evicted_through, self._anchor_revision)
         chunks = []
         for chunk in reversed(snapshot):
             if chunk[1] < start_ns:
                 break
             chunks.append(chunk)
+        if chart:
+            return chunks, anchors, cutoff, version
         return chunks, anchors, cutoff
+
+    def _chart_window(self, chunks, anchors, version, lower, upper, start, end, limit):
+        """按固定时间格复用已封闭区间。乱序补报、故障锚点或淘汰会使对应结果失效。"""
+        newest, revision, evicted, anchor_revision = version
+        width = max(1, round((end-start)*1e6 / max(1, min(20000, max(32,limit))//8)))
+        tile = max(10_000_000, width*8)
+        if upper-lower < tile*3 or not chunks:
+            rows = (r for r in self._rows(chunks,lower,upper) if start<=r[0]<=end)
+            return _decimate(_chart_rows(rows),start,end,limit,anchors)
+        # 只解包边沿和缓存未命中的区间，不把抽稀后相隔较远的点当成源丢失。
+        sections = {}
+        for chunk in chunks:
+            left, right = max(lower,chunk[0]), min(upper,chunk[1])
+            if left > right:
+                continue
+            for point in range(left//tile, right//tile+1):
+                sections.setdefault(point,[]).append(chunk)
+        result = []
+        for point, group in sorted(sections.items()):
+            a, b = point*tile, (point+1)*tile-1
+            reusable = (a>lower and b<upper and a>evicted and b<newest and
+                        self.offset+a/1e6>=start and self.offset+b/1e6<=end)
+            key = (a, tile, revision, anchor_revision)
+            cached = None
+            if reusable:
+                with self._tile_lock:
+                    cached = self._tiles.get(key)
+                    if cached is not None:
+                        self._tiles.move_to_end(key)
+            if cached is None:
+                rows = (r for r in self._rows(group,max(a,lower),min(upper,b)) if start<=r[0]<=end)
+                selected = _decimate(_chart_rows(rows),self.offset+a/1e6,self.offset+(b+1)/1e6,64,anchors)
+                cached = tuple(map(tuple,selected))
+                if reusable:
+                    with self._tile_lock:
+                        if key not in self._tiles:
+                            self._tiles[key] = cached
+                            self._cached_rows += len(cached)
+                        while self._cached_rows > 32000 or len(self._tiles)>1200:
+                            self._cached_rows -= len(self._tiles.popitem(last=False)[1])
+            if result and cached:
+                boundary = list(_chart_rows((result[-1], list(cached[0]))))
+                if len(boundary)==3:
+                    result.append(boundary[1])
+            result.extend(map(list,cached))
+        return result
 
     def query(self, start=None, end=None, limit=4000):
         end = float(time.time()*1000 if end is None else end)
@@ -233,9 +325,9 @@ class History:
         # 浮点墙时只用于图表过滤，边界舍入不可漏掉对应的整纳秒样本。
         lower = math.floor((start-self.offset)*1e6)-256
         upper = math.ceil((end-self.offset)*1e6)+256
-        chunks, anchors, cutoff = self._window(lower)
-        rows = (r for r in self._rows(chunks, max(lower,cutoff), upper) if start <= r[0] <= end)
-        return dict(fields=FIELDS, rows=_decimate(_chart_rows(rows), start, end, int(limit), anchors),
+        chunks, anchors, cutoff, version = self._window(lower, chart=True)
+        rows = self._chart_window(chunks,anchors,version,max(lower,cutoff),upper,start,end,int(limit))
+        return dict(fields=FIELDS, rows=rows,
                     start_ms=start, end_ms=end, retention_seconds=self.seconds, decimation="bucket_min_max")
 
     def fragment(self, anchor, *, final=False):
@@ -354,6 +446,7 @@ class ClipTracker:
             self.pending = OrderedDict((key, entry) for key, entry in self.pending.items() if entry[0] == generation)
             with self.history.lock:
                 self.history.anchors = OrderedDict((key, gen) for key, gen in self.history.anchors.items() if gen == generation)
+                self.history._anchor_revision += 1
 
     @property
     def ready(self):
@@ -419,14 +512,14 @@ class Journal:
         self.events = deque(maxlen=2000)
         self.capacity = max(1, int(capacity))
         self.queue = Queue(maxsize=self.capacity+1)  # 为清空屏障预留一个位置。
-        self.counter = self.dropped = 0
+        self.counter = self.dropped = self.summary_revision = 0
         self.error = self.persistence_error = ""
         self.generation = uuid.uuid4().hex
         self.wall_offset_ms = time.time()*1000-time.perf_counter_ns()/1e6
         self.lock, self.disk_lock, self.clear_lock = RLock(), Lock(), Lock()
         self.closed = Event()
         self.locations, self.pending, self.event_generations = {}, {}, {}
-        self.clear_cutoff = None
+        self.clear_cutoff = self.clear_bus = None
         try:
             self._probe_folder()
             self._restore()
@@ -452,18 +545,19 @@ class Journal:
         return [p for p in self.folder.glob("events*.jsonl") if p.name == "events.jsonl" or p.name.startswith("events-")]
 
     def _remember(self, summary):
+        self.summary_revision += 1
         if len(self.events) == self.events.maxlen:
             old = self.events[0]["event_id"]
             self.locations.pop(old, None)
             self.pending.pop(old, None)
             self.event_generations.pop(old, None)
         self.events.append(summary)
-        self.event_generations[summary["event_id"]] = self.generation, summary["id"]
+        self.event_generations[summary["event_id"]] = self.generation, summary["id"], summary.get("bus_id")
 
     def _restore(self):
         """只在内存保存摘要与磁盘偏移；大段周期数据在展开时读取。"""
         summaries = {}
-        files = sorted(self._files(), key=lambda p:(p.name == "events.jsonl", p.stat().st_mtime))
+        files = journal_files._ordered(self._files())
         for file in files:
             if time.time()-file.stat().st_mtime > 30*86400:
                 continue
@@ -533,7 +627,8 @@ class Journal:
             known = self.event_generations.get(ident)
             if known is None or known[0] != generation:
                 return "stale"
-            if self.clear_cutoff is not None and known[1] <= self.clear_cutoff:
+            if (self.clear_cutoff is not None and known[1] <= self.clear_cutoff and
+                    (self.clear_bus is None or known[2] == self.clear_bus)):
                 return "clearing"
             return "active"
 
@@ -543,14 +638,22 @@ class Journal:
                 return False
             summary = next((e for e in self.events if e["event_id"] == ident),None)
             record = dict(_update=True,event_id=ident,revision=summary.get("revision",1)+1,**details)
+            if "bus_id" in summary:
+                record["bus_id"] = summary["bus_id"]
             if summary.get("persistence_state") == "failed" or not self._enqueue(record, summary):
                 return False
             summary.update(self._summary(record))
+            self.summary_revision += 1
             return True
 
-    def list(self, category=None, after=0):
+    def list(self, category=None, after=0, *, bus_id=None, limit=None):
         with self.lock:
-            return [dict(e) for e in self.events if e["id"] > after and (not category or e["category"] == category)]
+            rows = (e for e in reversed(self.events) if e["id"] > after and
+                    (not category or e["category"] == category) and (bus_id is None or e.get("bus_id") == bus_id))
+            return [dict(e) for e in islice(rows,limit)][::-1]
+
+    def export_logs(self, archive, bus_id=None):
+        journal_files.export_logs(self, archive, bus_id)
 
     def detail(self, ident, generation=None):
         # 磁盘锁在状态锁之前取得，旋转/清空不能在按偏移读文件途中替换文件。
@@ -585,7 +688,7 @@ class Journal:
                 raise ValueError("诊断日志已清空，请刷新列表")
         return result
 
-    def clear(self):
+    def clear(self, bus_id=None):
         """写入屏障：不丢弃后续新事件，也不允许旧片段在清空后回填。"""
         with self.clear_lock:
             done, outcome = Event(), {}
@@ -597,6 +700,7 @@ class Journal:
                 cutoff = self.counter
                 self.queue.put_nowait(("clear", cutoff, done, outcome))
                 self.clear_cutoff = cutoff
+                self.clear_bus = bus_id
                 self.generation = uuid.uuid4().hex
             if not done.wait(15):
                 raise OSError("等待诊断日志清空超时，请重新读取确认")
@@ -628,24 +732,36 @@ class Journal:
     def _perform_clear(self, cutoff, done, outcome):
         try:
             self._probe_folder()
-            count, error = self._clear_files()
+            bus = self.clear_bus
+            if bus is None:
+                count, error = self._clear_files()
+            else:
+                count, error = journal_files.remove_bus(self, bus), ""
             with self.lock:
-                while self.events and self.events[0]["id"] <= cutoff:
-                    old = self.events.popleft()["event_id"]
+                retained = deque(maxlen=self.events.maxlen)
+                for event in self.events:
+                    if event["id"] > cutoff or (bus is not None and event.get("bus_id") != bus):
+                        retained.append(event)
+                        continue
+                    old = event["event_id"]
                     self.locations.pop(old, None)
                     self.pending.pop(old, None)
                     self.event_generations.pop(old, None)
+                removed = len(self.events) - len(retained)
+                self.events = retained
+                self.summary_revision += 1
                 if error:
                     self.error = self.persistence_error = outcome["error"] = error
-                elif not any(e.get("persistence_state") == "failed" for e in self.events):
+                elif bus is None and not any(e.get("persistence_state") == "failed" for e in self.events):
                     self.error = self.persistence_error = ""
-                outcome.update(generation=self.generation, files_removed=count)
-        except OSError as exc:
+                outcome.update(generation=self.generation, files_removed=count if bus is None else 0,
+                               files_filtered=count if bus is not None else 0, events_removed=removed, bus_id=bus)
+        except Exception as exc:
             with self.lock:
                 self.error = self.persistence_error = outcome["error"] = "诊断日志清空失败："+str(exc)
         finally:
             with self.lock:
-                self.clear_cutoff = None
+                self.clear_cutoff = self.clear_bus = None
             done.set()
 
     def _append(self, target, record):
@@ -734,8 +850,11 @@ class Journal:
 
 class BoundedCSVWriter:
     """单个文件有且只有一个格式化/写入者。提交批次后调用方不再修改样本。"""
-    def __init__(self, path, header, format_rows, *, capacity=64):
+    def __init__(self, path, header, format_rows, *, capacity=64, metadata=None):
         self.path = Path(path)
+        self.metadata = metadata
+        self.finish_info = {"tail": "unknown"}
+        self.rows_written = 0
         self.header = tuple(header)
         self.format_rows = format_rows
         self.queue = Queue(maxsize=max(1, int(capacity)))
@@ -760,11 +879,24 @@ class BoundedCSVWriter:
                 return False
             return True
 
+    def _describe(self, **result):
+        path = self.path.with_suffix(".json")
+        temporary = path.with_suffix(".json.tmp")
+        try:
+            temporary.write_text(json.dumps({**self.metadata, **result}, ensure_ascii=False,
+                                             allow_nan=False, indent=2), encoding="utf-8")
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
     def _run(self):
-        batch = ()
+        batch, created = (), False
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with self.path.open("x", encoding="utf-8-sig", newline="") as stream:
+                created = True
+                if self.metadata:
+                    self._describe(state="recording", tail="unknown")
                 csv.writer(stream).writerow(self.header)
                 while not self.stopping.is_set() or not self.queue.empty():
                     try:
@@ -773,6 +905,7 @@ class BoundedCSVWriter:
                         continue
                     stream.write(self.format_rows(batch))
                     stream.flush()
+                    self.rows_written += len(batch)
                     batch = ()
         except Exception as exc:
             with self.lock:
@@ -782,6 +915,16 @@ class BoundedCSVWriter:
                 while not self.queue.empty():
                     self.dropped_samples += len(self.queue.get_nowait())
         finally:
+            if self.metadata and created:
+                try:
+                    result = dict(self.finish_info, state="failed" if self.error else "complete",
+                                  ended_at=datetime.now().astimezone().isoformat(), error=self.error,
+                                  samples=self.rows_written, dropped_samples=self.dropped_samples)
+                    if self.error:
+                        result["tail"] = "unknown"
+                    self._describe(**result)
+                except Exception as exc:
+                    self.error = self.error or f"录制说明未写入（{type(exc).__name__}）：{exc}"
             self.finished.set()
 
     def stop(self):

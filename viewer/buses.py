@@ -7,9 +7,7 @@ import time
 
 from .diagnostics import Journal
 from .paths import data_root
-from .settings import Settings, BusSettings, bus_defaults
-from .settings import validate
-from .settings import validate_bus
+from .settings import Settings, BusSettings, bus_defaults, display_settings, validate, validate_bus
 from .topology import confirm
 from .adapters import check_adapter
 from .system import set_login
@@ -51,7 +49,7 @@ class BusJournal:
         return getattr(self.journal,name)
 
     def log(self, category, message, severity="info", **details):
-        data = self.settings.data
+        data = display_settings(self.settings)
         details.update(bus_id=data["id"],bus_name=data["name"])
         return self.journal.log(category,message,severity,**details)
 
@@ -101,13 +99,16 @@ class BusManager:
         return self.runtimes[bus_id]
 
     def summaries(self):
-        return [dict(id=ident,name=runtime.settings.data["name"],
-                     interface=runtime.settings.data["hardware"]["interface"],
+        return [dict(id=ident,name=config["name"],
+                     interface=config["hardware"]["interface"],
+                     health=runtime.status.get("health"),
+                     protection_error=getattr(runtime, "protection_error", ""),
+                     service_error=getattr(runtime, "service_error", ""),
                      connection=runtime.status.get("connection"),reason=runtime.status.get("reason",""),
                      period_ms=runtime.status.get("period_ms"),wkc=runtime.status.get("wkc"),
                      expected_wkc=runtime.status.get("expected_wkc"),
                      station_count=len(runtime.status.get("topology",{}).get("stations",[])))
-                for ident,runtime in self.runtimes.items()]
+                 for ident,runtime in self.runtimes.items() for config in [display_settings(runtime.settings)]]
 
     def claim(self, token):
         old = self.controller

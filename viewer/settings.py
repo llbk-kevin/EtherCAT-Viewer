@@ -372,6 +372,7 @@ class BusSettings:
         self.store, self.bus_id = store, bus_id
         self._profile_lock = Lock()
         self._profile_cache = None
+        self._display_cache = None
 
     @property
     def path(self):
@@ -404,6 +405,19 @@ class BusSettings:
             raise ValueError("总线配置已删除")
         return bus
 
+    def display(self):
+        """修订内只读投影。状态推送不克隆拓扑、卡配置及校准历史。"""
+        with self._profile_lock:
+            document, _ = self.store._snapshot()
+            key = self.store, self.bus_id, document["revision"]
+            if self._display_cache is None or self._display_cache[0] != key:
+                bus = self._bus(document)
+                profiles = {channel: {k:deepcopy(v) for k,v in row.items() if k != "measurements"}
+                            for channel,row in bus["channels"].items()}
+                self._display_cache = key, dict(id=bus["id"], name=bus["name"], revision=document["revision"],
+                                                hardware={"interface":bus["hardware"]["interface"]}, channels=profiles)
+            return self._display_cache[1]
+
     def _project(self, document):
         result = deepcopy(self._bus(document))
         result.update(version=4, revision=document["revision"])
@@ -423,3 +437,7 @@ class BusSettings:
             document["startup"].update({key:checked["startup"][key] for key in GLOBAL_STARTUP})
             committed = self.store._save_locked(document, revision)
         return self._project(committed)
+
+
+def display_settings(settings):
+    return settings.display() if isinstance(settings, BusSettings) else settings.data

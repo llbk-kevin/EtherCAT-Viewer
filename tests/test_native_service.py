@@ -313,7 +313,7 @@ def ui_telemetry_service(tmp_path, monkeypatch):
     monkeypatch.setattr(Service,"start_worker",fake_start)
     monkeypatch.setattr("viewer.server.data_root",lambda:tmp_path)
     settings = SimpleNamespace(data=bus_defaults("bus"),channel_profiles={},error=None)
-    journal = SimpleNamespace(log=lambda *args,**kwargs:None,list=lambda:[],error=None,persistence_error=None)
+    journal = SimpleNamespace(log=lambda *args,**kwargs:None,list=lambda **kwargs:[],error=None,persistence_error=None)
     service = Service(settings,journal)
     return service,clock
 

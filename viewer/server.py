@@ -3,9 +3,7 @@ from collections import deque, OrderedDict
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import datetime
-import csv
-import io
+from tempfile import SpooledTemporaryFile
 import json
 from pathlib import Path
 from queue import Empty, Full
@@ -18,7 +16,8 @@ from itertools import count, islice
 from urllib.parse import urlencode
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from starlette.background import BackgroundTask
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -28,7 +27,8 @@ from .bridge.runtime import Bridge
 from .bridge.config import local_addresses, validate_config
 from .calibration import two_point, engineering_voltage
 from .console import BusConsole, console_message, log_stop
-from .diagnostics import History, Journal, ClipTracker, BoundedCSVWriter
+from .diagnostics import History, Journal, ClipTracker
+from .recording import RecordingSession, csv_rows
 from .alarms import ChannelAlarms
 from .supervision import TaskHealth
 from .requests import (SINGLE_STEP_DEVICE_ACTIONS, RequestLedger, StaleWrite, SupersededWrite, WriteIntent, advance_write_scope,
@@ -36,7 +36,7 @@ from .requests import (SINGLE_STEP_DEVICE_ACTIONS, RequestLedger, StaleWrite, Su
 from .contracts.state import status_order
 from .adapters import adapters, check_adapter
 from .paths import data_root
-from .settings import Settings, BusSettings, validate_bus as validate, defaults as settings_defaults
+from .settings import Settings, BusSettings, display_settings, validate_bus as validate, defaults as settings_defaults
 from .configuration import SettingError, get_value, make_plan, merge_cards
 from .system import login_status, set_login, open_config_directory
 from .timing import TimingWindow
@@ -112,21 +112,7 @@ def connect_outcome(service, result):
     return "failed",f"连接未进入 OP。{reason}"
 
 
-def csv_rows(samples):
-    stream = io.StringIO(newline="")
-    writer = csv.writer(stream)
-    for s in samples:
-        writer.writerow([s["seq"],s["time_ns"],s["mode"],s["wkc"],s["expected_wkc"],*s["raw"],*s["ai"],
-                         *s["valid"],*(json.dumps(f) for f in s["flags"]),*s["ao"],s["ao_valid"],s["period_ms"],
-                         s["interval_ms"],s["roundtrip_ms"],s.get("host_send_ns"),s.get("host_return_ns"),
-                         *s.get("engineering",[]),*s.get("ao_engineering",[]),s.get("bus_id",""),json.dumps(s.get("typed",[]),ensure_ascii=False),
-                         s.get("run_id"),s.get("connection_epoch"),s.get("cycle_seq",s.get("seq")),
-                         json.dumps(s.get("output_confirmation"),ensure_ascii=False),s.get("planned_ns"),s.get("finished_ns"),
-                         s.get("published_ns"),s.get("consumed_ns"),s.get("scheduled_seq"),s.get("missed_slots",0)])
-    return stream.getvalue()
-
-
-class Service:
+class Service(RecordingSession):
     def __init__(self, settings=None, journal=None, hub=None):
         self.hub = hub
         self.emergency_seq = 0
@@ -523,40 +509,7 @@ class Service:
             self.unconfirmed_protection("网页失联保护未确认：" + reason)
 
     def record_start(self):
-        if self.recording:
-            raise ValueError("正在记录")
-        if self.csv_writer and not self.csv_writer.finished.is_set():
-            raise ValueError("上一段记录仍在写入，请稍后重试")
-        folder = data_root()/"recordings"
-        folder.mkdir(parents=True,exist_ok=True)
-        target = folder/f"{self.settings.data.get('id','bus')}-live-{datetime.now():%Y%m%d-%H%M%S-%f}.csv"
-        nai = len(self.status.get("channels",{}).get("ai",[0]*4))
-        nao = len(self.status.get("ao",[0]*4))
-        header = ["seq","monotonic_ns","mode","wkc","expected_wkc",
-                *[f"{field}{i}" for field in ("raw","ai_v","valid","flags") for i in range(1,nai+1)],
-                *[f"ao_v{i}" for i in range(1,nao+1)],"ao_valid","target_period_ms","interval_ms","roundtrip_ms",
-                "host_send_ns","host_return_ns",*[f"ai_engineering{i}" for i in range(1,nai+1)],
-                *[f"ao_engineering{i}" for i in range(1,nao+1)],"bus_id","typed_channels_json",
-                "run_id","connection_epoch","cycle_seq","output_confirmation_json","planned_ns","finished_ns","published_ns","consumed_ns","scheduled_seq","missed_slots"]
-        self.csv_writer = BoundedCSVWriter(target,header,csv_rows)
-        self.recording,self.record_error = target,None
-        self.record_stop_reason = None
-        self.recording_scope = self.worker.current_scope
-
-    def record_stop(self):
-        if self.csv_writer:
-            self.csv_writer.stop()
-        self.recording = None
-
-    def recording_status(self):
-        if not self.csv_writer:
-            return "idle"
-        if self.csv_writer.finished.is_set():
-            if not self.csv_writer.error:
-                self.last_recording = self.csv_writer.path
-                return "complete"
-            return "failed"
-        return "recording" if self.recording else "flushing"
+        self.begin_recording(data_root() / "recordings")
 
     def invalidate_worker_state(self, reason):
         confirmation = dict(self.status.get("output_confirmation") or {})
@@ -605,11 +558,10 @@ class Service:
 
     def status_for(self,token,*,incremental=False):
         self.check_ui_telemetry_timeout()
-        config = self.settings.data
-        record_state = self.recording_status() if hasattr(self,"csv_writer") else "idle"
+        config = display_settings(self.settings)
+        recording = self.recording_fields()
         snapshot = dict(self.status,bus_id=config.get("id"),bus_name=config.get("name"),app_version=__version__,controller=self.controller==token,controller_busy=bool(self.controller),
-                    recording=self.recording is not None,recording_state=record_state,export=self.last_recording is not None,record_error=self.record_error,
-                    record_stop_reason=getattr(self,"record_stop_reason",None),
+                    **recording,
                     viewer_drops=self.viewer_drops.get(token,0),config_revision=config["revision"],operation=deepcopy(self.operation),
                     journal_error=self.journal.error,manual_lock=self.manual_lock,service_error=self.service_error,
                     protection_error=getattr(self,"protection_error",""),
@@ -618,11 +570,16 @@ class Service:
                       "last_exchange_confirmation", "safety_receipt"):
             if field in snapshot:
                 snapshot[field] = deepcopy(snapshot[field])
+        snapshot["output_permissions"] = [
+            dict(owner_type=owner if owner in ("web","locked") else "tcp",
+                 card_id=None if owner in ("web","locked") else owner)
+            for owner in snapshot.get("output_owners", [])]
         if incremental:
             return page_status_fields(snapshot, _page_live_fields)
         return dict(snapshot,buses=self.hub.summaries() if self.hub else [],timing=self.timing_summary,bridge=self.bridge.status(),
                     config_error=self.settings.error,channel_profiles=config["channels"],nic=self.nic,
-                    events=[{k:e[k] for k in ("id","time_ms","time","category","severity","message")} for e in self.journal.list()[-30:]],
+                    events=[{k:e[k] for k in ("id","time_ms","time","category","severity","message") if k in e}
+                            for e in self.journal.list(bus_id=config.get("id"),limit=30)],
                     task_health=self.task_health.snapshot())
 
     async def wait_for_adapter(self, interface, *, automatic=False, boot=False):
@@ -945,7 +902,8 @@ class Service:
                 for sample in rows:
                     for alarm in tracker.observe(sample,catalog):
                         restored = alarm["restored"]
-                        record = self.journal.log("alarm","通道报警已恢复" if restored else "通道报警状态变化",
+                        message = "通道报警已恢复" if restored else "通道报警状态变化"
+                        record = self.journal.log("alarm",alarm["channel_name"]+" · "+message,
                                                   "info" if restored else "warning",
                                                   fragment_state="none" if restored else "collecting",**alarm)
                         if not restored:
@@ -973,6 +931,7 @@ class Service:
                 descriptions = {"complete":"该代采样环已排空","missing":"该代尾部有采样缺失",
                                 "unknown":"该代尾部完整性无法确认","new_samples":"已收到新代采样"}
                 self.record_stop_reason = f"已结束该连接代次的 CSV 记录，{descriptions[recording_drain]}"
+                self.record_tail = recording_drain if recording_drain in ("complete","missing") else "unknown"
                 self.record_stop()
                 severity = "warning" if recording_drain in ("unknown","missing") else "info"
                 self.journal.log("control",self.record_stop_reason,severity,recording_scope=self.recording_scope,
@@ -990,14 +949,15 @@ class Service:
             self.clip_task = self.spawn_task(asyncio.to_thread(self.fault_clips.advance),"fault-fragments")
         if batches or now-self.last_broadcast >= .25:
             self.last_broadcast = now
-            page_scope = (*status_scope(self.status), self.settings.data["revision"])
+            page_scope = (*status_scope(self.status), display_settings(self.settings)["revision"])
             incremental = now-self.last_full_broadcast < .25 and self.last_page_scope == page_scope
             if not incremental:
                 self.last_full_broadcast, self.last_page_scope = now, page_scope
+            common = self.status_for(None, incremental=incremental) if self.clients else None
             for token,queue in tuple(self.clients.items()):
                 if queue.full():
                     self.viewer_drops[token] += len(queue.get_nowait()["samples"])
-                snapshot = self.status_for(token, incremental=incremental)
+                snapshot = dict(common, controller=self.controller==token, viewer_drops=self.viewer_drops.get(token,0))
                 queue.put_nowait(dict(status=snapshot, samples=current, incremental=incremental))
 
     def drain_tail(self):
@@ -1009,11 +969,6 @@ class Service:
         while True:
             self.consume_worker_updates()
             await asyncio.sleep(.01)
-
-
-def append_recording(path,content):
-    with path.open("a",encoding="utf-8",newline="") as stream:
-        stream.write(content)
 
 
 @asynccontextmanager
@@ -1160,11 +1115,18 @@ async def history(request:Request,start:float|None=None,end:float|None=None,limi
     return await asyncio.to_thread(request.app.state.service.runtime(request.query_params.get("bus_id")).history.query,start,end,limit)
 
 @app.get("/api/events")
-async def events(request:Request,category:str="",after:int=0):
+async def events(request:Request,category:str="",after:int=0,offset:int=0,limit:int=2000,version:str=""):
     journal = request.app.state.service.journal
     selected_bus = request.query_params.get("bus_id")
-    rows = [event for event in journal.list(category,after) if not selected_bus or event.get("bus_id") == selected_bus]
-    return dict(events=rows,generation=journal.generation,error=journal.error,dropped=journal.dropped)
+    with journal.lock:
+        stamp = f"{journal.generation}/{journal.summary_revision}/{selected_bus}/{category}/{after}/{offset}/{limit}"
+        if stamp == version:
+            return dict(events=None,version=stamp,all_count=len(journal.events),generation=journal.generation,
+                        error=journal.error,dropped=journal.dropped)
+        rows = journal.list(category,after,bus_id=selected_bus)
+        end = max(0,len(rows)-max(0,offset))
+        return dict(events=rows[max(0,end-min(2000,max(1,limit))):end],total=len(rows),all_count=len(journal.events),version=stamp,
+                    generation=journal.generation,error=journal.error,dropped=journal.dropped)
 
 @app.get("/api/events/{event_id}")
 async def event_detail(event_id:str,request:Request,generation:str|None=None):
@@ -1172,6 +1134,9 @@ async def event_detail(event_id:str,request:Request,generation:str|None=None):
     generation = generation or journal.generation
     try:
         detail = await asyncio.to_thread(journal.detail,event_id,generation)
+        selected_bus = request.query_params.get("bus_id")
+        if selected_bus and detail.get("bus_id") != selected_bus:
+            raise KeyError("当前总线下没有此事件")
         return dict(event=detail,generation=generation)
     except KeyError as exc:
         raise HTTPException(404,str(exc)) from exc
@@ -1180,19 +1145,46 @@ async def event_detail(event_id:str,request:Request,generation:str|None=None):
     except OSError as exc:
         raise HTTPException(503,str(exc)) from exc
 
+_export_lock = asyncio.Lock()
+
+
 @app.get("/api/diagnostics/export")
-async def export_diagnostics(request:Request):
-    service = request.app.state.service.runtime(request.query_params.get("bus_id"))
-    output = io.BytesIO()
+async def export_diagnostics(request:Request, scope:str="bus"):
+    manager = request.app.state.service
+    if scope not in ("bus", "all"):
+        raise HTTPException(400,"请选择本总线或所有总线")
+    if _export_lock.locked():
+        raise HTTPException(409,"已有诊断导出正在执行，请稍后再试")
+    selected = manager.runtime(request.query_params.get("bus_id"))
+    bus = display_settings(selected.settings)["id"] if scope=="bus" else None
+    # 只在管理循环取得一次状态。压缩、抽稀和读盘都由后台任务完成。
+    snapshots = []
+    for runtime in ([selected] if bus else list(manager.runtimes.values())):
+        snapshot = runtime.status_for("")
+        if bus:
+            snapshot["buses"] = [item for item in snapshot.get("buses",[]) if item["id"]==bus]
+        snapshots.append((snapshot, runtime.history))
     def build():
-        with zipfile.ZipFile(output,"w",zipfile.ZIP_DEFLATED) as z:
-            z.writestr("诊断状态.json",json.dumps(service.status_for(""),ensure_ascii=False,indent=2))
-            z.writestr("诊断历史.json",json.dumps(service.history.query(time.time()*1000-1800000,limit=20000),ensure_ascii=False))
-            with service.journal.disk_lock:
-                for p in service.journal.folder.glob("events*.jsonl"):
-                    z.write(p,"日志/"+p.name)
-        return output.getvalue()
-    return Response(await asyncio.to_thread(build),media_type="application/zip",headers={"Content-Disposition":"attachment; filename=ethercat-diagnostics.zip"})
+        output = SpooledTemporaryFile(max_size=4*1024*1024)
+        try:
+            end = time.time()*1000
+            with zipfile.ZipFile(output,"w",zipfile.ZIP_DEFLATED) as z:
+                for snapshot, samples in snapshots:
+                    prefix = "" if bus else snapshot["bus_id"]+"/"
+                    z.writestr(prefix+"诊断状态.json", json.dumps(snapshot, ensure_ascii=False, indent=2))
+                    data = samples.query(end-1800000, end, limit=20000)
+                    z.writestr(prefix+"诊断历史.json", json.dumps(dict(data,bus_id=snapshot["bus_id"]),ensure_ascii=False))
+                manager.journal.export_logs(z, bus)
+            output.seek(0)
+            return output
+        except BaseException:
+            output.close()
+            raise
+    async with _export_lock:
+        output = await asyncio.to_thread(build)
+    return StreamingResponse(iter(lambda: output.read(256*1024),b""), media_type="application/zip",
+            headers={"Content-Disposition":f"attachment; filename=ethercat-diagnostics-{scope}.zip","Cache-Control":"no-store"},
+            background=BackgroundTask(output.close))
 
 @app.post("/api/commands")
 async def commands(command:Command,request:Request):
@@ -1306,9 +1298,14 @@ async def execute_command(command:Command,request:Request,*,revoked=()):
             await asyncio.to_thread(open_config_directory)
         elif action == "clear_diagnostics":
             # 不接收路径参数，也不清空连续诊断历史、CSV 或退出日志。
-            extra["diagnostics"] = await asyncio.to_thread(service.journal.clear)
+            scope = args.get("scope", "bus" if hasattr(manager,"runtime") else "all")
+            if scope not in ("bus","all"):
+                raise ValueError("清理范围无效")
+            affected = args.get("bus_id") if scope=="bus" else None
+            extra["diagnostics"] = await asyncio.to_thread(service.journal.clear, affected)
             for runtime in getattr(manager,"runtimes",{"current":service}).values():
-                runtime.fault_clips.clear()
+                if not affected or runtime is service:
+                    runtime.fault_clips.clear()
         elif action == "maintenance_read":
             if args.get("target") not in ("parameter","diagnostic"):
                 raise ValueError("请选择参数或诊断维护读取")
@@ -1420,11 +1417,17 @@ async def execute_command(command:Command,request:Request,*,revoked=()):
 @app.get("/api/recording")
 async def recording(request:Request):
     runtime = request.app.state.service.runtime(request.query_params.get("bus_id"))
-    runtime.recording_status()
-    path = runtime.last_recording
-    if not path or not path.is_file():
-        raise HTTPException(404,"尚无已完成的记录")
-    return FileResponse(path,filename=path.name,media_type="text/csv")
+    fmt = request.query_params.get("format", "csv")
+    try:
+        path = runtime.recorded_file(request.query_params.get("recording_id"), fmt)
+    except KeyError as exc:
+        raise HTTPException(404, exc.args[0]) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if not path.is_file():
+        raise HTTPException(404, "记录文件已移走")
+    return FileResponse(path, filename=path.name, media_type="text/csv" if fmt=="csv" else "application/json",
+                        headers={"Cache-Control":"no-store"})
 
 def session_token(resume, known, clients, hiding):
     return resume if resume in known and (resume not in clients or resume in hiding) else secrets.token_urlsafe(24)
@@ -1446,7 +1449,9 @@ _page_live_fields = (*_page_minimal_fields, "bus_name", "app_version", "interfac
                      "wkc", "expected_wkc", "reason", "zero", "errors", "missed", "source_drops", "dropped",
                      "output_owners", "targets", "wave_tasks", "output_confirmation", "manual_lock",
                      "authorization_available", "operation", "recording", "recording_state", "export",
-                     "record_error", "record_stop_reason", "service_error", "journal_error")
+                     "record_error", "record_stop_reason", "recording_id", "recording_info", "record_tail",
+                     "previous_recording", "service_error", "journal_error", "protection_error",
+                     "manual_zero_channels", "zero_interlock_pending", "close_receipt", "output_permissions")
 _page_status_fields = (*_page_live_fields, "timing", "bridge", "buses")
 
 
