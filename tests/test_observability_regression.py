@@ -109,6 +109,43 @@ def gap_times(history, rows):
     return [r["time_ms"] - (history.offset + BASE_MS) for r in gaps]
 
 
+def test_packed_chart_preserves_every_timestamp_mask_and_real_zeros():
+    from viewer.diagnostics import FIELDS
+
+    optional = FIELDS[FIELDS.index("cycle_seq"):FIELDS.index("timeline_ns")]
+    history = History()
+    rows = []
+    for mask in range(1 << len(optional)):
+        data = {key: (0 if index % 2 else 2**53+1) if mask & (1 << index) else None
+                for index, key in enumerate(optional)}
+        if data["host_send_ns"] is not None:
+            data["host_send_ns"] = mask + 1
+        rows.append(dict(data, time_ns=mask+1))
+    history.add(rows)
+    unpacked = list(history._rows(tuple(history.chunks), 1, len(rows)))
+    assert len(unpacked) == len(rows) == 1024
+    for data, unpacked_row in zip(rows, unpacked):
+        actual = dict(zip(FIELDS, unpacked_row))
+        assert [actual[k] for k in optional] == [data[k] for k in optional]
+        assert actual["timeline_ns"] == data["time_ns"]
+
+
+def test_partial_tiles_can_be_repeated_without_hiding_new_rows_or_late_repairs(monkeypatch):
+    history = History()
+    history.add([cycle(i) for i in range(2001) if i != 1997])
+    first = chart(history, 55, 2080)
+    assert first[-1]["cycle_seq"] == 2001
+    with monkeypatch.context() as patch:
+        def no_reads(*args, **kwargs):
+            pytest.fail("相同视图不应重新解包首尾区间")
+        patch.setattr(history, "_rows", no_reads)
+        assert chart(history, 55, 2080) == first
+    history.add([cycle(i) for i in range(2001, 2031)])
+    assert chart(history, 55, 2080)[-1]["cycle_seq"] == 2031
+    history.add([cycle(1997)])
+    assert gap_times(history, chart(history, 55, 2080)) == []
+
+
 def test_frozen_and_scrolling_windows_keep_real_extrema_without_false_breaks():
     history = History()
     changes = {731: dict(interval_ms=8), 734: dict(interval_ms=.2),

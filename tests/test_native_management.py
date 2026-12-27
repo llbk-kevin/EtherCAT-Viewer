@@ -83,9 +83,17 @@ def test_pending_grant_cannot_change_the_saved_policy_or_look_like_readback_drif
                                        values=[0, raw_voltage(-.02)&0xffff], part=1, count=2)) == []
     current.update(event_seq=3, status_revision=2, zero_interlock_pending=True)
     assert view.adopt_status(current)["parameter_readback"]["values"][path]["action"] == "zero"
-    current.update(event_seq=4, status_revision=3, manual_zero_channels=[], zero_interlock_pending=False,
+    alert, = view.management_event(event(4, "parameter", "policy", path, 3, 0x8000, 5, 1,
+                                         status="error", count=2))
+    assert alert["message"] == "设备参数读取失败"
+    current.update(event_seq=5, status_revision=3, manual_zero_channels=[], zero_interlock_pending=False,
                    parameter_readback=proof(2_000_000_000, -.52))
     active = view.adopt_status(current)["parameter_readback"]
+    recovered, = view.take_buffered_alerts()
+    assert recovered["message"] == "设备参数读取已恢复"
+    assert recovered["details"]["occurred_ns"] == 2_000_000_000
+    assert recovered["details"]["cycle_seq"] is None
+    assert recovered["details"]["event_version"] == 1
     assert active["values"][path] == active["effective_policies"]["ao:AO1"] == configured
     assert locked["values"][path]["action"] == "zero"
     assert config["faults"]["policies"]["bus"]["ao:AO1"] == configured

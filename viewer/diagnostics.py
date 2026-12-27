@@ -1,6 +1,6 @@
 """有界诊断历史、事件与故障片段；磁盘写入不占用通信线程。"""
 from collections import deque, OrderedDict
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 import csv
 from datetime import datetime
 from dataclasses import dataclass
@@ -24,6 +24,11 @@ FIELDS = ("time_ms", "interval_ms", "roundtrip_ms", "period_ms", "wkc", "expecte
           "missed_slots", "timeline_ns")
 # 运行/总线/连接代次在每批只存一份；整数序号和纳秒从不经过 double。
 _CYCLE = Struct("<Q5dH10Q")
+_STAMP = Struct("<Q")
+# 10 位存在标志对应 cycle_seq 至 missed_slots。真零与缺值必须分开。
+_OPTIONAL = FIELDS.index("cycle_seq")
+_MISSING_FIELDS = tuple(tuple(_OPTIONAL+i for i in range(10) if not mask & (1 << i))
+                        for mask in range(1 << 10))
 _WINDOW_NS = 5_000_000_000
 _SLOT = FIELDS.index("scheduled_seq")
 _MISSED = FIELDS.index("missed_slots")
@@ -237,12 +242,27 @@ class History:
 
     def _rows(self, chunks, start_ns, end_ns, stream=None):
         def unpack(chunk):
-            _, _, key, session, data = chunk
-            for stamp, *values in _CYCLE.iter_unpack(data):
-                if start_ns <= stamp <= end_ns:
-                    timestamps = (v if values[5] & (1 << i) else None for i,v in enumerate(values[6:]))
-                    yield [self.offset + stamp/1e6, *(None if math.isnan(v) else v for v in values[:5]),
-                           session, *key, *timestamps, stamp]
+            first, last, key, session, data = chunk
+            if first < start_ns or last > end_ns:
+                # 一个较长批次可能跨越很多显示区间。只解码当前区间内的完整记录。
+                offsets = range(0, len(data), _CYCLE.size)
+                def timestamp(offset):
+                    return _STAMP.unpack_from(data, offset)[0]
+                lo = bisect_left(offsets, start_ns, key=timestamp)
+                hi = bisect_right(offsets, end_ns, lo=lo, key=timestamp)
+                data = memoryview(data)[lo*_CYCLE.size:hi*_CYCLE.size]
+            for packed in _CYCLE.iter_unpack(data):
+                stamp = packed[0]
+                row = [self.offset + stamp/1e6, *packed[1:6], session, *key, *packed[7:], stamp]
+                for i in (1, 2, 3, 4, 5):
+                    if math.isnan(row[i]):
+                        row[i] = None
+                for i in _MISSING_FIELDS[packed[6]]:
+                    row[i] = None
+                yield row
+
+        def ordered(groups):
+            return groups[0] if len(groups) == 1 else merge(*groups, key=lambda row:row[-1])
         # 绝大部分批次首尾相接；只对实际重叠乱序的批次做归并。
         overlaps = []
         last = -1
@@ -250,11 +270,11 @@ class History:
                          and (stream is None or c[2] == stream)), key=lambda c:c[0])
         for chunk in chunks:
             if overlaps and chunk[0] > last:
-                yield from merge(*overlaps, key=lambda row:row[-1])
+                yield from ordered(overlaps)
                 overlaps.clear()
             overlaps.append(unpack(chunk))
             last = max(last, chunk[1])
-        yield from merge(*overlaps, key=lambda row:row[-1])
+        yield from ordered(overlaps)
 
     def _window(self, start_ns, *, chart=False):
         # 锁内只固定已发布批次的引用；过滤、解包和文件导出都在锁外。
@@ -275,7 +295,7 @@ class History:
         """按固定时间格复用已封闭区间。乱序补报、故障锚点或淘汰会使对应结果失效。"""
         newest, revision, evicted, anchor_revision = version
         width = max(1, round((end-start)*1e6 / max(1, min(20000, max(32,limit))//8)))
-        tile = max(10_000_000, width*8)
+        tile = max(10_000_000, width*4)
         if upper-lower < tile*3 or not chunks:
             rows = (r for r in self._rows(chunks,lower,upper) if start<=r[0]<=end)
             return _decimate(_chart_rows(rows),start,end,limit,anchors)
@@ -290,26 +310,26 @@ class History:
         result = []
         for point, group in sorted(sections.items()):
             a, b = point*tile, (point+1)*tile-1
-            reusable = (a>lower and b<upper and a>evicted and b<newest and
-                        self.offset+a/1e6>=start and self.offset+b/1e6<=end)
             key = (a, tile, revision, anchor_revision)
-            cached = None
-            if reusable:
-                with self._tile_lock:
-                    cached = self._tiles.get(key)
-                    if cached is not None:
-                        self._tiles.move_to_end(key)
+            if not (a>lower and b<upper and a>evicted and b<newest and
+                    self.offset+a/1e6>=start and self.offset+b/1e6<=end):
+                # 相邻浮点边界可落在同一整数纳秒。部分区间必须区分原始起止值、
+                # 已淘汰端及本次快照的写入水位，不能把新到的样本挡在旧缓存之后。
+                key += (lower, upper, start, end, min(b,newest), evicted)
+            with self._tile_lock:
+                cached = self._tiles.get(key)
+                if cached is not None:
+                    self._tiles.move_to_end(key)
             if cached is None:
                 rows = (r for r in self._rows(group,max(a,lower),min(upper,b)) if start<=r[0]<=end)
-                selected = _decimate(_chart_rows(rows),self.offset+a/1e6,self.offset+(b+1)/1e6,64,anchors)
+                selected = _decimate(_chart_rows(rows),self.offset+a/1e6,self.offset+(b+1)/1e6,32,anchors)
                 cached = tuple(map(tuple,selected))
-                if reusable:
-                    with self._tile_lock:
-                        if key not in self._tiles:
-                            self._tiles[key] = cached
-                            self._cached_rows += len(cached)
-                        while self._cached_rows > 32000 or len(self._tiles)>1200:
-                            self._cached_rows -= len(self._tiles.popitem(last=False)[1])
+                with self._tile_lock:
+                    if key not in self._tiles:
+                        self._tiles[key] = cached
+                        self._cached_rows += len(cached)
+                    while self._cached_rows > 32000 or len(self._tiles)>1200:
+                        self._cached_rows -= len(self._tiles.popitem(last=False)[1])
             if result and cached:
                 boundary = list(_chart_rows((result[-1], list(cached[0]))))
                 if len(boundary)==3:

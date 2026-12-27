@@ -6,7 +6,7 @@ from threading import RLock
 
 from ..calibration import engineering_value
 from ..configuration import expected_parameter, get_value
-from ..contracts import ContractError
+from ..contracts import ContractError, EVENT_VERSION
 from ..contracts.state import status_order
 from ..pdo import FLAGS
 from ..topology import confirm, from_descriptors
@@ -290,7 +290,9 @@ class NativeServiceView:
                     raise ContractError("invalid_substitute_reads")
                 for row in entry.management.apply_substitute_reads(reads):
                     if row["path"] in entry.readback_failures or row["path"] in entry.parameter_drift:
-                        event = dict(status, name="management", occurred_ns=row["time_ns"])
+                        # 回读发生在普通交换之间，不能把快照周期冒充发生周期。
+                        event = dict(zip(_IDENTITY, scope), name="management", event_version=EVENT_VERSION,
+                                     event_seq=status.get("event_seq"), cycle_seq=None, occurred_ns=row["time_ns"])
                         for alert in self._parameter_events(entry, event, row):
                             if len(self.buffered_alerts) == self.buffered_alerts.maxlen:
                                 entry.management_drops += 1
