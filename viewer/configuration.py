@@ -13,9 +13,9 @@ class SettingError(ValueError):
 
 def get_value(data, path):
     value = data
-    for key in path:
+    for depth, key in enumerate(path):
         if isinstance(value, list):
-            if key in ("0", "1") and int(key) < len(value):
+            if path[:depth] != ["bridge", "cards"] and key in ("0", "1") and int(key) < len(value):
                 value = value[int(key)]
             else:
                 value = next((row for row in value if isinstance(row, dict) and row.get("id") == key), None)
@@ -28,9 +28,9 @@ def get_value(data, path):
 
 def put_value(data, path, value):
     target = data
-    for key in path[:-1]:
+    for depth, key in enumerate(path[:-1]):
         if isinstance(target, list):
-            if key in ("0", "1"):
+            if path[:depth] != ["bridge", "cards"] and key in ("0", "1"):
                 target = target[int(key)]
             else:
                 target = next(row for row in target if row["id"] == key)

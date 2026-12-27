@@ -13,6 +13,13 @@ def channel_name(data):
     return str(data.get("name", ""))[:100]
 
 
+def _enabled(options, label):
+    enabled = options.get("enabled", False)
+    if type(enabled) is not bool:
+        raise ValueError(f"{label}开关必须为 JSON 布尔值 true 或 false")
+    return enabled
+
+
 def validate_profile(data):
     if not isinstance(data, dict):
         raise ValueError("通道配置必须是对象")
@@ -27,7 +34,7 @@ def validate_profile(data):
     offset = finite(calibration.get("offset", 0), "校准偏移")
     if not 0.000001 <= gain <= 1000000:
         raise ValueError("校准增益必须为 0.000001–1000000 的正数")
-    result["calibration"] = dict(enabled=bool(calibration.get("enabled", False)), gain=gain, offset=offset)
+    result["calibration"] = dict(enabled=_enabled(calibration, "电气校准"), gain=gain, offset=offset)
     engineering = data.get("engineering", {})
     if not isinstance(engineering, dict):
         raise ValueError("物理量映射参数必须是对象")
@@ -35,7 +42,7 @@ def validate_profile(data):
               (("voltage1", 0), ("value1", 0), ("voltage2", 10), ("value2", 100))}
     if values["voltage1"] == values["voltage2"] or values["value1"] == values["value2"]:
         raise ValueError("两点映射的电压和物理量都不能相同")
-    result["engineering"] = dict(enabled=bool(engineering.get("enabled", False)),
+    result["engineering"] = dict(enabled=_enabled(engineering, "物理量映射"),
                                   unit=str(engineering.get("unit", ""))[:30], **values)
     result["measurements"] = data.get("measurements", [])
     if not isinstance(result["measurements"], list) or len(result["measurements"]) > 100:

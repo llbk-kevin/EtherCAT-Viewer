@@ -29,7 +29,7 @@ def integer(value, low, high, label):
     return value
 
 
-def validate_config(data, channels, fingerprint, addresses, bus_id=None):
+def validate_config(data, channels, fingerprint, addresses, bus_id=None, *, check_hosts=None):
     if not isinstance(data, dict) or data.get("version") != 1:
         raise ValueError("虚拟卡配置格式无效")
     cards = data.get("cards")
@@ -58,6 +58,8 @@ def validate_config(data, channels, fingerprint, addresses, bus_id=None):
         ident = card.get("id")
         if not isinstance(ident, str) or not ident or len(ident) > 64 or ident in ids:
             raise ValueError("虚拟卡 ID 无效或重复")
+        if ident in {"web", "locked", "__proto__", "constructor", "prototype"}:
+            raise ValueError(f"虚拟卡 ID {ident} 与系统保留名称冲突，请重命名该 ID")
         ids.add(ident)
         if card.get("profile") not in ("legacy", "extended"):
             raise ValueError("协议类型无效")
@@ -80,7 +82,8 @@ def validate_config(data, channels, fingerprint, addresses, bus_id=None):
         card["enabled"] = card.get("enabled", True)
         card["name"] = str(card.get("name", ident))[:100]
         host = str(ipaddress.IPv4Address(card.get("host")))
-        if host == "0.0.0.0" or host not in addresses:
+        check_host = card["enabled"] and (check_hosts is None or ident in check_hosts)
+        if host == "0.0.0.0" or check_host and host not in addresses:
             raise ValueError("监听地址必须是当前本机 IPv4 地址")
         card["host"] = host
         port = integer(card.get("port"), 1024, 65535, "端口")
@@ -96,7 +99,9 @@ def validate_config(data, channels, fingerprint, addresses, bus_id=None):
         card["allow"] = [str(ipaddress.IPv4Network(v, strict=False)) for v in allow]
         if any(not isinstance(card.get(kind),list) for kind in ("ai","ao")):
             raise ValueError("通道映射列表无效")
-        permissions = card.get("ao_writable", [True]*len(card["ao"]))
+        if card["ao"] and "ao_writable" not in card:
+            raise ValueError(f"虚拟卡 {ident} 缺少 ao_writable，请逐路明确读写权限")
+        permissions = card.get("ao_writable", [])
         if not isinstance(permissions, list) or len(permissions) != len(card.get("ao", [])) or any(type(v) is not bool for v in permissions):
             raise ValueError("AO 读写权限数量或类型无效")
         card["ao_writable"] = permissions

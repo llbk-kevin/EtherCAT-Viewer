@@ -75,6 +75,9 @@ class Bridge:
         self.event_callback = None
         self.fault_callback = None
         self.fault_pending = False
+        self.start_lock = asyncio.Lock()
+        self.unconfirmed_cards = set()
+        self.pending_period = None
 
     def log(self, message):
         self.events.append(dict(time=time.time(), bus_id=self.bus_id, message=message))
@@ -95,10 +98,14 @@ class Bridge:
         return preset(status["channels"], status["fingerprint"], profile, self.bus_id)
 
     def writable(self, config):
-        permissions = config.get("ao_writable", [True]*len(config["ao"]))
+        permissions = config.get("ao_writable", [False]*len(config["ao"]))
         return [self.index("ao", x) for x, allowed in zip(config["ao"], permissions) if x is not None and allowed]
 
     async def start(self, status, card_id=None):
+        async with self.start_lock:
+            await self._start(status, card_id)
+
+    async def _start(self, status, card_id):
         if self.stop_pending or self.stopping:
             raise ValueError("请先完成待确认的停止操作")
         if self.suspended:
@@ -108,23 +115,41 @@ class Bridge:
         if status.get("bus_id", self.bus_id) != self.bus_id:
             raise ValueError("虚拟卡运行状态所属总线不匹配")
         self.channels = status["channels"]
+        generation = self.authorization_generation
+        candidates = {c["id"] for c in self.config["cards"] if c["id"] not in self.cards and
+                      (card_id is None or c["id"] == card_id)}
+        if candidates & self.unconfirmed_cards:
+            raise ValueError("本卡登记结果未知，请先停止全部虚拟卡以核对占用")
         config = validate_config(self.config, self.channels, status["fingerprint"],
-                                 await asyncio.to_thread(local_addresses), self.bus_id)
+                                 await asyncio.to_thread(local_addresses), self.bus_id, check_hosts=candidates)
         self.replace_config(config)
         selected = [c for c in config["cards"] if c["enabled"] and c["id"] not in self.cards and (card_id is None or c["id"] == card_id)]
         if not selected:
             raise ValueError("没有尚未监听的启用虚拟卡")
-        pending = []
+        pending, registered = [], []
+        previous = self.active
+        def check_start():
+            if generation != self.authorization_generation or self.stopping or self.stop_pending:
+                raise ValueError("监听请求已被停止或故障保护撤销")
         try:
             for c in selected:
                 server = await asyncio.start_server(lambda r,w,ident=c["id"]: self.accept(ident,r,w),
                                                    c["host"],c["port"],start_serving=False,limit=p.MAX_PAYLOAD+32,reuse_address=False)
                 pending.append((c,server))
+            check_start()
             if not self.active:
                 await self.request("bridge_setup", {"cards": [dict(id=c["id"],outputs=self.writable(c)) for c in selected]})
+                registered.extend(c["id"] for c in selected)
             else:
                 for c in selected:
+                    check_start()
                     await self.request("bridge_add", {"definition": dict(id=c["id"],outputs=self.writable(c))})
+                    registered.append(c["id"])
+            # No accept callback can acquire a half-committed card.
+            for _,server in pending:
+                check_start()
+                await server.start_serving()
+            check_start()
             self.active, self.stopping, self.suspended = True,False,False
             self.seen_tcp = False
             if self._adopt_source_status(dict(status)):
@@ -133,13 +158,32 @@ class Bridge:
                 self.cards[c["id"]] = Card(c)
                 self.server_cards[c["id"]] = server
                 self.servers.append(server)
-                await server.start_serving()
             self.last_error = ""
             self.log(f"开始监听 {len(pending)} 张虚拟卡；可写通道等待授权")
-        except Exception:
-            for _c,server in pending:
+        except (Exception, asyncio.CancelledError) as failure:
+            for c,server in pending:
                 server.close()
+                self.cards.pop(c["id"], None)
+                self.server_cards.pop(c["id"], None)
+                if server in self.servers:
+                    self.servers.remove(server)
+            for _,server in pending:
                 await server.wait_closed()
+            if generation == self.authorization_generation:
+                self.active = previous
+                uncertain = isinstance(failure, asyncio.CancelledError) or getattr(failure, "status_code", 0) == 504
+                try:
+                    if previous:
+                        for ident in reversed(registered):
+                            await self.request("bridge_remove", {"card":ident})
+                    elif registered:
+                        await self.request("bridge_stop", {})
+                except Exception as cleanup:
+                    uncertain = True
+                    self.log(f"撤销增量登记失败：{cleanup}")
+                if uncertain:
+                    self.unconfirmed_cards.update(c["id"] for c,_ in pending)
+                    self.last_error = "登记结果无法确认，请先停止全部虚拟卡以核对占用"
             raise
 
     async def resume(self, status):
@@ -246,7 +290,22 @@ class Bridge:
     def authorization_available(self):
         return self.authorization_guard is None or self.authorization_guard()
 
+    def check_period(self, period_ms):
+        limit = 1000 / period_ms
+        rejected = []
+        for card in self.cards.values():
+            for session in card.sessions:
+                sampler = session.sampler
+                rate = max(session.typed_rate or 0, sampler.rate if sampler and sampler.policy=="native" else 0)
+                if rate > limit * (1+1e-9):
+                    rejected.append(f"{card.config['name']} 请求 {rate:g} Hz")
+        if rejected:
+            raise ValueError("、".join(rejected)+f"，新周期最多 {limit:g} Hz。请先停止相应真实采集")
+        self.pending_period = period_ms
+
     def require_authorization(self):
+        if self.stop_pending:
+            raise ValueError("虚拟卡停止或回滚尚未确认，请先核对占用")
         if self.suspended:
             raise ValueError("总线恢复期间无法建立新的 TCP 授权")
         if not self.authorization_available():
@@ -291,10 +350,11 @@ class Bridge:
                 receipts = []
                 # Global zero and service shutdown already have an independent native
                 # protection path. Their caller records the actual zero/close receipt.
-                if cards and not (emergency or shutdown):
+                if (cards or self.unconfirmed_cards) and not (emergency or shutdown):
                     result = await self.request("bridge_stop", {})
                     receipts = [self.stop_receipt(card,result) for card in cards]
                 self.cards.clear()
+                self.unconfirmed_cards.clear()
                 self.suspended = self.stop_pending = False
                 self.last_error = ""
                 if cards:
@@ -461,6 +521,7 @@ class Bridge:
                       interval_ms=self.latest_sample.get("interval_ms") if fresh else None,
                       roundtrip_ms=self.latest_sample.get("roundtrip_ms") if fresh else None)
         return dict(bus_id=self.bus_id, active=self.active, suspended=self.suspended, stop_pending=self.stop_pending,
+                    unconfirmed_cards=sorted(self.unconfirmed_cards),
                     last_error=self.last_error, cards=result, source=source,
                     native_hz=self.native_hz if fresh else None, events=list(self.events), config=self.config,
                     source_batch_ms=SOURCE_BATCH_MS, timestamp_source="host_pdo_exchange")
@@ -552,6 +613,9 @@ class Session:
             if not self.card.authorized and self.card.ever_authorized and self.card.config.get("auto_reauthorize", True):
                 await self.bridge.authorize(self.card.config["id"])
                 self.bridge.require_authorization()
+            # Tokens and tables belong to a grant, not the lifetime of its socket.
+            self.token = uuid.uuid4().hex
+            self.reset_outputs()
             await self.request("bridge_claim")
         if (self.failed or self.closing or not self.bridge.active
                 or generation != self.bridge.authorization_generation
@@ -561,6 +625,13 @@ class Session:
         self.owner = True
         self.output_owner = writable
         self.owner_generation = generation
+
+    def reset_outputs(self):
+        self.tables.clear()
+        self.wave_info.clear()
+        self.last_output.clear()
+        self.wave_divider = 65000
+        self.table_rate = 2000
 
     def enqueue(self, data, kind="reply"):
         if self.closing:
@@ -719,6 +790,10 @@ class Session:
             if self.subscribed:
                 self.enqueue(p.extended_json(p.EVENT, self.bridge.status()))
 
+    def target_rate(self):
+        return 1000 / max(self.bridge.source_status.get("period_ms", 10),
+                          getattr(self.bridge,"pending_period",None) or 0)
+
     def start_stream(self, virtual_channels, rate, frame_limit=0, differential=False):
         if getattr(self.bridge, "suspended", False):
             raise ValueError("总线恢复后才能开始新的采集")
@@ -740,7 +815,7 @@ class Session:
         if not mappings:
             raise ValueError("至少选择一个输入通道")
         sampler = Sampler(mappings, rate, self.card.config["sampling"], 5 if self.range == 1 else 10,
-                          1000/self.bridge.source_status.get("period_ms", 10))
+                          self.target_rate())
         self.stop_stream(stop_typed=False)
         self.sampler = sampler
         self.stream_started_ns = time.perf_counter_ns()
@@ -818,7 +893,12 @@ class Session:
                             self.stop_stream(discard=False, stop_typed=False)
                             break
                 else:
-                    meta["channel_profiles"] = {ident:self.bridge.source_status.get("channel_profiles",{}).get(ident,{}) for ident in self.card.config["ai"] if ident}
+                    profiles = self.bridge.source_status.get("channel_profiles", {})
+                    meta["channel_profiles"] = {
+                        ident: {k: v for k,v in profiles.get(ident, {}).items()
+                                if k in ("name", "calibration", "engineering")}
+                        for ch in self.stream_channels if (ident := self.card.config["ai"][ch])
+                    }
                     meta.update(bus_id=self.bridge.bus_id,
                                 sample_count=count, channel_count=len(self.stream_channels),
                                 channels=self.stream_channels, encoding="i16le", sequence=self.sent_frames+1,
@@ -857,7 +937,7 @@ class Session:
                 any(not isinstance(ident, str) for ident in channels) or
                 len(set(channels)) != len(channels) or not set(channels) <= allowed & available):
             raise ValueError("类型化采集通道必须属于本卡已映射的本总线通道")
-        target_rate = 1000/self.bridge.source_status.get("period_ms", 10)
+        target_rate = self.target_rate()
         rate = target_rate if rate is None else rate
         if type(rate) not in (int, float) or not math.isfinite(rate) or not 0 < rate <= target_rate:
             raise ValueError(f"类型化采集速率必须大于 0 且不超过当前 PDO 目标更新率 {target_rate:g} Hz")
@@ -966,7 +1046,7 @@ class Session:
         for channel in channels:
             if type(channel) is not int or not 1 <= channel <= len(self.card.config["ao"]):
                 raise ValueError("虚拟 AO 编号无效，输出从 1 开始")
-            if not self.card.config.get("ao_writable", [True]*len(self.card.config["ao"]))[channel-1]:
+            if not self.card.config.get("ao_writable", [False]*len(self.card.config["ao"]))[channel-1]:
                 raise ValueError("该虚拟 AO 为只读映射，不能写入")
             ident = self.card.config["ao"][channel-1]
             if ident is None:
@@ -1127,6 +1207,7 @@ class Session:
                     self.owner = self.output_owner = False
                     self.card.controller = None
                     self.card.authorized = False
+                    self.reset_outputs()
                 self.stop_stream()
             elif opcode == p.START:
                 self.range = args.get("range", 2)

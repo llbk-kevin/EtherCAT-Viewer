@@ -799,7 +799,9 @@ def test_connect_operation_uses_native_state_and_scan_evidence(monkeypatch,conne
         service.operation_task=None
         service.bridge=SimpleNamespace(active=False)
         service.status.update(connection="DISCONNECTED")
-        config={"revision":3,"hardware":{"interface":"adapter"}}
+        service.stopping=False
+        config={"revision":3,"hardware":{"interface":"adapter"},
+                "startup":{"auto_connect":True},"faults":{"auto_reconnect":True}}
         service.settings=SimpleNamespace(data=config,save=lambda value,revision:value)
         service.spawn_task=lambda aw,name:asyncio.create_task(aw,name=name)
         monkeypatch.setattr("viewer.server.check_adapter",lambda _:None)

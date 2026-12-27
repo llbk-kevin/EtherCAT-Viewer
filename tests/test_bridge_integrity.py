@@ -172,7 +172,7 @@ def test_source_profile_cache_preserves_adc_frames_and_refreshes_live(tmp_path, 
         header_len = struct.unpack_from("<I",payload)[0]
         meta = json.loads(payload[4:4 + header_len])
         plain_profiles = service.settings.data["channels"]
-        expected = {ident:plain_profiles[ident] for ident in session.card.config["ai"] if ident}
+        expected = {"ai1": {key: plain_profiles["ai1"][key] for key in ("name","calibration","engineering")}}
         assert meta["channel_profiles"] == expected and meta["engineering"] == [1.0]
         assert frame == protocol.data_frame(dict(meta,channel_profiles=expected),payload[4 + header_len:])
 

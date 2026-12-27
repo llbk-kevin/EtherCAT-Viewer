@@ -1,6 +1,7 @@
 """多个独立 EtherCAT 主站的生命周期、会话与显式命令路由。"""
 import asyncio
 from copy import deepcopy
+from fastapi import HTTPException
 import secrets
 import time
 
@@ -14,6 +15,31 @@ from .adapters import check_adapter
 from .system import set_login
 from .console import console_message, log_stop
 from .requests import RequestLedger, check_write, owned_zero, update_worker_status
+
+
+def reconcile_cards(candidate, current, reviewed):
+    """Keep stable mappings; an absent physical output must never follow an ordinal."""
+    bridge, top = candidate["bridge"], candidate["topology"]
+    if bridge["fingerprint"] == top["fingerprint"]:
+        return
+    if bridge["cards"] and reviewed is not True:
+        raise ValueError("拓扑已变化，请先核对虚拟卡映射和受影响的输出")
+    known = {kind: {c["id"] for c in group} for kind,group in top["channels"].items()}
+    for card in bridge["cards"]:
+        affected = False
+        for side in ("ai","ao"):
+            for index, ident in enumerate(card[side]):
+                if ident is not None and ident not in known[side]:
+                    affected = True
+                    card[side][index] = None
+                    if side == "ao":
+                        card["ao_writable"][index] = False
+        retained = [ident for ident in card["typed"] if ident in known["typed"]]
+        if affected or retained != card["typed"]:
+            card.update(typed=retained,enabled=False,authorize_on_boot=False,start_on_boot=False)
+            if not retained and not card["ai"]:
+                card["ai"] = [None]
+    bridge["fingerprint"] = top["fingerprint"]
 
 
 class BusJournal:
@@ -84,6 +110,9 @@ class BusManager:
                 for ident,runtime in self.runtimes.items()]
 
     def claim(self, token):
+        old = self.controller
+        if old is not None and old != token and hasattr(self, "http_requests"):
+            self.http_requests.end_authority(old)
         self.controller = token
         for runtime in self.runtimes.values():
             runtime.controller = token
@@ -96,6 +125,8 @@ class BusManager:
         return self.runtime().recent
 
     async def presence(self, present):
+        if (self.controller is not None) != present:
+            return
         await asyncio.gather(*(r.presence(present) for r in self.runtimes.values()))
 
     def detach(self, token, queue=None):
@@ -105,7 +136,6 @@ class BusManager:
         self.viewer_drops.pop(token,None)
         if self.controller == token:
             self.claim(None)
-        if not self.clients:
             self.runtime().spawn_task(self.presence(False),"web-presence")
 
     def check_interface(self, bus_id, interface):
@@ -118,16 +148,19 @@ class BusManager:
         if intent:
             intent.check(self.runtime(intent.scope[1]))
 
-    async def manage_command(self, action, args, token):
+    async def manage_command(self, action, args, token, *, revoked=()):
         if action == "zero":
             # 先同时撤销全部租约，之后独立等待每条总线的回执。
             for runtime in self.runtimes.values():
-                owned_zero(runtime)
+                if id(runtime) not in revoked:
+                    owned_zero(runtime)
             async def zero(ident,runtime):
                 try:
                     await runtime.bridge.stop("全部总线清零并锁定",emergency=True)
                     answer = await runtime.bridge_request("zero",{})
                     update_worker_status(runtime,answer)
+                    if ((answer or {}).get("safety_receipt") or {}).get("state") == "acknowledged":
+                        runtime.protection_error = ""
                     return dict(bus_id=ident,ok=True,zero=(answer or {}).get("zero"))
                 except Exception as exc:
                     return dict(bus_id=ident,ok=False,error=str(exc),zero="输出状态无法确认")
@@ -195,6 +228,7 @@ class BusManager:
                     # 扫描只拥有拓扑/接口，不能覆盖扫描期间新保存的卡、启动项或参数。
                     candidate = deepcopy(current)
                     candidate["topology"] = confirm(discovered)
+                    reconcile_cards(candidate, current, args.get("review_mappings"))
                     candidate["hardware"]["interface"] = runtime.status["interface"]
                     valid_channels = {row["id"] for rows in candidate["topology"]["channels"].values() for row in rows}
                     valid_modules = {row["id"] for row in candidate["topology"]["modules"]}
@@ -208,9 +242,47 @@ class BusManager:
                     check_write(runtime)
                     result.pop("bus_config",None)
                     saved = await asyncio.to_thread(runtime.settings.save,candidate,current["revision"])
+                    runtime.set_bridge_configuration(saved["bridge"])
                     update_worker_status(runtime,result)
                     return dict(config=saved)
         raise ValueError("未知总线操作")
+
+    async def stop_for_import(self):
+        previous = {i:deepcopy(getattr(r,"status",{})) for i,r in self.runtimes.items()}
+        result = await self.manage_command("zero",{},self.controller)
+        zeros = {row["bus_id"]:row for row in (result or {}).get("bus_results",[])}
+        check_write()
+        closed = await asyncio.gather(*(r.bridge_request("disconnect",{}) for r in self.runtimes.values()),
+                                      return_exceptions=True)
+        evidence = []
+        for (ident, runtime), reply in zip(self.runtimes.items(), closed):
+            old, zero = previous[ident], zeros.get(ident,{})
+            name = old.get("bus_name") or (runtime.settings.data["name"] if hasattr(runtime,"settings") else ident)
+            latest = old.get("safety_receipt") or {}
+            prior_zero = latest.get("kind") == "close_zero" and latest.get("state") == "acknowledged"
+            operated = (old.get("connection") in ("OP","STALE") or bool(getattr(runtime,"unconfirmed_close",False))
+                        or (bool(old.get("session")) and not prior_zero))
+            clean = not isinstance(reply, BaseException)
+            closing = (reply.get("safety_receipt") or {}) if isinstance(reply,dict) else {}
+            if clean and reply:
+                update_worker_status(runtime,reply)
+            ack = closing.get("kind") == "close_zero" and closing.get("state") == "acknowledged"
+            ok = clean and (not operated or ack)
+            runtime.unconfirmed_close = not ok
+            row = dict(bus_id=ident,bus_name=name,ok=ok,zero=zero,disconnected=clean,
+                       close_receipt=closing,previous_session=old.get("session"),
+                       result="已确认零目标" if ack or prior_zero else "此前未运行" if ok else "输出状态无法确认")
+            if not clean:
+                row["error"] = str(reply) or type(reply).__name__
+            evidence.append(row)
+            if hasattr(runtime,"journal"):
+                runtime.journal.log("control","导入前断开核对 · "+row["result"],
+                                    "info" if ok else "error",import_stop=row)
+        self.last_import_stop = evidence
+        failed = [r["bus_name"] for r in evidence if not r["ok"]]
+        if failed:
+            raise HTTPException(409,dict(message="、".join(failed)+" 零输出或断开无法确认，已保留原配置。请核对实机并重新确认清零",
+                                         bus_results=evidence))
 
     async def import_configuration(self, document, revision):
         checked = validate(document)
@@ -220,16 +292,16 @@ class BusManager:
             self.check_write_runtime()
             if revision != self.settings.data["revision"]:
                 raise ValueError("配置已更新，请重新读取")
-            await self.manage_command("zero",{},self.controller)
+            await self.stop_for_import()
             check_write()
-            await asyncio.gather(*(r.bridge_request("disconnect",{}) for r in self.runtimes.values()))
             before = deepcopy(self.settings.data)
             await asyncio.gather(*(self.close_runtime(i) for i in self.runtimes))
             try:
                 check_write()
                 if checked["startup"]["login"] != before["startup"]["login"]:
                     await asyncio.to_thread(set_login,checked["startup"]["login"])
-                await asyncio.to_thread(self.settings.save,checked,revision)
+                save = self.settings.replace_invalid if self.settings.error else self.settings.save
+                await asyncio.to_thread(save,checked,revision)
             except Exception:
                 if checked["startup"]["login"] != before["startup"]["login"]:
                     await asyncio.to_thread(set_login,before["startup"]["login"])

@@ -25,6 +25,17 @@ _MAX_PENDING_RETIREMENTS = 16
 _PROTECTIVE = frozenset(("zero", "disconnect"))
 
 
+class _Inbox(Queue):
+    """Wake one pipe writer without letting device writes fill its protection queue."""
+    def __init__(self, capacity, wake):
+        super().__init__(capacity)
+        self._wake = wake
+
+    def _put(self, item):
+        super()._put(item)
+        self._wake.set()
+
+
 def _offer(queue, packet):
     try:
         queue.put_nowait(packet)
@@ -37,7 +48,9 @@ class NativeRuntime:
     def __init__(self, run_id, bus_config, *, shutdown_log=None, executable=None, atomic_library=None,
                  process_factory=subprocess.Popen, transport_factory=NativeTransport.open):
         self.run_id, self.bus_id = run_id, bus_config["id"]
-        self.commands, self.events, self.telemetry, self.source, self.results = (Queue(n) for n in (8, 64, 16, 64, 64))
+        self._wake = Event()
+        self.commands, self.protections = _Inbox(8, self._wake), _Inbox(32, self._wake)
+        self.events, self.telemetry, self.source, self.results = (Queue(n) for n in (64, 16, 64, 64))
         self.view = NativeServiceView(run_id, bus_config)
         self._shutdown_log = shutdown_log
         self._executable, self._atomic_library = executable, atomic_library
@@ -340,12 +353,24 @@ class NativeRuntime:
         raise ContractError("control_generation_not_current")
 
     def _write_loop(self):
+        normal = None
         while not self._io_stop.is_set() and not self._stop.is_set():
             self._mark("writer")
+            self._wake.clear()
+            if normal is None:
+                try:
+                    normal = self.commands.get_nowait()
+                except Empty:
+                    pass
             try:
-                request = self.commands.get(timeout=.01)
+                request = self.protections.get_nowait()
             except Empty:
-                continue
+                if normal is None:
+                    self._wake.wait(.01)
+                    continue
+                request, normal = normal, None
+            # Outrun writes become expired IDs in the native ledger. Never
+            # re-number them after revocation, even when the reader is slow.
             self._send(request)
 
     def _send(self, request):
