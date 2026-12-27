@@ -47,6 +47,13 @@ function accessibleName(c: Channel) {
     ? channelOrigin(c, busName.value) : label
 }
 const plots = shallowRef<Record<string, PlotData>>({})
+const pairs = reactive<Record<string,{output:string;input:string}>>({})
+const pair = computed(() => pairs[JSON.stringify([store.selectedBusId,store.state.fingerprint])] ||= {output:'',input:''})
+const comparison = computed(() => {
+  const out = allChannels.value.find(c=>c.kind==='ao' && c.id===pair.value.output)
+  const input = allChannels.value.find(c=>c.kind==='ai' && c.id===pair.value.input)
+  return out && input ? {out,input} : null
+})
 const windows = reactive<Record<string, { from: number; to: number; width: number; follow: boolean }>>({})
 const view = computed(() => windows[store.selectedBusId] ||= { from: 0, to: 30, width: 30, follow: true })
 const range = computed<[number, number]>(() => [view.value.from, view.value.to])
@@ -157,7 +164,11 @@ function update() {
   else if (view.value.from < (first.time_ns - origin.ns) / 1e9) { view.value.from = (first.time_ns - origin.ns) / 1e9; view.value.to = view.value.from + view.value.width }
   const rows = buffer.window?.(origin.ns + view.value.from*1e9, origin.ns + view.value.to*1e9) ?? buffer.rows()
   const next: Record<string, PlotData> = {}
-  for (const c of channels.value) next[c.id] = downsample(rows, origin.ns, view.value.from, view.value.to, 600, row => { const value = sampleValue(row, c); return value?.valid === true && Number.isFinite(value.value) ? value.value : null })
+  const visible = comparison.value ? [...channels.value,comparison.value.out,comparison.value.input] : channels.value
+  for (const c of visible) if (!next[c.id]) next[c.id] = downsample(rows, origin.ns, view.value.from, view.value.to, 600, row => {
+    const value = sampleValue(row, c)
+    return value?.valid === true && Number.isFinite(value.value) ? value.value : null
+  })
   plots.value = next
 }
 function select(from: number, to: number) { const width = Math.max(.05, Math.min(120, to - from)); Object.assign(view.value, { from: Math.max(0, from), to: Math.max(0, from) + width, width, follow: false }); update() }
@@ -177,7 +188,7 @@ watch(() => [store.state, store.selectedBusId], () => {
     }
   }
 })
-watch(() => [store.sampleVersion, props.active, filter.value, store.selectedBusId], update)
+watch(() => [store.sampleVersion, props.active, filter.value, store.selectedBusId,pair.value.output,pair.value.input], update)
 onMounted(() => document.addEventListener('visibilitychange', update))
 onBeforeUnmount(() => document.removeEventListener('visibilitychange', update))
 </script>
@@ -199,6 +210,27 @@ onBeforeUnmount(() => document.removeEventListener('visibilitychange', update))
     <p class="muted">AO 曲线展示获通信回执的目标值。端子电压请对照 AI 或万用表。<HelpTip text="滚轮按指针缩放，拖拽框选时间段，双击恢复跟随。查看历史期间仍缓存采样。失效、漏期或连接换代处留空。" /></p>
     <p v-if="staleFilter" class="warning">此前选择的模块已移除，批量授权已暂停。请重新选择模块。</p>
     <div v-else-if="!channels.length" class="empty-state">等待发现真实模块通道</div>
+    <details v-if="catalog.ao.length && catalog.ai.length" class="panel feedback">
+      <summary>手动对照 AO 目标与 AI 回读</summary>
+      <p>按实际接线指定两路，沿用上方时间窗。仅叠加观察，不会改变通道授权或发送信号。</p>
+      <div class="feedback-selectors">
+        <label>AO 目标 · {{comparison ? reading(comparison.out) : '—'}}
+          <select v-model="pair.output" aria-label="对照输出">
+            <option value="">选择输出端子</option>
+            <option v-for="channel in catalog.ao" :key="channel.id" :value="channel.id">{{channelOrigin(channel)}}</option>
+          </select>
+        </label>
+        <label>AI 回读 · {{comparison ? reading(comparison.input) : '—'}}
+          <select v-model="pair.input" aria-label="对照采集">
+            <option value="">选择采集端子</option>
+            <option v-for="channel in catalog.ai" :key="channel.id" :value="channel.id">{{channelOrigin(channel)}}</option>
+          </select>
+        </label>
+        <button type="button" @click="pair.input=pair.output=''">移除对照</button>
+      </div>
+      <TimePlot v-if="comparison" :data="plots[comparison.out.id] || [[],[]]" :compare="plots[comparison.input.id]||[[],[]]"
+        :visible="active" unit="V" kind="voltage" :height="210" :step="true" :range="range" @range="select" @follow="follow"/>
+    </details>
     <div class="channel-grid">
       <article v-for="c in channels" :key="store.selectedBusId + c.id" class="panel chart-card" :data-channel="c.id" :data-module="c.module_id">
         <div class="chart-head"><h3>{{ channelDisplayName(c, profiles) }}</h3><output>{{ reading(c) }}</output></div>
@@ -241,3 +273,9 @@ onBeforeUnmount(() => document.removeEventListener('visibilitychange', update))
     </div>
   </section>
 </template>
+<style scoped>
+.feedback-selectors {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;align-items:end;gap:12px;margin:12px 0}
+.feedback-selectors label {color:#165eaa;font-weight:600}
+.feedback-selectors label + label {color:#ad520f}
+@media(max-width:720px){.feedback-selectors{grid-template-columns: minmax(0,1fr)}}
+</style>

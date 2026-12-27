@@ -2,6 +2,7 @@
 import { computed, reactive, ref, watch } from 'vue'
 import ParameterField from '../components/ParameterField.vue'
 import ModulePicture from '../components/modules/ModulePicture.vue'
+import InspectionSheet from '../components/InspectionSheet.vue'
 import { parameterError, type ParameterDefinition } from '../components/modules/parameters'
 import {
   describeDevice, deviceId, groupDevices, messageForIssue, moduleReports, topologyConfirmable, topologyDevices,
@@ -234,6 +235,7 @@ async function operate(action: 'scan' | 'connect' | 'disconnect' | 'confirm_topo
         </table>
       </div>
     </article>
+    <InspectionSheet/>
   </div>
 </template>
 

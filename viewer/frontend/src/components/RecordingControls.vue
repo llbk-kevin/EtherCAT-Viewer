@@ -25,7 +25,8 @@ const suffix = computed(() => {
       <span v-if="(file.tail || state.record_tail) === 'missing'" class="warning">末尾样本有缺失</span>
       <span v-else-if="(file.tail || state.record_tail) === 'unknown'" class="warning">末尾完整性未知</span>
     </template>
-    <a href="/?view=replay" target="_blank" rel="noopener">离线回放</a>
+    <a href="/static/ui/replay.html" target="_blank" rel="noopener">离线回放</a>
+    <a href="/static/ui/replay.html" download="EtherCAT-Viewer-离线回放.html">下载回放页</a>
   </div>
 </template>
 <style scoped>

@@ -26,6 +26,16 @@ def csv_rows(samples, recording_id=""):
     return stream.getvalue()
 
 
+def csv_header(nai, nao):
+    return ["seq","monotonic_ns","mode","wkc","expected_wkc",
+            *[f"{field}{i}" for field in ("raw","ai_v","valid","flags") for i in range(1,nai+1)],
+            *[f"ao_v{i}" for i in range(1,nao+1)],"ao_valid","target_period_ms","interval_ms","roundtrip_ms",
+            "host_send_ns","host_return_ns",*[f"ai_engineering{i}" for i in range(1,nai+1)],
+            *[f"ao_engineering{i}" for i in range(1,nao+1)],"bus_id","typed_channels_json",
+            "run_id","connection_epoch","cycle_seq","output_confirmation_json","planned_ns","finished_ns","published_ns","consumed_ns","scheduled_seq","missed_slots",
+            "cycle_outcome","ordinary_output_confirmation_json","safety_receipt_json","recording_id"]
+
+
 def channel_document(catalog, profiles):
     rows = []
     for kind in ("ai", "ao", "typed"):
@@ -34,7 +44,7 @@ def channel_document(catalog, profiles):
             profile = profiles.get(ident, {})
             rows.append(dict(id=ident, kind=channel.get("kind", kind), column=(
                 f"{kind}_v{position}" if kind != "typed" else "typed_channels_json"),
-                name=profile.get("name") or channel.get("name") or ident,
+                name=profile.get("name") or channel.get("name") or channel.get("label") or ident,
                 source=channel.get("full_name") or channel.get("label") or channel.get("name"),
                 module_id=channel.get("module_id"), unit=channel.get("unit", "V" if kind != "typed" else ""),
                 calibration=profile.get("calibration"), engineering=profile.get("engineering")))
@@ -62,13 +72,7 @@ class RecordingSession:
         target = folder / f"{bus}-live-{now:%Y%m%d-%H%M%S}-{ident}.csv"
         nai = len(catalog.get("ai", []))
         nao = len(catalog.get("ao", self.status.get("ao", [])))
-        header = ["seq","monotonic_ns","mode","wkc","expected_wkc",
-                *[f"{field}{i}" for field in ("raw","ai_v","valid","flags") for i in range(1,nai+1)],
-                *[f"ao_v{i}" for i in range(1,nao+1)],"ao_valid","target_period_ms","interval_ms","roundtrip_ms",
-                "host_send_ns","host_return_ns",*[f"ai_engineering{i}" for i in range(1,nai+1)],
-                *[f"ao_engineering{i}" for i in range(1,nao+1)],"bus_id","typed_channels_json",
-                "run_id","connection_epoch","cycle_seq","output_confirmation_json","planned_ns","finished_ns","published_ns","consumed_ns","scheduled_seq","missed_slots",
-                "cycle_outcome","ordinary_output_confirmation_json","safety_receipt_json","recording_id"]
+        header = csv_header(nai, nao)
         self.recording_scope = tuple(self.worker.current_scope)
         self.recording_id = ident
         self.recording_info = dict(recording_id=ident, filename=target.name, started_at=now.isoformat(),

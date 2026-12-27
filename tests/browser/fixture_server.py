@@ -31,8 +31,9 @@ import uvicorn
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from viewer.bridge.config import preset, validate_config
-from viewer.calibration import drive_voltage, engineering_value, engineering_voltage, two_point
-from viewer.configuration import SettingError, make_plan, merge_cards
+from viewer.calibration import drive_voltage, engineering_value, engineering_voltage, reviewed_output, two_point
+from viewer.configuration import SettingError, changed_impact, make_plan, merge_cards
+from viewer.recording import channel_document, csv_header, csv_rows
 from viewer.drivers.catalog import module_catalog
 from viewer.diagnostics import FIELDS
 from viewer.generator import build_wave
@@ -74,6 +75,7 @@ class Bus:
         self.history = deque(maxlen=600)
         self.record = deque(maxlen=2000)
         self.recording = self.recorded = self.stale = False
+        self.recording_info = None
         self.typed = {}
         self.runtime = {}
         self.ledger = RequestLedger(capacity=64)
@@ -156,7 +158,8 @@ class Bus:
         self.samples.append(self.latest)
         self.history.append(self.history_point(time.time()*1000, self.seq, EXPECTED_WKC))
         if self.recording:
-            self.record.append([self.id, self.epoch, self.seq, now, *ai, *ao])
+            period = self.config["hardware"]["period_ms"]
+            self.record.append(dict(self.latest,mode="MODEL",interval_ms=period,period_ms=period,roundtrip_ms=ROUNDTRIP_MS))
 
 
 class Fixture:
@@ -214,7 +217,9 @@ class Fixture:
                     parameter_readback=dict(connected=online, values=readback if online else {}),
                     timing=dict(interval=dict(latest=period), roundtrip=dict(latest=ROUNDTRIP_MS), update_hz=1000/period),
                     bridge=dict(config=config["bridge"], active=bool(bus.runtime), cards=list(bus.runtime.values()), native_hz=1000/period),
-                    recording=bus.recording, recording_state="recording" if bus.recording else "idle", export=bus.recorded)
+                    recording=bus.recording, recording_state="recording" if bus.recording else "complete" if bus.recorded else "idle",
+                    recording_info=bus.recording_info,recording_id=bus.recording_info["recording_id"] if bus.recording_info else None,
+                    export=bus.recorded)
 
     def save(self, bus, data):
         self.revision += 1
@@ -314,22 +319,29 @@ async def history(bus_id: str = "", start: float = 0, end: float | None = None, 
 
 
 @app.get("/api/diagnostics/export")
-async def export(bus_id: str = ""):
+async def export(bus_id: str = "",scope:str="bus"):
     data = io.BytesIO()
     with zipfile.ZipFile(data, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("model-events.json", json.dumps(list(model.bus(bus_id).events), ensure_ascii=False))
+        for bus in (model.buses.values() if scope=="all" else [model.bus(bus_id)]):
+            prefix=bus.id+"/" if scope=="all" else ""
+            archive.writestr(prefix+"model-events.json", json.dumps(list(bus.events),ensure_ascii=False))
+            archive.writestr(prefix+"诊断历史.json",json.dumps(dict(bus_id=bus.id,fields=FIELDS,rows=list(bus.history))))
     return Response(data.getvalue(), media_type="application/zip", headers={"Content-Disposition": "attachment; filename=model-events.zip"})
 
 
 @app.get("/api/recording")
-async def recording(bus_id: str = ""):
+async def recording(bus_id: str = "", recording_id:str="",format:str="csv"):
     b = model.bus(bus_id)
-    if not b.recorded:
+    if not b.recorded or (recording_id and recording_id!=b.recording_info["recording_id"]):
         raise HTTPException(404, "尚无模型记录")
+    if format=="metadata":
+        return Response(json.dumps(b.recording_info,ensure_ascii=False),media_type="application/json",
+                        headers={"Content-Disposition":"attachment; filename=model-recording.json"})
     data = io.StringIO(newline="")
     writer = csv.writer(data)
-    writer.writerow(["bus_id", "connection_epoch", "seq", "time_ns", *[c["id"] for side in ("ai", "ao") for c in b.config["topology"]["channels"][side]]])
-    writer.writerows(b.record)
+    catalog = b.config["topology"]["channels"]
+    writer.writerow(csv_header(len(catalog["ai"]),len(catalog["ao"])))
+    data.write(csv_rows(b.record,b.recording_info["recording_id"]))
     return Response(data.getvalue(), media_type="text/csv", headers={"Content-Disposition": "attachment; filename=model-recording.csv"})
 
 
@@ -427,7 +439,7 @@ def execute(b, action, args, token):
         plan = make_plan({**c, "revision": model.revision}, args["changes"], model.status(b, token))
         if action == "preview_settings":
             return b, {"plan": {k: v for k, v in plan.items() if k != "config"}}
-        if args["approved"] != plan["changes"]:
+        if args["approved"] != plan["changes"] or ("review" in args and changed_impact(plan,args["review"])):
             raise SettingError("关联字段已变化，请重新预览", [row["path"] for row in plan["changes"]])
         model.save(b, plan["config"])
         if plan["mode"] == "reconnect":
@@ -445,6 +457,8 @@ def execute(b, action, args, token):
         if b.review:
             b.review["confirmed"] = False
     elif action in ("arm", "lock_channel", "set_output", "wave", "stop_wave"):
+        if action in ("set_output","wave"):
+            reviewed_output(b.config,model.status(b,token),dict(args))
         outputs(b, action, args)
     elif action == "encoder_preset":
         channel = next((ch for ch in c["topology"]["channels"]["typed"] if ch["id"] == args["channel_id"] and ch["kind"] == "counter"), None)
@@ -481,15 +495,23 @@ def execute(b, action, args, token):
         model.save(b, b.config)
         extra["selected_bus_id"] = b.id
     elif action == "clear_diagnostics":
-        for bus in model.buses.values():
+        for bus in (model.buses.values() if args.get("scope")=="all" else [b]):
             bus.events.clear()
         model.generation = uuid4().hex
         extra["diagnostics"] = {"generation": model.generation}
     elif action == "record_start":
         b.record.clear()
+        b.recording_info = dict(bus_id=b.id,bus_name=b.config["name"],recording_id=uuid4().hex,
+                                connection_epoch=b.epoch,run_id=b.run,revision=model.revision,filename="model-recording.csv",
+                                channels=channel_document(b.config["topology"]["channels"],b.config["channels"]),
+                                started_at=datetime.now().isoformat(),state="recording",tail="unknown")
         b.recording, b.recorded = True, False
     elif action == "record_stop":
         b.recording, b.recorded = False, True
+        if b.recording_info:
+            b.recording_info.update(state="complete",tail="complete",samples=len(b.record))
+    elif action=="check_update":
+        extra["update"]=dict(version="0.3.0",available=False,current="隔离模型")
     elif action == "maintenance_read":
         b.zero()
         extra["maintenance"] = dict(target=args.get("target"), ok=True, message="模型只读维护窗口已完成")

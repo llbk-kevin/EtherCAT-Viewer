@@ -106,7 +106,7 @@ onUnmounted(()=>{document.removeEventListener('visibilitychange',visibilityChang
 </script>
 <template><section aria-label="通信与诊断"><div class="page-head">
   <p>最近 30 分钟逐周期历史 · 指标统计最近 10 秒</p>
-  <a href="/?view=replay" target="_blank" rel="noopener">离线回放</a>
+  <a href="/static/ui/replay.html" target="_blank" rel="noopener">离线回放</a>
 </div><CommunicationSettings />
 <dl class="metrics"><div><dt>目标周期 <HelpTip text="软件计划的 PDO 交换间隔；Windows 实际调度间隔可能更长或更短。"/></dt><dd>{{state?.period_ms??10}} ms</dd></div><div><dt>实际周期间隔 <HelpTip text="相邻两次真实 PDO 交换开始时刻的差，包含 Windows 调度和本轮工作造成的影响。"/></dt><dd>{{online?format(stats.interval?.latest):'—'}}</dd></div><div><dt>收发耗时 <HelpTip text="主站发送 PDO 至接收返回所花时间；它不等于完整通信周期，也不等于 ADC 转换时间。"/></dt><dd>{{online?format(stats.roundtrip?.latest):'—'}}</dd></div><div><dt>实际更新率 <HelpTip text="按实际 PDO 交换间隔计算的数据更新率，独立于网页刷新及 TCP 逻辑补点率。"/></dt><dd>{{online?format(stats.update_hz,' Hz'):'—'}}</dd></div><div><dt>WKC 实际 / 预期 <HelpTip text="Working Counter 是从站处理本轮读写的计数回执。−1 表示没有收到有效帧，单凭它不能判断是线缆还是接收超时。"/></dt><dd>{{online?(state?.wkc??'—')+' / '+(state?.expected_wkc??'—'):'—'}}</dd></div><div><dt>通信异常 <HelpTip text="异常交换和运行故障计数。偶发异常先按已保存的容错策略处理，不等于已退出总线。"/></dt><dd>{{state?.errors??0}}</dd></div><div><dt>调度漏期 <HelpTip text="主站来不及按计划运行而跳过的调度时隙；区别于网络丢帧和网页推送遗漏。"/></dt><dd>{{state?.missed??0}}</dd></div></dl>
 <p role="status">{{[state?.reason,state?.zero,state?.health==='TOLERATING'?'容错中：'+state.bad_count+' 次，'+format(state.bad_duration_ms):'',!online&&state?.last_error?'上次异常：'+state.last_error:''].filter(Boolean).join(' · ')}}</p><p>原始源遗漏 {{state?.source_drops??0}} · 工作进程网页遥测遗漏 {{state?.dropped??0}} · 本页推送遗漏 {{state?.viewer_drops??0}}</p>

@@ -25,7 +25,7 @@ input:not([type=checkbox]):not([type=file]),select,textarea{background:#fff;bord
 .topology-changes label>input{margin:0 6px 0 0}
 dialog{color:inherit;background:#fff;border:1px solid #b5c6dc;border-radius:8px;max-width:min(570px,92vw);padding:20px}
 dialog::backdrop{background:rgba(28,45,64,.3)}
-html{scroll-padding-top:75px}
+html{scroll-padding-top:75px;scrollbar-gutter:stable}
 .notice-region{top:auto;bottom:14px}
 @media(max-width:720px){
  .global-actions{gap:6px;padding:8px}
