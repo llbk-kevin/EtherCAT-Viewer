@@ -2,7 +2,9 @@ import type { CommandResponse, FieldPath, WireRecord } from '../types'
 
 export class ApiError extends Error {
   constructor(message: string, readonly status = 0, readonly paths: FieldPath[] = [], readonly outcome?: string,
-              readonly commandId?: string) { super(commandId && outcome ? message + '（命令 ID ' + commandId + '）' : message) }
+              readonly commandId?: string, readonly busResults: WireRecord[] = []) {
+    super(commandId && outcome ? message + '（命令 ID ' + commandId + '）' : message)
+  }
 }
 export class StaleScopeError extends Error {
   constructor() { super('原请求所属的总线、连接或页面管理身份已改变，请核对当前状态') }
@@ -22,7 +24,7 @@ export function writeSession(key: string, value: string) {
 function detailError(data: WireRecord, status: number, id?: string) {
   const detail = data?.detail ?? data?.error
   return new ApiError(typeof detail === 'string' ? detail : detail?.message || '服务请求失败',
-    status, detail?.paths ?? [], data?.outcome || detail?.outcome, id)
+    status, detail?.paths ?? [], data?.outcome || detail?.outcome, id, detail?.bus_results ?? [])
 }
 export async function readJson<T>(path: string, busId: string, token: string, signal?: AbortSignal): Promise<T> {
   const timeout = AbortSignal.timeout(10_000)
@@ -54,7 +56,8 @@ export async function postCommand(request: CommandRequest, token: string): Promi
   try {
     response = await fetch('/api/commands', { method: 'POST', headers: {
       'content-type': 'application/json', 'x-viewer-session': token }, body: JSON.stringify(request),
-      signal: AbortSignal.timeout(action === 'apply_settings' ? 45_000 : action === 'claim' ? 5_000 : 18_000) })
+      signal: AbortSignal.timeout(action === 'download_update' ? 240_000 :
+        ['check_update','apply_settings','config_save'].includes(action) ? 45_000 : action === 'claim' ? 5_000 : 18_000) })
     data = await response.json()
   } catch {
     return recoverCommand(request, token)

@@ -18,14 +18,15 @@ export function channelOrigin(source: Source, busName = '') {
   return parts.join(' / ')
 }
 export function unitDisplay(unit?: string) { return unit === 'count' ? '计数' : unit || '' }
-const alarms: Record<string, string> = { underrange: '欠量程', overrange: '超量程', error: '通道错误', sync_error: '同步错误', invalid: '数据无效', open_circuit: '探头断线', overflow: '计数溢出', underflow: '计数下溢' }
+export const alarms: Record<string, string> = { underrange: '欠量程', overrange: '超量程', error: '通道错误', sync_error: '同步错误', invalid: '数据无效', open_circuit: '探头断线', overflow: '计数溢出', underflow: '计数下溢' }
+const statusMasks: Record<string, number> = { underrange: 1, overrange: 2, error: 64, sync_error: 8192, invalid: 16384 }
 export function channelStatus(value: ChannelValue | null | undefined, availability: Availability = 'live') {
   if (availability === 'offline') return { kind: 'offline', label: '离线' }
   if (availability === 'stale') return { kind: 'stale', label: '数据过期 · 等待新样本' }
   if (availability === 'waiting' || !value) return { kind: 'waiting', label: '等待数据' }
   const flags = value.flags || {}
-  const problems = Object.entries(alarms).filter(([key]) => flags[key]).map(([, label]) => label)
-  if (!problems.length && (Number(flags.status) & 0x6043)) problems.push('模块状态异常')
+  if (value.flags === null) return { kind: 'unknown', label: '本轮无有效回读' }
+  const problems = Object.entries(alarms).filter(([key]) => flags[key] || (Number(flags.status) & statusMasks[key])).map(([, label]) => label)
   if (!problems.length && (value.valid === false || ('value' in value && !Number.isFinite(value.value)))) problems.push('读数无效')
   if (problems.length) return { kind: 'alarm', label: '报警 · ' + problems.join('、') }
   return value.valid === true ? { kind: 'normal', label: '正常' } : { kind: 'waiting', label: '等待数据' }

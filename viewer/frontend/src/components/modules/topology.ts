@@ -3,6 +3,7 @@ import type { Channel, Channels, Sample, WireRecord } from '../../types'
 
 export type Issue = string | { message?: string; blocking?: boolean }
 export interface TopologyDevice {
+  requires_new_parameters?: boolean
   id?: string
   module_id?: string
   name?: string

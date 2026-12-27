@@ -84,6 +84,55 @@ def reconnect_required(paths, status, data=None):
     return False
 
 
+def operating_impact(current, status):
+    """给确认人稳定的任务清单，波形正在变化的瞬时电压不参与比较。"""
+    catalog = current.get("topology",{}).get("channels",{}).get("ao",[])
+    cards = status.get("bridge",{}).get("cards",[])
+    names = {c.get("id"): c.get("name") for c in cards}
+    tasks, outputs = [], []
+    waves = status.get("wave_tasks") or {}
+    for index, owner in enumerate(status.get("output_owners", [])):
+        if owner == "locked":
+            continue
+        channel = catalog[index] if index<len(catalog) else {}
+        name = channel.get("label") or channel.get("id") or f"AO{index+1}"
+        control = "网页" if owner=="web" else names.get(owner) or owner
+        wave = waves.get(str(index),waves.get(index)) if isinstance(waves,dict) else None
+        output = "波形" if wave else "直流"
+        tasks.append(dict(id=channel.get("id",index),owner=owner,kind=output,
+                          label=f"{name} · {control} · {output}"))
+        outputs.append(index+1)
+    listeners = [dict(id=c.get("id"),name=c["name"],controller=c.get("controller"),
+                      authorized=bool(c.get("authorized")),connections=c.get("connections",0))
+                 for c in cards]
+    return dict(bus_id=current.get("id"), bus_name=current.get("name"),
+                connection_epoch=status.get("connection_epoch"), recording_id=status.get("recording_id"),
+                outputs=outputs, tasks=tasks, cards=[c["name"] for c in cards], listeners=listeners)
+
+
+def changed_impact(plan, review):
+    if review.get("mode") != plan["mode"]:
+        return True
+    if plan["mode"] != "reconnect":
+        return False
+    old, new = review.get("impacts"), plan["impacts"]
+    if not isinstance(old,dict) or any(old.get(k)!=new.get(k) for k in ("bus_id","connection_epoch")):
+        return True
+    if new.get("recording_id") and old.get("recording_id") != new["recording_id"]:
+        return True
+    if not isinstance(old.get("tasks"),list) or any(t not in old["tasks"] for t in new["tasks"]):
+        return True
+    if not isinstance(old.get("listeners"),list):
+        return True
+    for card in new["listeners"]:
+        previous = next((c for c in old["listeners"] if isinstance(c,dict) and c.get("id")==card["id"]),None)
+        if (not previous or card["controller"] and card["controller"] != previous.get("controller")
+                or card["authorized"] and not previous.get("authorized")
+                or type(previous.get("connections")) is not int or card["connections"] > previous["connections"]):
+            return True
+    return False
+
+
 def make_plan(current, requested, status=None):
     status = status or {}
     if not isinstance(requested, list) or not 1 <= len(requested) <= 256:
@@ -158,8 +207,7 @@ def make_plan(current, requested, status=None):
     return dict(config=checked, changes=changes,
                 mode="reconnect" if online and reconnect else "live" if online else "offline",
                 noop=checked == current and not drift,
-                impacts=dict(outputs=[i+1 for i, owner in enumerate(status.get("output_owners", [])) if owner != "locked"],
-                             cards=[c["name"] for c in status.get("bridge", {}).get("cards", [])]))
+                impacts=operating_impact(current, status))
 
 
 def merge_cards(current, baseline, incoming):

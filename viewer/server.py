@@ -25,7 +25,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from . import __version__
 from .bridge.runtime import Bridge
 from .bridge.config import local_addresses, validate_config
-from .calibration import two_point, engineering_voltage
+from .calibration import two_point, engineering_voltage, reviewed_output
 from .console import BusConsole, console_message, log_stop
 from .diagnostics import History, Journal, ClipTracker
 from .recording import RecordingSession, csv_rows
@@ -38,7 +38,7 @@ from .contracts.state import status_order
 from .adapters import adapters, check_adapter
 from .paths import data_root
 from .settings import Settings, BusSettings, display_settings, validate_bus as validate, defaults as settings_defaults
-from .configuration import SettingError, get_value, make_plan, merge_cards
+from .configuration import SettingError, changed_impact, get_value, make_plan, merge_cards
 from .system import login_status, set_login, open_config_directory
 from .timing import TimingWindow
 
@@ -334,21 +334,23 @@ class Service(RecordingSession):
 
 
     def settings_plan(self, changes):
-        status = dict(self.status,bridge=self.bridge.status())
+        status = dict(self.status, bridge=self.bridge.status(),
+                      recording_id=self.recording_id if getattr(self,"recording",None) else None)
         return make_plan(self.settings.data,changes,status)
 
     async def apply_settings(self, changes, approved, *, impact=None):
         async with self.config_lock:
-            check_write(self)
+            intent = check_write(self)
             plan = self.settings_plan(changes)
+            if plan["mode"]=="reconnect" and impact is None and intent and intent.controller is not None:
+                raise SettingError("需要重新预览清零重连的影响范围")
             wanted = [(c["path"],c["value"]) for c in plan["changes"]]
             if not isinstance(approved,list) or any(not isinstance(c,dict) or not isinstance(c.get("path"),list) for c in approved):
                 raise SettingError("应用方案格式无效")
             accepted = [(c.get("path"),c.get("value")) for c in approved]
             if wanted != accepted:
                 raise SettingError("关联变化已更新，请重新查看应用方案", [c["path"] for c in plan["changes"]])
-            if impact is not None and (impact.get("mode") != plan["mode"] or
-                    plan["mode"] == "reconnect" and impact.get("impacts") != plan["impacts"]):
+            if impact is not None and changed_impact(plan, impact):
                 raise SettingError("重连的任务影响已变化，请重新核对输出通道和监听卡", [c["path"] for c in plan["changes"]])
             for change in approved:
                 actual = get_value(self.settings.data,change["path"])
@@ -1383,15 +1385,12 @@ async def execute_command(command:Command,request:Request,*,revoked=()):
             if action=="disconnect":
                 if service.operation_task:
                     service.operation_task.cancel()
-            if action=="set_output" and "engineering" in args:
-                rows = service.status.get("channels",{}).get("ao",[])
-                ident = args.get("channel_id")
-                source = next((row for row in rows if row["id"]==ident),None)
-                if source is None:
-                    raise ValueError("通道无效")
-                if "channel" in args and args["channel"] != rows.index(source)+1:
-                    raise ValueError("通道标识与下标不一致")
-                args["voltage"] = engineering_voltage(args["engineering"],service.settings.data["channels"].get(ident,{}))
+            if action in ("set_output","wave"):
+                profile = reviewed_output(service.settings.data,service.status,args)
+                if action=="set_output" and "engineering" in args:
+                    if "voltage" in args:
+                        raise ValueError("目标只能使用一种输入单位")
+                    args["voltage"] = engineering_voltage(args.pop("engineering"),profile)
             if action in ("arm","encoder_preset"):
                 await service.prepare_authorization()
             answer = await worker_request(service,action,args,service.generation)

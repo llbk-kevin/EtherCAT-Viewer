@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, shallowRef, useId, watch } from 'vue'
 import HelpTip from './HelpTip.vue'
+import ImpactReview from './ImpactReview.vue'
 import { ApiError } from '../lib/api'
 import { sameValue, valueAt } from '../lib/drafts'
 import { useViewerStore } from '../stores/viewer'
@@ -239,7 +240,8 @@ async function apply() {
     }
     submitted = true
     row.status = 'saving'
-    await store.requestSetting('apply_settings', { changes: [request], approved: plan.changes })
+    await store.requestSetting('apply_settings', { changes: [request], approved: plan.changes,
+      review: { mode: plan.mode, impacts: plan.impacts } })
     preview.value = undefined
   } catch (failure) {
     preview.value = undefined
@@ -414,8 +416,7 @@ function moduleLabel(path: readonly (number | string)[]) {
     <div v-if="feedback" class="setting-values field-values muted">{{ feedback }}</div>
     <div v-if="preview && (related.length || preview.mode === 'reconnect')" class="setting-plan" role="status">
       <div v-for="change in related" :key="change.path.join('/')">同时调整 {{ relatedChangeText(change, moduleLabel(change.path)) }}</div>
-      <div v-if="preview.mode === 'reconnect'">将停止发布并确认全路零输出，重连后保持锁定<span
-        v-if="preview.impacts?.cards?.length"> · 影响 {{ preview.impacts.cards.length }} 张虚拟卡</span></div>
+      <ImpactReview :plan="preview" />
     </div>
     <p v-if="entry?.conflict || fieldError" class="field-error" role="status">{{
       unknown ? fieldError : entry?.conflict ? '后台现值已变化，草稿保留。请先选择处理方式。' : fieldError

@@ -56,6 +56,26 @@ def validate_profile(data):
     return result
 
 
+def reviewed_output(config, live, args):
+    """同时约束实时目录、已保存身份和本次操作者看到的换算关系。"""
+    ident = args.get("channel_id")
+    configured = config.get("topology",{}).get("channels",{}).get("ao",[])
+    rows = live.get("channels",{}).get("ao",[])
+    if (not isinstance(ident,str) or not ident or ident not in config["channels"] or
+            not any(row["id"]==ident for row in configured)):
+        raise ValueError("当前配置没有该输出通道")
+    index = next((i for i,row in enumerate(rows) if row["id"]==ident),None)
+    if index is None or ("channel" in args and (type(args["channel"]) is not int or args["channel"]!=index+1)):
+        raise ValueError("通道标识与实时输出目录不一致")
+    profile = config["channels"][ident]
+    review = args.pop("profile_review",None)
+    expected = {key:profile.get(key) for key in ("calibration","engineering")}
+    if review!=expected or any(type(group.get("enabled")) is not bool or
+             any(type(v) is bool for k,v in group.items() if k!="enabled") for group in review.values()):
+        raise ValueError("通道校准或物理量映射已变化，请重新核对目标后再应用")
+    return profile
+
+
 def calibrated(voltage, profile):
     c = profile.get("calibration", {})
     return voltage * c.get("gain", 1) + c.get("offset", 0) if c.get("enabled") else voltage

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { ApiError } from '../../lib/api'
+import ImpactReview from '../ImpactReview.vue'
 import { valueAt } from '../../lib/drafts'
 import type { ChannelEditor } from './channelEditor'
 import { useViewerStore } from '../../stores/viewer'
@@ -88,7 +89,8 @@ async function apply() {
   failure.value = ''
   try {
     submission.assertCurrent()
-    await store.requestSetting('apply_settings', { changes: submission.requests, approved: submission.plan.changes })
+    await store.requestSetting('apply_settings', { changes: submission.requests, approved: submission.plan.changes,
+      review: { mode: submission.plan.mode, impacts: submission.plan.impacts } })
     notice.value = '两点参数与校准记录已保存，校准开关保持原值'
   } catch (error) {
     notice.value = ''
@@ -148,7 +150,7 @@ async function verifyWrite() {
       <div v-for="change in approved?.plan.changes.filter(item => item.related)" :key="change.path.join('/')">{{
         relatedChangeText(change)
       }}</div>
-      <div v-if="approved?.plan.mode === 'reconnect'">将停止发布、确认零值并重连，完成后保持锁定。</div>
+      <ImpactReview v-if="approved" :plan="approved.plan" />
     </div>
     <p v-if="failure" class="field-error" role="status">{{ failure }}</p>
   </div>

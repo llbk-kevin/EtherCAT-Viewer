@@ -15,14 +15,16 @@ from .console import console_message, log_stop
 from .requests import RequestLedger, check_write, owned_zero, update_worker_status
 
 
-def reconcile_cards(candidate, current, reviewed):
+def reconcile_cards(candidate, current, reviewed, reset_modules):
     """Keep stable mappings; an absent physical output must never follow an ordinal."""
     bridge, top = candidate["bridge"], candidate["topology"]
-    if bridge["fingerprint"] == top["fingerprint"]:
+    if (bridge["fingerprint"] == top["fingerprint"] and
+            current["topology"]["fingerprint"] == top["fingerprint"]):
         return
     if bridge["cards"] and reviewed is not True:
         raise ValueError("拓扑已变化，请先核对虚拟卡映射和受影响的输出")
-    known = {kind: {c["id"] for c in group} for kind,group in top["channels"].items()}
+    known = {kind: {c["id"] for c in group if c.get("module_id") not in reset_modules}
+             for kind,group in top["channels"].items()}
     for card in bridge["cards"]:
         affected = False
         for side in ("ai","ao"):
@@ -226,14 +228,18 @@ class BusManager:
                     if not args.get("fingerprint") or args["fingerprint"]!=discovered.get("fingerprint"):
                         raise ValueError("发现结果已更新，请重新核对拓扑")
                     current = runtime.settings.data
+                    if "review_revision" in args and args["review_revision"] != current["revision"]:
+                        raise ValueError("扫描后配置已经变化，请刷新并重新核对通道映射")
                     # 扫描只拥有拓扑/接口，不能覆盖扫描期间新保存的卡、启动项或参数。
                     candidate = deepcopy(current)
                     candidate["topology"] = confirm(discovered)
-                    reconcile_cards(candidate, current, args.get("review_mappings"))
+                    reset = {m["id"] for m in discovered["modules"] if m.get("requires_new_parameters")}
+                    reconcile_cards(candidate, current, args.get("review_mappings"),reset)
                     candidate["hardware"]["interface"] = runtime.status["interface"]
-                    valid_channels = {row["id"] for rows in candidate["topology"]["channels"].values() for row in rows}
-                    valid_modules = {row["id"] for row in candidate["topology"]["modules"]}
-                    valid_outputs = {row["id"] for row in candidate["topology"]["channels"]["ao"]}
+                    valid_channels = {row["id"] for rows in candidate["topology"]["channels"].values()
+                                      for row in rows if row.get("module_id") not in reset}
+                    valid_modules = {row["id"] for row in candidate["topology"]["modules"]} - reset
+                    valid_outputs = {row["id"] for row in candidate["topology"]["channels"]["ao"]} & valid_channels
                     candidate["channels"] = {ident:profile for ident,profile in current["channels"].items() if ident in valid_channels}
                     candidate["modules"] = {ident:profile for ident,profile in current["modules"].items() if ident in valid_modules}
                     for kind,rules in candidate["faults"]["policies"].items():

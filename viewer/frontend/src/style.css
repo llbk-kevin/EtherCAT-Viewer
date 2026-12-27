@@ -13,3 +13,28 @@ input:not([type=checkbox]):not([type=file]),select,textarea{background:#fff;bord
 @media(max-width:720px){.site-header{height:auto;min-height:76px;align-items:flex-start;flex-direction:column;gap:10px;padding:15px}.status-strip{width:100%;flex-wrap:wrap;font-size:12px}.main-nav{padding:0 8px}.main-nav button{font-size:13px;padding:15px 12px 12px}main{padding:16px 12px 30px}.bus-toolbar{gap:9px}.bus-toolbar>label,.bus-toolbar select{width:100%}.bus-toolbar .toolbar-group{margin-left:0}.panel{padding:16px}.channel-grid,.diagnostic-plots,.alarm-grid,.bridge-layout,.bridge-config-grid,.mapping-grid{grid-template-columns:1fr}.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.parameter-row{grid-template-columns:1fr}.field-controls{flex-wrap:wrap}.global-actions{flex-wrap:wrap}.global-actions .el-button{margin-left:auto}.module-tab,.module-card,.bridge-tab{min-width:140px}.module-config .field-controls{max-width:100%}.notice-region{top:12px}.chart-head output{font-size:24px}}
 @media(max-width:1000px){.form-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:720px){.form-grid,.bridge-mappings{grid-template-columns:1fr}.page-head{align-items:flex-start;flex-wrap:wrap}.card-tabs>[role=tab]{min-width:160px}.map-row{flex-wrap:wrap}.map-row>label:nth-child(2){width:100%}}
+/* 固定的保护入口和持续性故障提示。通知不会挡住清零按钮。 */
+.global-actions{position:sticky;top:0;padding:9px 12px;z-index:1200;background:#fff;border:1px solid #dde4ed;border-radius:6px}
+.status-issues,.observation-warning{border:1px solid #e0bd90;color:#83510c;background:#fff9ef;border-radius:6px;padding:10px 14px;line-height:1.6;margin-bottom:12px;overflow-wrap:anywhere}
+.status-issues>div{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
+.status-issues button{color:#134f90;border:0;background:none;padding:6px;text-decoration:underline}
+.status-issues p{margin:4px 0 0}
+.conversion-preview{font-size:12px;color:#415e79;grid-column:1/-1;line-height:1.6;overflow-wrap:anywhere}
+.topology-changes{margin:10px 0;line-height:1.7}
+.topology-changes ul{max-height:28vh;overflow:auto}
+.topology-changes label>input{margin:0 6px 0 0}
+dialog{color:inherit;background:#fff;border:1px solid #b5c6dc;border-radius:8px;max-width:min(570px,92vw);padding:20px}
+dialog::backdrop{background:rgba(28,45,64,.3)}
+html{scroll-padding-top:75px}
+.notice-region{top:auto;bottom:14px}
+@media(max-width:720px){
+ .global-actions{gap:6px;padding:8px}
+ .global-actions>span{order:2;width:100%;font-size:12px;line-height:1.5}
+ .global-actions .el-button{margin-left:auto}
+ .global-actions .el-button:before{content:"所有总线 · "}
+ .notice-region{max-height:34vh;overflow:auto}
+ .bus-toolbar select{min-width:0}
+ .toolbar>label{width:100%}.toolbar>label>select{min-width:0;max-width:68%}
+ .el-button{white-space:normal;line-height:1.3;min-height:34px;height:auto}
+ html{scroll-padding-top:104px}
+}

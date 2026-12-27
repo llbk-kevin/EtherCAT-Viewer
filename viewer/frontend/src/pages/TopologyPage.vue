@@ -30,7 +30,8 @@ const selectedKnown = computed(() => adapters.value.some(item => item.interface 
 const selectedAvailable = computed(() => adapters.value.some(item => item.interface === adapter.value && item.status === 'Up'))
 const adapterApplied = computed(() => store.config?.hardware.interface || '')
 const adapterAppliedName = computed(() => adapters.value.find(item => item.interface === adapterApplied.value)?.name)
-const operating = computed(() => store.state.operation?.state === 'running')
+const operating = computed(() => ['running','retrying'].includes(store.state.operation?.state))
+const closeMessage = ref('')
 const connected = computed(() => store.state.connection === 'OP')
 const reviewing = computed(() => store.state.connection === 'REVIEW' || store.state.connection === 'DISCOVERED')
 const busy = computed(() => !!store.pending || operating.value)
@@ -54,7 +55,40 @@ const profiles = computed(() => store.config && store.config.revision >= (store.
 const issues = computed<Issue[]>(() => topology.value.issues ?? store.state.topology_issues ?? [])
 const review = computed(() => !!store.state.discovery || reviewing.value || store.state.topology_review_required)
 const fingerprint = computed(() => topology.value.fingerprint || store.state.fingerprint)
-const canConfirm = computed(() => canOperate.value && !!fingerprint.value && topologyConfirmable(topology.value, issues.value))
+const mappingsChecked = ref(false)
+const changes = computed(() => {
+  const config = store.config
+  if (!config?.topology.fingerprint || !review.value || fingerprint.value===config.topology.fingerprint) return []
+  const prior = config.topology.channels, next = topology.value.channels
+  const reset = new Set(topology.value.modules?.filter(m=>m.requires_new_parameters).map(deviceId))
+  const known = new Map([...(next?.ai || []),...(next?.ao || []),...(next?.typed || [])].map(c=>[c.id,c]))
+  const previous = new Map([...(prior?.ai||[]),...(prior?.ao||[]),...(prior?.typed||[])].map(c=>[c.id,c]))
+  const result: string[] = []
+  for (const [id,channel] of previous) {
+    const found = known.get(id)
+    if (!found || reset.has(channel.module_id)) {
+      const effects = []
+      const profile = config.channels?.[id]
+      if (profile?.calibration?.enabled || profile?.measurements?.length) effects.push('校准和记录')
+      if (profile?.engineering?.enabled) effects.push('物理量映射')
+      if (Object.values(config.faults?.policies || {}).some((p:any)=>p[id])) effects.push('失联策略')
+      result.push((found?'布局已变化，重置 ':'移除 ')+channel.label+(effects.length ? ' · 将移除'+effects.join('、') : ''))
+    } else if (found.label!==channel.label) result.push('位置变化 '+channel.label+' → '+found.label)
+  }
+  for (const [id,channel] of known) if(!previous.has(id)) result.push('新增 '+channel.label+' · 采用初始参数')
+  for (const card of config.bridge?.cards || []) {
+    const invalid = [...(card.ai||[]),...(card.ao||[]),...(card.typed||[])].filter(id=>id&&
+      (!known.has(id) || reset.has(known.get(id)!.module_id)))
+    result.push(card.name+' · '+(invalid.length
+      ? '解除 '+invalid.map(id=>previous.get(id)?.label||id).join('、')+' 的映射并停用本卡和自动接管'
+      : '保留已匹配的映射和端口 '+card.port))
+  }
+  return result.length ? result : ['模块身份或接线顺序已变化，请按台架重新核对。']
+})
+watch([fingerprint,()=>store.selectedBusId,()=>store.config?.revision],()=>{mappingsChecked.value=false})
+watch([()=>store.selectedBusId,()=>store.state.connection_epoch],()=>{closeMessage.value=''})
+const canConfirm = computed(() => canOperate.value && !!fingerprint.value &&
+  (!changes.value.length || mappingsChecked.value) && topologyConfirmable(topology.value, issues.value))
 const interfaceStartup: ParameterDefinition = {
   path: ['startup', 'auto_connect'], label: '启动时自动连接固定网卡', kind: 'switch', instant: true,
   help: '使用已保存的网卡和拓扑。零输出稳定后按各虚拟卡的启动选项发布，所有输出保持锁定直到重新授权。',
@@ -97,11 +131,17 @@ function openModule(device: TopologyDevice) {
   if (id) navigation.selectModule(store.selectedBusId, id)
 }
 async function operate(action: 'scan' | 'connect' | 'disconnect' | 'confirm_topology') {
-  if (!canOperate.value) return
-  const args = action === 'confirm_topology' ? { fingerprint: fingerprint.value }
+  if (action==='disconnect' ? !store.canManage : !canOperate.value) return
+  const args = action === 'confirm_topology' ? { fingerprint: fingerprint.value,
+    ...(changes.value.length ? { review_mappings:mappingsChecked.value,review_revision:store.config?.revision } : {}) }
     : action === 'disconnect' ? {} : { interface: adapter.value }
   try {
-    await store.command(action, args)
+    const result = await store.command(action, args)
+    if (action==='disconnect') {
+      const receipt = result?.close_receipt
+      closeMessage.value = receipt?.kind === 'close_zero' && receipt.state === 'acknowledged'
+        ? '已断开接口，零目标已确认' : '接口已断开，未取得本次退出的零目标回执。请核对设备。'
+    }
     if (action === 'connect') adapterChoices.delete(store.selectedBusId)
     if (action === 'confirm_topology') await store.loadConfig()
     notices.show({
@@ -137,7 +177,7 @@ async function operate(action: 'scan' | 'connect' | 'disconnect' | 'confirm_topo
           <ElButton id="scan" :disabled="!canOperate || !selectedAvailable || connected" @click="operate('scan')">扫描从站</ElButton>
           <ElButton id="retry" :disabled="!canOperate || !selectedAvailable || (connected && adapter === store.state.interface)"
             @click="operate('connect')">连接</ElButton>
-          <ElButton id="disconnect" :disabled="!canOperate || !store.state.connection || store.state.connection === 'DISCONNECTED'"
+          <ElButton id="disconnect" :disabled="!store.canManage || !store.state.connection || store.state.connection === 'DISCONNECTED'"
             @click="operate('disconnect')">断开</ElButton>
         </div>
       </div>
@@ -146,6 +186,8 @@ async function operate(action: 'scan' | 'connect' | 'disconnect' | 'confirm_topo
         <span id="saved-adapter" class="muted">{{ adapterApplied ? '已保存网卡：' + (adapterAppliedName
           ? adapterAppliedName + ' · ' : '') + adapterApplied : '尚未保存网卡' }}</span>
       </div>
+      <p v-if="store.state.operation?.state==='retrying'" role="status">{{ store.state.operation.message }} · 可点击断开取消</p>
+      <p v-if="closeMessage" role="status">{{ closeMessage }}</p>
     </article>
     <article class="panel">
       <div class="section-head">
@@ -158,6 +200,11 @@ async function operate(action: 'scan' | 'connect' | 'disconnect' | 'confirm_topo
         <ul v-if="issues.length" id="topology-review-issues">
           <li v-for="(issue, index) in issues" :key="index">{{ messageForIssue(issue) }}</li>
         </ul>
+        <div v-if="changes.length" class="topology-changes">
+          <strong>本次确认会影响的通道与虚拟卡</strong>
+          <ul><li v-for="(change,i) in changes" :key="i">{{change}}</li></ul>
+          <label><input type="checkbox" v-model="mappingsChecked">已核对模块、接线、校准和写入映射</label>
+        </div>
         <ElButton id="confirm-topology" :disabled="!canConfirm" @click="operate('confirm_topology')">确认本次拓扑</ElButton>
       </div>
       <div id="topology" class="topology topology-groups">

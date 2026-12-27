@@ -142,6 +142,7 @@ describe('逐项参数保存', () => {
     expect(store.requestSetting).toHaveBeenLastCalledWith('apply_settings', {
       changes: [{ path: period.path, base: 10, value: 2 }],
       approved: [{ path: period.path, base: 10, value: 2 }, related],
+      review: expect.objectContaining({ mode: 'reconnect' }),
     })
     expect(store.drafts.entry(unrelated).draft).toBe(2300)
     wrapper.unmount()
