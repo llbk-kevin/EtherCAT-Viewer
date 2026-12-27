@@ -299,15 +299,18 @@ async def addresses():
 
 
 @app.get("/api/events")
-async def events(bus_id: str = "", category: str = ""):
-    return dict(generation=model.generation, events=[e for e in model.bus(bus_id).events if not category or e["category"] == category])
+async def events(bus_id: str = "", category: str = "", scope: str = "bus"):
+    buses = model.buses.values() if scope == "all" else [model.bus(bus_id)]
+    rows = [e for bus in buses for e in bus.events if not category or e["category"] == category]
+    return dict(generation=model.generation, events=sorted(rows, key=lambda e:e["time_ms"]))
 
 
 @app.get("/api/events/{event_id}")
-async def event(event_id: str, bus_id: str = "", generation: str = ""):
+async def event(event_id: str, bus_id: str = "", generation: str = "", scope: str = "bus"):
     if generation and generation != model.generation:
         raise HTTPException(410, "模型片段已过期")
-    for row in model.bus(bus_id).events:
+    buses = model.buses.values() if scope == "all" else [model.bus(bus_id)]
+    for row in (row for bus in buses for row in bus.events):
         if row["event_id"] == event_id:
             return dict(event=row, generation=model.generation)
     raise HTTPException(404, "模型事件不存在")

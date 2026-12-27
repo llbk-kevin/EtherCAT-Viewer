@@ -56,6 +56,31 @@ class BusJournal:
         return self.journal.log(category,message,severity,**details)
 
 
+def confirmed_zero(runtime, ident, status):
+    """仅接受当前主站给出的整组物理零目标回执。单独的成功文本和旧保护动作都不足够。"""
+    if (not isinstance(status, dict) or status.get("bus_id") != ident or status.get("connection") != "OP"
+            or status.get("zero_interlock_pending") is not False):
+        return False
+    scope = tuple(status.get(k) for k in ("run_id", "bus_id", "connection_epoch"))
+    if scope != runtime.worker.current_scope:
+        return False
+    receipt = status.get("safety_receipt") or {}
+    expected = status.get("expected_wkc")
+    if (receipt.get("kind") != "zero_request" or receipt.get("state") != "acknowledged"
+            or type(expected) is not int or expected <= 0 or receipt.get("wkc") != expected
+            or status.get("wkc") != expected):
+        return False
+    channels = (status.get("channels") or {}).get("ao")
+    if not isinstance(channels, list):
+        return False
+    ids = [channel["id"] for channel in channels]
+    if status.get("output_owners") != ["locked"] * len(ids) or status.get("manual_zero_channels") != ids:
+        return False
+    fields = [status.get("targets"), receipt.get("requested")]
+    return all(isinstance(values, list) and len(values) == len(ids)
+               and all(type(x) in (int, float) and x == 0 for x in values) for values in fields)
+
+
 class BusManager:
     def __init__(self, runtime_type):
         self.settings = Settings()
@@ -161,12 +186,18 @@ class BusManager:
                 try:
                     await runtime.bridge.stop("全部总线清零并锁定",emergency=True)
                     answer = await runtime.bridge_request("zero",{})
+                    checked = confirmed_zero(runtime, ident, answer)
                     update_worker_status(runtime,answer)
-                    if ((answer or {}).get("safety_receipt") or {}).get("state") == "acknowledged":
+                    if checked:
                         runtime.protection_error = ""
-                    return dict(bus_id=ident,ok=True,zero=(answer or {}).get("zero"))
+                    row = dict(bus_id=ident, ok=checked, zero="零目标已收到 WKC 确认" if checked else "输出状态无法确认",
+                               safety_receipt=answer.get("safety_receipt"))
                 except Exception as exc:
-                    return dict(bus_id=ident,ok=False,error=str(exc),zero="输出状态无法确认")
+                    row = dict(bus_id=ident,ok=False,error=str(exc) or type(exc).__name__,zero="输出状态无法确认")
+                if hasattr(runtime, "journal"):
+                    runtime.journal.log("control", "人工锁零 · " + row["zero"], "info" if row["ok"] else "warning",
+                                        action="zero", safety_receipt=row.get("safety_receipt"), reason=row.get("error"))
+                return row
             results = await asyncio.gather(*(zero(i,r) for i,r in self.runtimes.items()))
             return dict(bus_results=results)
         async with self.lock:

@@ -43,6 +43,43 @@ it('事件分类在各自最近 100 条内查找，较早的报警不会被其�
   expect(messages()).not.toContain('探头断线')
 })
 
+it('所有总线能查旧导入记录，图上仍只标当前总线，换总线后缩回本总线', async () => {
+  const old = { bus_id:'old', bus_name:'旧总线', event_id:'old-event', category:'control',
+    message:'导入前核对', revision:1, time_ms:3000, severity:'warning', fragment_state:'none' }
+  const current = { ...old, bus_id:'a', bus_name:'现总线', event_id:'new-event', time_ms:4000, message:'现在' }
+  const get = vi.fn(async (url:string) => {
+    if (url.startsWith('/api/diagnostics/history')) return {rows:[]}
+    if (url.startsWith('/api/events/old-event?')) {
+      expect(url).toContain('scope=all')
+      return {generation:'g',event:{...old,import_stop:{result:'输出状态无法确认',disconnected:true}}}
+    }
+    return {generation:'g',events:url.includes('scope=all') ? [old,current] : [current]}
+  })
+  mocks.store = reactive({selectedBusId:'a', state:{connection:'DISCONNECTED'}, config:{topology:{channels:{}}},
+    lastSample:null, sampleAvailability:'waiting', canManage:true, get})
+  const page = mount(DiagnosticsPage, {props:{active:true},global:{stubs:{CommunicationSettings:true,
+    HelpTip:true,TimePlot:{props:['eventTimes'],template:'<span class="marks">{{eventTimes}}</span>'}}}})
+  await flushPromises()
+  expect(page.text()).not.toContain('旧总线')
+  const select = page.get('select[aria-label="查看、导出与清空范围"]')
+  await select.setValue('all')
+  await flushPromises()
+  expect(page.text()).toContain('旧总线')
+  expect(page.text()).toContain('清空所有总线诊断')
+  expect(page.get('a[href*="diagnostics/export"]').attributes('href')).toContain('scope=all')
+  expect(JSON.parse(page.get('.marks').text())).toEqual([4])
+  const oldDetail = page.findAll('details.event').find(d=>d.text().includes('旧总线'))!
+  ;(oldDetail.element as HTMLDetailsElement).open = true
+  await oldDetail.trigger('toggle')
+  await flushPromises()
+  expect(oldDetail.text()).toContain('输出状态无法确认')
+  mocks.store.selectedBusId = 'b'
+  await flushPromises()
+  expect((select.element as HTMLSelectElement).value).toBe('bus')
+  expect(page.text()).not.toContain('旧总线')
+  expect(page.get('a[href*="diagnostics/export"]').attributes('href')).toContain('scope=bus')
+})
+
 describe('实时曲线上的调度漏期', () => {
   function series(schedule: number[]) {
     const rows = schedule.map((scheduled_seq, i) => ({

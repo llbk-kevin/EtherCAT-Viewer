@@ -12,6 +12,7 @@ import pytest
 from starlette.websockets import WebSocketDisconnect
 
 from test_adapters import INTERFACE, OTHER_GUID, adapter
+from test_bus_manager import zero_status
 from test_bridge_integrity import bridge_with_cards
 from test_service_lifecycle import ModelRuntime, incoming
 from viewer import adapters
@@ -48,6 +49,11 @@ class ProtectionModel(ModelRuntime):
         self.bridge.status = lambda: {}
         self.bridge.suspend = Mock()
         self.bridge_request = AsyncMock(wraps=self.bridge_request)
+
+    async def bridge_request(self, action, args):
+        if action == "zero":
+            return zero_status(self.settings.data["id"])
+        return await super().bridge_request(action, args)
 
 
 @asynccontextmanager

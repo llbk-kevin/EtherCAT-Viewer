@@ -1117,12 +1117,24 @@ async def config(request:Request):
 
 @app.get("/api/diagnostics/history")
 async def history(request:Request,start:float|None=None,end:float|None=None,limit:int=4000):
-    return await asyncio.to_thread(request.app.state.service.runtime(request.query_params.get("bus_id")).history.query,start,end,limit)
+    samples = request.app.state.service.runtime(request.query_params.get("bus_id")).history
+    try:
+        return await asyncio.to_thread(samples.query,start,end,limit)
+    except (ValueError, OverflowError) as exc:
+        raise HTTPException(422, "诊断时间范围无效") from exc
+
+
+def event_scope(request):
+    scope = request.query_params.get("scope", "bus")
+    if scope not in ("bus", "all"):
+        raise HTTPException(400, "请选择本总线或所有总线")
+    return request.query_params.get("bus_id") if scope == "bus" else None
+
 
 @app.get("/api/events")
 async def events(request:Request,category:str="",after:int=0,offset:int=0,limit:int=2000,version:str=""):
     journal = request.app.state.service.journal
-    selected_bus = request.query_params.get("bus_id")
+    selected_bus = event_scope(request)
     with journal.lock:
         stamp = f"{journal.generation}/{journal.summary_revision}/{selected_bus}/{category}/{after}/{offset}/{limit}"
         if stamp == version:
@@ -1137,9 +1149,9 @@ async def events(request:Request,category:str="",after:int=0,offset:int=0,limit:
 async def event_detail(event_id:str,request:Request,generation:str|None=None):
     journal = request.app.state.service.journal
     generation = generation or journal.generation
+    selected_bus = event_scope(request)
     try:
         detail = await asyncio.to_thread(journal.detail,event_id,generation)
-        selected_bus = request.query_params.get("bus_id")
         if selected_bus and detail.get("bus_id") != selected_bus:
             raise KeyError("当前总线下没有此事件")
         return dict(event=detail,generation=generation)
@@ -1334,7 +1346,15 @@ async def execute_command(command:Command,request:Request,*,revoked=()):
             extra.update(await service.apply_settings(changes,plan["changes"]))
         elif action == "config_save":
             if hasattr(manager,"import_configuration") and "buses" in args["config"]:
-                extra["document"] = await manager.import_configuration(args["config"],args["revision"])
+                before = getattr(manager, "last_import_stop", None)
+                try:
+                    extra["document"] = await manager.import_configuration(args["config"], args["revision"])
+                except (OSError, ValueError, RuntimeError) as exc:
+                    evidence = getattr(manager, "last_import_stop", None)
+                    if evidence is before or not evidence:
+                        raise
+                    raise HTTPException(409, dict(message=f"导入未完成，请核对配置与各总线状态。{exc}",
+                                                  bus_results=evidence)) from exc
                 extra["bus_results"] = manager.last_import_stop
                 service = manager.runtime()
                 extra.update(config=service.settings.data,selected_bus_id=service.settings.data["id"])
@@ -1412,7 +1432,8 @@ async def execute_command(command:Command,request:Request,*,revoked=()):
                 service.manual_lock = False
         else:
             raise HTTPException(400,"当前管理服务不支持此网页操作")
-        if action not in _update_actions and action not in ("claim","calibration_two_point","clear_diagnostics","apply_settings"):
+        if (action not in _update_actions and action not in ("claim","calibration_two_point","clear_diagnostics","apply_settings")
+                and not (action == "zero" and "bus_results" in extra)):
             labels = {"connect":"连接接口","disconnect":"断开接口","zero":"全部清零并锁定","arm":"允许网页控制","lock_channel":"清零并锁定通道","set_output":"应用输出目标","wave":"启动波形","stop_wave":"停波清零","record_start":"开始记录","record_stop":"停止记录","bridge_save":"保存虚拟卡配置","bridge_start":"开始监听虚拟卡","bridge_stop":"停止虚拟卡","bridge_authorize":"授权 TCP 控制","apply_settings":"应用参数","config_save":"保存配置","open_config_directory":"打开配置文件夹"}
             service.journal.log("control",labels.get(action,"管理操作"),operation=action,channels=args.get("channels"))
         result = dict(id=command.id,ok=True,result=service.status_for(token),**extra)
