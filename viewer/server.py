@@ -29,6 +29,7 @@ from .calibration import two_point, engineering_voltage
 from .console import BusConsole, console_message, log_stop
 from .diagnostics import History, Journal, ClipTracker
 from .recording import RecordingSession, csv_rows
+from .releases import update_command
 from .alarms import ChannelAlarms
 from .supervision import TaskHealth
 from .requests import (SINGLE_STEP_DEVICE_ACTIONS, RequestLedger, StaleWrite, SupersededWrite, WriteIntent, advance_write_scope,
@@ -61,13 +62,14 @@ _PRIORITY_ACTIONS = frozenset({"zero", "disconnect", "bridge_release", "bridge_r
 _BOOT_ADMISSION_ERRORS = {"等待通信连续正常 1 秒", "等待输出看门狗回读确认", "已有控制命令正在等待回执"}
 _web_device_actions = frozenset({"arm", "lock_channel", "set_output", "wave", "stop_wave",
                                  "encoder_preset", "zero", "disconnect"})
-_web_actions = _web_device_actions | {
+_update_actions = {"check_update","download_update","show_update"}
+_web_actions = _web_device_actions | _update_actions | {
     "claim", "bus_add", "bus_remove", "bus_rename", "scan", "confirm_topology", "connect",
     "preview_settings", "apply_settings", "config_save", "recovery_preview", "set_period", "calibration_two_point",
     "open_config_directory", "clear_diagnostics", "maintenance_read", "record_start", "record_stop",
     "bridge_preset", "bridge_save", "bridge_start", "bridge_authorize", "bridge_stop",
 }
-_unscoped_actions = {"claim", "zero", "disconnect", "clear_diagnostics", "open_config_directory",
+_unscoped_actions = _update_actions | {"claim", "zero", "disconnect", "clear_diagnostics", "open_config_directory",
                      "preview_settings", "calibration_two_point"}
 
 
@@ -1259,7 +1261,7 @@ async def execute_command(command:Command,request:Request,*,revoked=()):
         return dict(id=command.id,ok=True,result=service.status_for(token))
     if service.controller != token:
         raise HTTPException(403,"本页为只读，请先切换管理到本页")
-    if getattr(getattr(service,"settings",None), "error", "") and action not in {
+    if getattr(getattr(service,"settings",None), "error", "") and action not in _update_actions | {
             "recovery_preview", "config_save", "zero", "disconnect", "open_config_directory",
             "record_stop", "bridge_stop", "clear_diagnostics"}:
         raise HTTPException(409,"本机配置无法读取，请先在系统设置中恢复备份或重建配置")
@@ -1294,6 +1296,14 @@ async def execute_command(command:Command,request:Request,*,revoked=()):
                 extra["proposed"] = settings_defaults()
             else:
                 raise ValueError("请选择有效备份或默认配置")
+        elif action in _update_actions:
+            # No user-supplied path, URL or executable can reach the downloader.
+            allowed = {"bus_id","connection_epoch"}
+            if action=="download_update":
+                allowed.add("version")
+            if args.keys()-allowed:
+                raise ValueError("更新入口只允许使用项目正式版本")
+            extra["update"] = await asyncio.to_thread(update_command,action,args.get("version"))
         elif action == "open_config_directory":
             await asyncio.to_thread(open_config_directory)
         elif action == "clear_diagnostics":
@@ -1402,7 +1412,7 @@ async def execute_command(command:Command,request:Request,*,revoked=()):
                 service.manual_lock = False
         else:
             raise HTTPException(400,"当前管理服务不支持此网页操作")
-        if action not in ("claim","calibration_two_point","clear_diagnostics","apply_settings"):
+        if action not in _update_actions and action not in ("claim","calibration_two_point","clear_diagnostics","apply_settings"):
             labels = {"connect":"连接接口","disconnect":"断开接口","zero":"全部清零并锁定","arm":"允许网页控制","lock_channel":"清零并锁定通道","set_output":"应用输出目标","wave":"启动波形","stop_wave":"停波清零","record_start":"开始记录","record_stop":"停止记录","bridge_save":"保存虚拟卡配置","bridge_start":"开始监听虚拟卡","bridge_stop":"停止虚拟卡","bridge_authorize":"授权 TCP 控制","apply_settings":"应用参数","config_save":"保存配置","open_config_directory":"打开配置文件夹"}
             service.journal.log("control",labels.get(action,"管理操作"),operation=action,channels=args.get("channels"))
         result = dict(id=command.id,ok=True,result=service.status_for(token),**extra)
