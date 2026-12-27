@@ -941,6 +941,10 @@ json Engine::Impl::connect(const std::string& interface) {
 
 void Engine::Impl::enter_op() {
     control.configure(*config);
+    // A replacement process has no record of the previous manual locks.
+    // Start every OP session interlocked. Only a newly acknowledged grant
+    // can enable that channel's configured nonzero bus-failure substitute.
+    control.zero();
     lock_mask.resize(ao.size());
     capture_locks();
     bus->zero_interlocks(lock_mask);

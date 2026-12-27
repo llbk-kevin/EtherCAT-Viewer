@@ -666,6 +666,43 @@ void zero_interlock_failure_tests() {
     }
 }
 
+void partial_substitute_fault_and_master_replacement() {
+    const auto zero=uint16_t(dac_raw(-.5));
+    for (bool protection_ack : {true,false}) {
+        sim={};
+        {
+            Hardware bus(adapter);
+            configure_interlocks(bus,lock_all);
+            expect(bus.exchange(interlock_zeros).zero_ack && !bus.zero_interlocks(unlock_all) &&
+                   sim.params[{0x8000,0x13}]==uint16_t(dac_raw(1)) && sim.params[{0x8020,0x13}]==0,
+                   "expected one partially restored substitute before the lost PDOs");
+            expect_substitute_writes(sim.receives,{0x8000});
+            sim.wkc=1;
+            for (int i=0;i<3;++i) expect(!bus.exchange(interlock_zeros).zero_ack,"bad ordinary WKC acknowledged zero");
+            sim.wkc=protection_ack ? 2 : EC_NOFRAME;
+            expect(bus.exchange(interlock_zeros).zero_ack==protection_ack,"incorrect protection PDO receipt");
+            if (protection_ack) {
+                expect(bus.zero_interlocks(lock_all) && sim.params[{0x8000,0x13}]==zero,
+                       "acknowledged protection did not roll back the partially restored substitute");
+                expect_substitute_writes(sim.receives,{0x8000});
+            } else {
+                rejects([&]{ bus.zero_interlocks(lock_all); });
+            }
+            const auto receipts=sim.receives;
+            expect(!bus.close(false) && !sim.opened && sim.state==EC_STATE_INIT &&
+                   sim.receives==receipts && sim.op_sdos.empty(),
+                   "fault close manufactured a zero ACK or changed the per-channel protection");
+        }
+        // Preserve the simulated terminal registers across the change of master.
+        sim.wkc=2;
+        Hardware replacement(adapter);
+        configure_interlocks(replacement,lock_all);
+        expect(sim.params[{0x8000,0x13}]==zero && sim.params[{0x8020,0x13}]==0 &&
+               sim.last_frame[0]==dac_raw(-.5) && replacement.close(),
+               "replacement master left the unconfirmed nonzero substitute in place");
+    }
+}
+
 void watchdog_tests() {
     sim = {};
     sim.ao_count = 0;
@@ -1115,6 +1152,7 @@ void process_image_evidence_tests() {
 int main() {
     try { codec_tests(); hardware_tests(); attached_hardware_tests();
           zero_interlock_tests(); zero_interlock_station_isolation(); zero_interlock_failure_tests();
+          partial_substitute_fault_and_master_replacement();
           watchdog_tests(); esc_access_evidence_tests(); sdo_access_evidence_tests();
           identity_verification_tests(); final_pdo_identity_verification_tests(); process_image_evidence_tests(); }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
