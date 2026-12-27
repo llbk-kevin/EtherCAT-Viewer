@@ -12,7 +12,7 @@ import tempfile
 
 from viewer import __version__
 from viewer.frontend import build as frontend_build
-from viewer.native.build import patch_inputs
+from viewer.native.build import patch_inputs, source_hashes
 from viewer.native.paths import ATOMIC_NAME, BUNDLE_DIR, CORE_NAME
 from viewer.paths import FRONTEND_BUNDLE_DIR
 
@@ -51,16 +51,6 @@ def build_lock(directory):
 
 def write_json(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-
-
-def source_hashes(root):
-    native = root / BUNDLE_DIR
-    patches = sorted(path for path in (native / "patches").glob("*") if path.is_file())
-    tests = sorted(path for path in (native / "tests").glob("*") if path.suffix in {".c", ".cpp", ".py"})
-    inputs = [native / "CMakeLists.txt", native / "build.py", native / "dependencies.json",
-              *sorted((native / "src").glob("*.cpp")), *sorted((native / "include").glob("*.hpp")),
-              *patches, *tests]
-    return {source.relative_to(root).as_posix(): file_hash(source) for source in inputs}
 
 
 def application_inputs(root):
@@ -227,7 +217,23 @@ def publish(staging, dist, manifest, application, *, frontend=None):
     print(f"SHA-256: {digest}")
 
 
-def assemble():
+def smoke_test(exe, staging):
+    """从含中文和空格的路径自检，不运行主站、浏览器或读写用户设置。"""
+    home = staging/"中文 路径自检"
+    home.mkdir()
+    portable = home / exe.name
+    shutil.copyfile(exe,portable)
+    env = {k:v for k,v in os.environ.items() if not k.startswith(("PYTHON","ETHERCAT_","PIP_"))}
+    env.update(LOCALAPPDATA=str(home),TEMP=str(home),TMP=str(home),
+               PATH=str(Path(env["SystemRoot"])/"System32") if "SystemRoot" in env else str(Path(env["SYSTEMROOT"])/"System32"))
+    result = subprocess.run([portable,"--verify-install"], cwd=home, env=env, timeout=90,
+                            capture_output=True, creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+    if result.returncode or f"viewer-package-ok {__version__}".encode() not in result.stdout:
+        raise RuntimeError(f"中文路径下的离线自检失败，返回码 {result.returncode}，{result.stderr[-1200:]!r}")
+    print("已通过中文路径和独立离线资源自检",flush=True)
+
+
+def assemble(*, smoke_only=False):
     from PyInstaller.archive.readers import CArchiveReader
 
     build = ROOT / "build/native"
@@ -251,6 +257,7 @@ def assemble():
             raise RuntimeError("原生源码在复制期间发生变化，请重新构建。")
         subprocess.run([sys.executable, "-P", "-X", "utf8", checkout / BUNDLE_DIR / "build.py",
                         "--source-cache", ROOT / ".tooling/native-core/sources",
+                        *(["--development"] if smoke_only else []),
                         "--target", "ethercat-core", "viewer-atomic"], cwd=checkout, check=True)
         manifest = stage_native(ROOT, checkout / "build/native", payload, sources)
         archive_dir = staging / "dist"
@@ -263,9 +270,11 @@ def assemble():
         verify_embedded(archive, manifest)
         verify_frontend(archive, frontend)
         verify_python_modules(archive)
+        smoke_test(archive_dir / ASSET, staging)
         if source_hashes(ROOT) != sources or application_inputs(ROOT) != app_sources:
             raise RuntimeError("源码或打包资源在构建期间发生变化，请重新构建。")
-        publish(archive_dir, ROOT / "dist", manifest, application, frontend=frontend)
+        if not smoke_only:
+            publish(archive_dir, ROOT / "dist", manifest, application, frontend=frontend)
     workspace.cleanup()
 
 
@@ -275,8 +284,12 @@ def main():
     if sys.argv[1:] == ["--assemble"]:
         assemble()
         return
+    if sys.argv[1:] == ["--ci-smoke"]:
+        with build_lock(ROOT / "build/native"):
+            assemble(smoke_only=True)
+        return
     if sys.argv[1:]:
-        raise SystemExit("用法：python build-windows.py")
+        raise SystemExit("用法：python build-windows.py [--ci-smoke]")
     env = ROOT / ".tooling/package-venv"
     python = env / "Scripts/python.exe"
     with build_lock(ROOT / "build/native"):
