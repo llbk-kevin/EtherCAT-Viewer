@@ -343,3 +343,34 @@ def test_actual_engine_wire_ordinary_current_and_safety_confirmation_are_consist
     assert fault["last_exchange_confirmation"]["requested"] == [-.5]
     assert fault["output_confirmation"]["state"] == "unknown" and fault["output_confirmation"]["last_ack"] == [-.5]
     assert fault["safety_receipt"]["wkc"] == 3 and fault["safety_receipt"]["requested"] == [-.5]
+    match_frontend_contract(views)
+
+
+def match_frontend_contract(views):
+    """真实 C++ 模型帧经管理层、CSV 和扩展状态接口进入同一个 Vue 回放用例。"""
+    import asyncio
+    from test_bridge_integrity import bridge_with_cards
+    from test_bridge_metadata import request
+    from viewer.bridge import protocol
+    from viewer.recording import csv_header, csv_rows
+
+    captured = ",".join(csv_header(0, 1)) + "\n" + csv_rows(views, "offline-engine").replace("\r\n", "\n")
+    shared = Path(__file__).parent / "frontend/receipt-sequence.csv"
+    assert shared.read_text(encoding="utf-8") == captured
+
+    async def check_status():
+        bridge, (client,) = bridge_with_cards("extended")
+        bridge.bus_id = "bus"
+        client.card.config.update(ao=["ao0"], ao_writable=[False])
+        for row in views:
+            bridge.source_status = dict(row, connection="OP")
+            bridge.last_source_ns = time.perf_counter_ns()
+            reply = await request(client, protocol.STATUS)
+            source = reply["source"]
+            assert source["cycle_seq"] == row["cycle_seq"]
+            assert source["output_confirmation"] == row["output_confirmation"]
+            assert source["safety_receipt"] == row["safety_receipt"]
+            # 历史目标和保护回执均不能把失效周期变成有效电压。
+            assert reply["cards"][0]["physical_ao"] == row["ao"]
+
+    asyncio.run(check_status())
