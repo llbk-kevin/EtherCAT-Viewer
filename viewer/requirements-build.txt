@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 # 独立的 Windows 打包环境。
 -r ../requirements.txt
 altgraph==0.17.5 --hash=sha256:f3a22400bce1b0c701683820ac4f3b159cd301acab067c51c653e06961600597

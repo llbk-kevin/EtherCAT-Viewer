@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 # 测试与 CMake 工具，生产环境无需安装。
 -r ../requirements.txt
 cmake==4.4.3 --hash=sha256:708ad6b662ee89d3eb2eac02a1afba20ca653139cbe769fed046124d0c6bc050

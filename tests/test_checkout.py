@@ -127,6 +127,17 @@ def test_runtime_lock_covers_transitive_versions_and_new_install(monkeypatch):
     assert not launch.meets_requirements(path)
 
 
+@pytest.mark.parametrize("name", ["requirements.txt", "tests/requirements.txt", "viewer/requirements-build.txt"])
+def test_windows_pip_can_identify_utf8_before_chinese_comments(name):
+    # pip 24.2 在未指定编码时会使用系统代码页读取依赖清单。
+    import io
+    import tokenize
+    data = (check.ROOT / name).read_bytes()
+    assert data.splitlines()[0] == b"# -*- coding: utf-8 -*-"
+    encoding, _ = tokenize.detect_encoding(io.BytesIO(data).readline)
+    assert data.decode(encoding) == data.decode("utf-8")
+
+
 def test_incomplete_lock_is_never_an_empty_success(tmp_path):
     path = tmp_path / "bad.txt"
     for content in ("# no pins", "library==1.0", "a==1 --hash=sha256:" + "0"*64 + "\na==1 --hash=sha256:" + "1"*64):
