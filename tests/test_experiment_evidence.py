@@ -6,6 +6,7 @@ import pytest
 
 from experiments import evidence, milestones, trace
 from experiments.__main__ import main
+from benchmark_offline import comparable_length
 
 
 def ecvt(tmp_path, version, *, dropped=False, altered=None):
@@ -125,3 +126,17 @@ def test_trace_cli_accepts_no_format_supplied_by_user(tmp_path):
     assert not output.exists()
     assert main(["trace", str(file), "--expected-wkc", "10", "--output", str(output)]) == 0
     assert evidence.read_record(output)["unknown_wkc"] == 1
+
+
+@pytest.mark.parametrize("stamp", [100_001, 10**13, 10**14, 10**14-1, 10**16])
+def test_normalized_frame_length_matches_wire_after_changing_only_clock_width(stamp):
+    from viewer.bridge.protocol import data_frame
+    fixed = dict(sequence=52, logical_interval_ns=10_000_000.0, unit="°C")
+    def meta(start):
+        return dict(fixed, host_send_ns=start, host_return_ns=start+1000, logical_start_ns=start)
+    model = meta(stamp)
+    before = data_frame(model, bytes(2))
+    assert comparable_length(len(before), model) == len(data_frame(meta(10**13), bytes(2)))
+    assert data_frame(model, bytes(2)) == before
+    with pytest.raises(ValueError):
+        comparable_length(len(before), dict(model, host_return_ns=None))
