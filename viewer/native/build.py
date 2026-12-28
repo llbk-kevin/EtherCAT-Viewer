@@ -8,9 +8,6 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import time
-import urllib.error
-import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -22,6 +19,7 @@ DEPS = BUILD / "_deps"
 LOCK = json.loads((HERE / "dependencies.json").read_text(encoding="utf-8"))
 COMPONENTS = ("ethercat-core.exe", "viewer-atomic.dll")
 STAMP = "viewer-build.json"
+JSON_LICENSE = Path("licenses/nlohmann-json-LICENSE.MIT")
 
 
 def digest(path):
@@ -33,6 +31,9 @@ def source_hashes(root):
     """源码启动和单文件打包共用相同的原生输入集合。"""
     native = root / "viewer/native"
     inputs = [native / "CMakeLists.txt", native / "build.py", native / "dependencies.json"]
+    # --ensure 命中缓存前也要验证原件，缺失或哈希不符不得使用旧二进制。
+    lock = json.loads((native / "dependencies.json").read_text(encoding="utf-8"))
+    inputs.extend(verified_sources(root, lock).values())
     for folder, suffixes in (("src", {".cpp", ".c"}), ("include", {".hpp", ".h"}),
                              ("tests", {".c", ".cpp", ".py"}), ("patches", None)):
         inputs.extend(p for p in (native / folder).glob("*")
@@ -69,55 +70,25 @@ def build_guard(directory):
         yield
 
 
-def download_source(entry, destination):
-    # 临时限流时可从同一项目、同一标签的官方内容接口下载。任一来源的
-    # 内容校验失败都立即停止，禁止复用上次请求的尾部或放宽摘要校验。
-    urls = [entry["url"]]
-    if entry.get("contents_url"):
-        urls.append(entry["contents_url"])
-    for attempt in range(3):
-        url = urls[attempt % len(urls)]
-        headers = {"User-Agent": "EtherCAT-Viewer-source-build"}
-        if url == entry.get("contents_url"):
-            headers["Accept"] = "application/vnd.github.raw+json"
-        try:
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=45) as src, destination.open("wb") as out:
-                size = 0
-                while chunk := src.read(256 * 1024):
-                    size += len(chunk)
-                    if size > 64 * 1024 * 1024:
-                        raise ValueError("单项原生依赖下载超过 64 MiB")
-                    out.write(chunk)
-            return
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
-            if isinstance(exc, urllib.error.HTTPError):
-                exc.close()
-                if exc.code not in (408, 429, 500, 502, 503, 504):
-                    raise
-            if attempt == 2:
-                raise RuntimeError(f"原生依赖 {entry['file']} 下载失败，请核对网络或按第 06 篇恢复缓存。") from exc
-            print(f"{entry['file']} 下载暂时失败，将重试第 {attempt + 1} 次。", flush=True)
-            time.sleep(1 << attempt)
+def dependency_paths(root, lock):
+    """锁中的 file 记录上游原名，目录只由项目定义。"""
+    vendor = root / "viewer/native/third_party"
+    filename = lock["soem"]["file"]
+    if not filename.endswith(".tar.gz") or Path(filename).name != filename:
+        raise ValueError("SOEM 源码文件名无效")
+    return {"soem": vendor / "soem" / filename,
+            "json": vendor / "nlohmann/json.hpp",
+            "json_license": root / JSON_LICENSE}
 
 
-def verified_source(entry, cache):
-    path = cache / entry["file"]
-    if path.exists():
-        if hashlib.sha256(path.read_bytes()).hexdigest() != entry["sha256"]:
-            raise ValueError(f"依赖缓存 SHA-256 不符：{path}")
-        return path
-    cache.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=cache, delete=False) as tmp:
-        download = Path(tmp.name)
-    try:
-        download_source(entry, download)
-        if digest(download) != entry["sha256"]:
-            raise ValueError(f"下载 SHA-256 不符：{entry['url']}")
-        download.replace(path)
-    finally:
-        download.unlink(missing_ok=True)
-    return path
+def verified_sources(root, lock):
+    paths = dependency_paths(root, lock)
+    for key, path in paths.items():
+        if not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
+            raise FileNotFoundError(f"仓库缺少正常的原生依赖文件 {path}，请从相同提交恢复。")
+        if digest(path) != lock[key]["sha256"]:
+            raise ValueError(f"原生依赖 SHA-256 不符 {path}，请检查 Git 原件和换行规则。")
+    return paths
 
 
 def write_changed(path, data):
@@ -199,9 +170,10 @@ def soem_patch_outputs(package, source_dir, soem, patch_dir):
     return outputs
 
 
-def prepare(cache):
+def prepare():
+    inputs = verified_sources(ROOT, LOCK)
     soem = LOCK["soem"]
-    archive = verified_source(soem, cache)
+    archive = inputs["soem"]
     source_dir = f"{soem['distribution']}-{soem['version']}"
     with tarfile.open(archive, mode="r:gz") as package:
         patched = soem_patch_outputs(package, source_dir, soem, HERE / "patches")
@@ -215,7 +187,7 @@ def prepare(cache):
     for name, data in patched.items():
         write_dependency(name, data)
     for key, relative in [("json", "nlohmann/json.hpp"), ("json_license", "nlohmann/LICENSE.MIT")]:
-        write_dependency(relative, verified_source(LOCK[key], cache).read_bytes())
+        write_dependency(relative, inputs[key].read_bytes())
     # 协议与 Python 3.12 str.isprintable 使用同一 Unicode 分类（包括补充平面）。
     lines = []
     start = None
@@ -231,7 +203,6 @@ def prepare(cache):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source-cache", type=Path, default=ROOT / ".tooling/native-core/sources")
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--fresh", action="store_true", help="重新探测固定工具链并生成 CMake 配置")
     parser.add_argument("--target", nargs="+")
@@ -241,7 +212,7 @@ def main():
     options = parser.parse_args()
     if options.ensure:
         if options.test or options.fresh or options.target or options.prepare_only:
-            parser.error("--ensure 只可配合 --development 和 --source-cache 使用")
+            parser.error("--ensure 只可配合 --development 使用")
         options.target = ["ethercat-core", "viewer-atomic"]
     with build_guard(BUILD):
         build(options)
@@ -255,7 +226,7 @@ def build(options):
     cached = cache_matches(BUILD, sources, development=options.development)
     if options.ensure and cached:
         return
-    prepare(options.source_cache)
+    prepare()
     if options.prepare_only:
         return
     cmake = shutil.which("cmake")

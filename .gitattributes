@@ -1,0 +1,13 @@
+# 跨平台检出保留构建输入和测试数据的可复现换行，Windows 启动入口使用 CRLF。
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+*.png binary
+*.jpg binary
+*.webp binary
+*.ico binary
+
+# 上游归档、头文件和许可按原件 SHA-256 校验。保留上游行末空格。
+viewer/native/third_party/soem/*.tar.gz binary
+viewer/native/third_party/nlohmann/json.hpp -text -diff -whitespace
+licenses/nlohmann-json-LICENSE.MIT -text -whitespace

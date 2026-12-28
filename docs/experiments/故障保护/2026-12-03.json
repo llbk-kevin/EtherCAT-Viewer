@@ -1,0 +1,422 @@
+{
+ "schema": 1,
+ "cases": [
+  {
+   "mode": "frozen_source_service_and_archived_native",
+   "passed": true,
+   "trial": "loop-stall-20261203T093054Z-602e442f",
+   "source_head": "e5ce18be643f9c37a714ea386707838cac538367",
+   "source_sha256": "230584d650678c12a2142191d8c139a41a3130b60ec4c9b9da1afc7234b3de4a",
+   "fault": {
+    "exitcode": 0,
+    "passed": true,
+    "actual_native_reason": "service_lease_lost",
+    "lock_released": true,
+    "final_mutex_released": true,
+    "forced_service": false,
+    "forced_native": false,
+    "shutdown": {
+     "reason": "service_lease_lost",
+     "was_online": true,
+     "cycle_seq": 309,
+     "zero_requested": true,
+     "zero_acknowledged": true,
+     "source_drops": 0,
+     "lost_events": 0
+    },
+    "hashes": {
+     "backend-shutdown.jsonl": "c7daa8bd527d6814b0e81bb0b2c99a2b6638fc0d92c3fd080c2aa15d5c005f81",
+     "events.jsonl": "52532cee61d7d5fd126affa40d91998d6add2c2c1e1312e38d0789b3765d5811",
+     "phase.json": "0faa8e8cfec27945bd941351c7b23f37b663d24df8f79c19b7392829e47eca9c"
+    },
+    "events": [
+     {
+      "time": "2026-12-03T17:31:08.718+08:00",
+      "category": "connection",
+      "event": "native_cleanup",
+      "severity": "info",
+      "message": "原生通信进程已退出",
+      "cycle_seq": null
+     }
+    ]
+   },
+   "restart": {
+    "exitcode": 0,
+    "passed": true,
+    "actual_native_reason": "requested",
+    "lock_released": true,
+    "final_mutex_released": true,
+    "forced_service": false,
+    "forced_native": false,
+    "shutdown": {
+     "reason": "requested",
+     "was_online": true,
+     "cycle_seq": 168,
+     "zero_requested": true,
+     "zero_acknowledged": true,
+     "source_drops": 0,
+     "lost_events": 0
+    },
+    "hashes": {
+     "backend-shutdown.jsonl": "c5da30dc096dedfee5424c67abb25b43c3ae7812aee907a565342a5700559a67",
+     "events.jsonl": "bf70161b258063a92fab5f923ca2869399291204bfade578c776f0ef27809414",
+     "phase.json": "b3d1dfbd850e41ab799a10e606e5c06d0d8c066347a3ee37d5c4b44a2e057d3e"
+    },
+    "events": [
+     {
+      "time": "2026-12-03T17:31:23.775+08:00",
+      "category": "connection",
+      "event": "native_cleanup",
+      "severity": "info",
+      "message": "原生通信进程已退出",
+      "cycle_seq": null
+     }
+    ]
+   }
+  },
+  {
+   "mode": "frozen_source_service_and_archived_native",
+   "passed": false,
+   "trial": "parent-exit-20261203T092916Z-0c08863f",
+   "source_head": "e5ce18be643f9c37a714ea386707838cac538367",
+   "source_sha256": "6216cb5fc688a5eed65322ca22043b247fc1ec71e9add44b9d61dbad59b682b8",
+   "fault": {
+    "exitcode": 81,
+    "passed": true,
+    "actual_native_reason": "ipc_disconnected",
+    "lock_released": true,
+    "final_mutex_released": true,
+    "forced_service": false,
+    "forced_native": false,
+    "shutdown": {
+     "reason": "ipc_disconnected",
+     "was_online": true,
+     "cycle_seq": 111,
+     "zero_requested": true,
+     "zero_acknowledged": true,
+     "source_drops": 0,
+     "lost_events": 0
+    },
+    "hashes": {
+     "backend-shutdown.jsonl": "73b92873bdd5e19dd7b451eb4a8027949336ad3387ead523f23bd9391f59a7c1",
+     "events.jsonl": "915bddf1b4f385c6e61f12beb44d2fff6b4cdace89433edd7d4c0dc7f0d550de",
+     "phase.json": "f4d8fee60f93bafbd68527ed4c108023aa286cbb6ddb80fe8bbfce9f5b3fc332"
+    },
+    "events": []
+   },
+   "restart": {
+    "exitcode": -15,
+    "final_mutex_released": true,
+    "forced_service": true,
+    "forced_native": false,
+    "shutdown": {
+     "reason": "requested",
+     "was_online": false,
+     "cycle_seq": 0,
+     "zero_requested": false,
+     "zero_acknowledged": null,
+     "source_drops": 0,
+     "lost_events": 0
+    },
+    "hashes": {
+     "backend-shutdown.jsonl": "1e8487b71e60f76bd1c25bacda9e32f6699c2faee7ace235d219c43610669081",
+     "events.jsonl": "0324f0b9d9fa95148c49ed07aea4a46a76e75fe7f1600ea8a08220ad1f8a79ed",
+     "phase.json": "145cee8cf6b2ca0b098312ab0d6dbd11ac579c206473a153455f68e025ccd7c0"
+    },
+    "events": [
+     {
+      "time": "2026-12-03T17:29:36.470+08:00",
+      "category": "connection",
+      "severity": "error",
+      "message": "slave 2 SDO read 0x8000:0x02 (configure): WKC 0/1",
+      "cycle_seq": null
+     },
+     {
+      "time": "2026-12-03T17:29:36.511+08:00",
+      "category": "connection",
+      "event": "native_cleanup",
+      "severity": "info",
+      "message": "原生通信进程已退出",
+      "cycle_seq": null
+     }
+    ]
+   }
+  },
+  {
+   "mode": "frozen_source_service_and_archived_native",
+   "passed": true,
+   "trial": "ring-stall-20261203T093222Z-686fbd20",
+   "source_head": "e5ce18be643f9c37a714ea386707838cac538367",
+   "source_sha256": "409ad880ed672cbe289c12b4aa93b8546032dc0ed75da6ceb4f4674ab0da4fed",
+   "fault": {
+    "exitcode": 0,
+    "passed": true,
+    "actual_native_reason": "service_lease_lost",
+    "lock_released": true,
+    "final_mutex_released": true,
+    "forced_service": false,
+    "forced_native": false,
+    "shutdown": {
+     "reason": "service_lease_lost",
+     "was_online": true,
+     "cycle_seq": 500,
+     "zero_requested": true,
+     "zero_acknowledged": true,
+     "source_drops": 0,
+     "lost_events": 0
+    },
+    "hashes": {
+     "backend-shutdown.jsonl": "c4b7958a824e4eca6e72b0422c60fa1a9f0602e6d50f54eabd99a1b148774c5b",
+     "events.jsonl": "c9a384c3ab17b5a900687974c9abef03b8997de76430ae282b02bd3751c860af",
+     "phase.json": "7c75b0506c202bbd09d0864a677556a1b802442270320c7ea8b0ddd91c1a8207"
+    },
+    "events": [
+     {
+      "time": "2026-12-03T17:32:37.476+08:00",
+      "category": "connection",
+      "event": "native_cleanup",
+      "severity": "info",
+      "message": "原生通信进程已退出",
+      "cycle_seq": null
+     }
+    ]
+   },
+   "restart": {
+    "exitcode": 0,
+    "passed": true,
+    "actual_native_reason": "requested",
+    "lock_released": true,
+    "final_mutex_released": true,
+    "forced_service": false,
+    "forced_native": false,
+    "shutdown": {
+     "reason": "requested",
+     "was_online": true,
+     "cycle_seq": 113,
+     "zero_requested": true,
+     "zero_acknowledged": true,
+     "source_drops": 0,
+     "lost_events": 0
+    },
+    "hashes": {
+     "backend-shutdown.jsonl": "c03cb36901a62556ba7492cf9c8c5f4f0e02d97ef11c2e52626e854c71c43001",
+     "events.jsonl": "26b5ff60de4487cd007556bf0199fbe7baffa8647743e2d77d5a75d9323bea55",
+     "phase.json": "332856f7ab0762f6976d3d2df17a8d25b37e7939b0d15a2dfaada97cbc747c32"
+    },
+    "events": [
+     {
+      "time": "2026-12-03T17:32:49.336+08:00",
+      "category": "connection",
+      "event": "native_cleanup",
+      "severity": "info",
+      "message": "原生通信进程已退出",
+      "cycle_seq": null
+     }
+    ]
+   }
+  },
+  {
+   "mode": "frozen_source_service_and_archived_native",
+   "passed": false,
+   "trial": "slow-client-20261203T093351Z-f7257d2f",
+   "source_head": "e5ce18be643f9c37a714ea386707838cac538367",
+   "source_sha256": "a424725529caa0ff7062dbece8b4d71923a24bc0ed96a7d656d9c2cf5da7e367",
+   "fault": {
+    "exitcode": 1,
+    "final_mutex_released": true,
+    "forced_service": false,
+    "forced_native": false,
+    "shutdown": {
+     "reason": "requested",
+     "was_online": true,
+     "cycle_seq": 1400,
+     "zero_requested": true,
+     "zero_acknowledged": true,
+     "source_drops": 0,
+     "lost_events": 0
+    },
+    "hashes": {
+     "backend-shutdown.jsonl": "00d9e2a5c20271081bef4b31d8bdf9f304d9c6df8bbb337298d4eda29079cb5c",
+     "events.jsonl": "83caebc3abf216f5cc36e83fcc604906061c405088d6874b56d4eee4c4246c29",
+     "phase.json": "ad920a53bebb03f2f7694db8810045ea475b4772e402f0daa5831730bd27c2df",
+     "tcp.json": "0f36840da13cd0d491def2d5887a8614fffa2ef83d0043381876cb4129447589"
+    },
+    "events": [
+     {
+      "time": "2026-12-03T17:34:04.117+08:00",
+      "category": "control",
+      "severity": "info",
+      "message": "TCP 桥接 · 开始监听 1 张虚拟卡；可写通道等待授权"
+     },
+     {
+      "time": "2026-12-03T17:34:04.122+08:00",
+      "category": "control",
+      "severity": "info",
+      "message": "TCP 桥接 · 冷启动只读 extended 17754 连接 127.0.0.1:6005"
+     },
+     {
+      "time": "2026-12-03T17:34:04.127+08:00",
+      "category": "control",
+      "severity": "info",
+      "message": "TCP 桥接 · 冷启动只读 extended 17754 连接 127.0.0.1:6006"
+     },
+     {
+      "time": "2026-12-03T17:34:16.137+08:00",
+      "category": "control",
+      "severity": "info",
+      "message": "TCP 桥接 · 冷启动只读 extended 17754 127.0.0.1:6005：[WinError 10054] 远程主机强迫关闭了一个现有的连接。"
+     },
+     {
+      "time": "2026-12-03T17:34:16.141+08:00",
+      "category": "control",
+      "severity": "info",
+      "message": "TCP 桥接 · 冷启动只读 extended 17754 127.0.0.1:6006：扩展连接已关闭"
+     },
+     {
+      "time": "2026-12-03T17:34:16.143+08:00",
+      "category": "control",
+      "severity": "info",
+      "message": "TCP 桥接 · 服务退出"
+     },
+     {
+      "time": "2026-12-03T17:34:16.145+08:00",
+      "category": "connection",
+      "event": "native_cleanup",
+      "severity": "info",
+      "message": "原生通信进程已退出",
+      "cycle_seq": null
+     }
+    ],
+    "reader": {
+     "frames": 1188,
+     "bytes": 2044970,
+     "closed": false,
+     "healthy_frames_after_close": 0,
+     "healthy_cycles_after_close": [],
+     "elapsed_s": 12.0
+    }
+   }
+  },
+  {
+   "mode": "frozen_source_service_and_archived_native",
+   "passed": true,
+   "trial": "slow-client-20261203T094225Z-d9a2a474",
+   "source_head": "e5ce18be643f9c37a714ea386707838cac538367",
+   "source_sha256": "e7ac48b7f1a2942885f4e95b562db433df9a1f3ed8fc0c58143b38343ed54ec4",
+   "fault": {
+    "exitcode": 0,
+    "passed": true,
+    "actual_native_reason": "requested",
+    "lock_released": true,
+    "final_mutex_released": true,
+    "forced_service": false,
+    "forced_native": false,
+    "shutdown": {
+     "reason": "requested",
+     "was_online": true,
+     "cycle_seq": 420,
+     "zero_requested": true,
+     "zero_acknowledged": true,
+     "source_drops": 0,
+     "lost_events": 0
+    },
+    "hashes": {
+     "backend-shutdown.jsonl": "d04c831f77601bdeae41146e27a969657ae4714e383f6e8097e407dcdbd7bc4c",
+     "events.jsonl": "d8b1e1d4540c3a946d70c197208e81d13f2a5cc9f2c23c7ebf8b4d8266b55ac8",
+     "phase.json": "21f2ff9a54bdd079b70a8ca380bd88fa7fac7892124f2a42d6bf448fb52ded9f",
+     "tcp.json": "c3b2274c07ab628af4e435e641167d75a6aa2590622d3dfe9dd3947ad9bb4189"
+    },
+    "events": [
+     {
+      "time": "2026-12-03T17:42:37.824+08:00",
+      "category": "control",
+      "severity": "info",
+      "message": "TCP 桥接 · 开始监听 1 张虚拟卡；可写通道等待授权"
+     },
+     {
+      "time": "2026-12-03T17:42:37.830+08:00",
+      "category": "control",
+      "severity": "info",
+      "message": "TCP 桥接 · 冷启动只读 extended 17754 连接 127.0.0.1:7654"
+     },
+     {
+      "time": "2026-12-03T17:42:37.835+08:00",
+      "category": "control",
+      "severity": "info",
+      "message": "TCP 桥接 · 冷启动只读 extended 17754 连接 127.0.0.1:7655"
+     },
+     {
+      "time": "2026-12-03T17:42:39.962+08:00",
+      "category": "control",
+      "severity": "info",
+      "message": "TCP 桥接 · 冷启动只读 extended 17754 127.0.0.1:7654：发送失败："
+     },
+     {
+      "time": "2026-12-03T17:42:39.993+08:00",
+      "category": "control",
+      "severity": "info",
+      "message": "TCP 桥接 · 冷启动只读 extended 17754 127.0.0.1:7655：扩展连接已关闭"
+     },
+     {
+      "time": "2026-12-03T17:42:39.995+08:00",
+      "category": "control",
+      "severity": "info",
+      "message": "TCP 桥接 · 服务退出"
+     },
+     {
+      "time": "2026-12-03T17:42:40.016+08:00",
+      "category": "connection",
+      "event": "native_cleanup",
+      "severity": "info",
+      "message": "原生通信进程已退出",
+      "cycle_seq": null
+     }
+    ],
+    "reader": {
+     "frames": 212,
+     "bytes": 364420,
+     "closed": true,
+     "healthy_frames_after_close": 2,
+     "healthy_cycles_after_close": [
+      413,
+      414
+     ],
+     "elapsed_s": 2.155999999959022
+    }
+   },
+   "restart": {
+    "exitcode": 0,
+    "passed": true,
+    "actual_native_reason": "requested",
+    "lock_released": true,
+    "final_mutex_released": true,
+    "forced_service": false,
+    "forced_native": false,
+    "shutdown": {
+     "reason": "requested",
+     "was_online": true,
+     "cycle_seq": 112,
+     "zero_requested": true,
+     "zero_acknowledged": true,
+     "source_drops": 0,
+     "lost_events": 0
+    },
+    "hashes": {
+     "backend-shutdown.jsonl": "139da56b36ec7fe3dd81ad5a18a2b88cc8abcf11246e09419f566e54568d6c03",
+     "events.jsonl": "f49e879bf4800f3549bd435ab2171d1424370df33ed7d5088dae835bf2a9260c",
+     "phase.json": "a01fe84d40d82353a5326549f57f3100500d81c10dea7b958926eb26a823c762"
+    },
+    "events": [
+     {
+      "time": "2026-12-03T17:42:51.400+08:00",
+      "category": "connection",
+      "event": "native_cleanup",
+      "severity": "info",
+      "message": "原生通信进程已退出",
+      "cycle_seq": null
+     }
+    ]
+   }
+  }
+ ]
+}

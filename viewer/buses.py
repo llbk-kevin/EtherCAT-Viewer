@@ -82,15 +82,17 @@ def confirmed_zero(runtime, ident, status):
 
 
 class BusManager:
-    def __init__(self, runtime_type):
-        self.settings = Settings()
+    def __init__(self, runtime_type, *, settings=None, data_dir=None):
+        # 专项实验可传入独立配置和日志目录，生产 HTTP 接口不接收文件路径。
+        self.settings = Settings() if settings is None else settings
+        self.data_dir = data_root() if data_dir is None else data_dir
         self.runtime_type = runtime_type
         self.runtimes = {}
         self.tasks = {}
         self.clients, self.viewer_drops = {}, {}
         self.known_sessions, self.page_hiding = set(), set()
         self.controller = None
-        self.journal = Journal(data_root()/"logs"/"diagnostics")
+        self.journal = Journal(self.data_dir/"logs"/"diagnostics")
         self.results = {}
         self.http_requests = RequestLedger()
         self.closing = False

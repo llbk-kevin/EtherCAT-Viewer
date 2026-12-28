@@ -23,25 +23,36 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
           architecture: x64
+      - name: 核对 Git 同步范围和固定依赖体积
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if ($env:BASE_SHA) { python tests/repository_audit.py --base $env:BASE_SHA }
+          else { python tests/repository_audit.py }
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24.15.0"
           package-manager-cache: false
       - name: 安装运行依赖与离线测试工具
         run: |
-          python -m pip install --only-binary=:all: -r requirements.txt pytest==9.2.0 cmake==4.4.3
+          python -m pip install --only-binary=:all: --require-hashes -r tests/requirements.txt
+          python -m pip check
       - name: 从锁文件安装网页测试依赖
         working-directory: viewer/frontend
         run: npm ci --include=dev --include=optional --no-audit --no-fund
       - name: 检查工具链并运行 CTest、Vitest、网页构建和 pytest
         run: python -m viewer.check --test
+      - name: 复核随仓库保存的实验摘要和异常片段
+        run: python -m tests.experiments verify
       - name: 建立干净的单文件打包环境
         run: |
           python -m venv .tooling/package-venv
-          ./.tooling/package-venv/Scripts/python.exe -m pip install --only-binary=:all: -r requirements.txt pyinstaller==6.22.3
+          ./.tooling/package-venv/Scripts/python.exe -m pip install --only-binary=:all: --require-hashes -r viewer/requirements-build.txt
+          ./.tooling/package-venv/Scripts/python.exe -m pip check
       - name: 校验嵌入文件并从中文空格路径离线自检
         run: ./.tooling/package-venv/Scripts/python.exe build-windows.py --ci-smoke

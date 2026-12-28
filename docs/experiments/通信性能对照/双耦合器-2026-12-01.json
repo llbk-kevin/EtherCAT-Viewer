@@ -1,0 +1,367 @@
+{
+ "schema": 1,
+ "hashes": {
+  "bridge-validation.json": "cef8a56d2308c96813705fa6cc26c911afc61dc1687f16757af96361cac1f2bb",
+  "hardware-validation.json": "1f522040b01d9df16aa87cc95a33f4f2361a8cbfeb9b7ef88bc39e7fa8a09e39",
+  "loopback-validation.json": "fe91066bb41faa364a404b9d352cb2b6270837bd534b9f142e6457bff41865fc",
+  "parameter-validation.json": "ee13bcb1a530e9a76422f5e6a35da3f6b69a1dec53a5405675757472d402b807"
+ },
+ "windows": {
+  "counter_after_global_zero": [
+   123456789,
+   0
+  ],
+  "duration_s": 180.125,
+  "samples": 17021,
+  "wkc_errors": 10,
+  "expected_wkc": 10,
+  "interval_ms": {
+   "median": 10.0096,
+   "p95": 10.6049,
+   "maximum": 134.6271
+  },
+  "roundtrip_ms": {
+   "median": 0.1487,
+   "p95": 0.2965,
+   "maximum": 92.2533
+  },
+  "temperatures_invalid": true
+ },
+ "loopback": [
+  {
+   "targets": [
+    0.5,
+    0
+   ],
+   "ao": [
+    0.499893185216834,
+    0.0
+   ],
+   "ai": [
+    0.4971465193639943,
+    0.0012207403790398877
+   ],
+   "valid": [
+    true,
+    true
+   ],
+   "wkc": 10
+  },
+  {
+   "targets": [
+    -0.5,
+    0
+   ],
+   "ao": [
+    -0.4998779296875,
+    0.0
+   ],
+   "ai": [
+    -0.50048828125,
+    0.0
+   ],
+   "valid": [
+    true,
+    true
+   ],
+   "wkc": 10
+  },
+  {
+   "targets": [
+    0,
+    0.5
+   ],
+   "ao": [
+    0.0,
+    0.499893185216834
+   ],
+   "ai": [
+    -0.00274658203125,
+    0.49958800012207405
+   ],
+   "valid": [
+    true,
+    true
+   ],
+   "wkc": 10
+  },
+  {
+   "targets": [
+    0,
+    -0.5
+   ],
+   "ao": [
+    0.0,
+    -0.4998779296875
+   ],
+   "ai": [
+    -0.001220703125,
+    -0.4974365234375
+   ],
+   "valid": [
+    true,
+    true
+   ],
+   "wkc": 10
+  },
+  {
+   "targets": [
+    0.3,
+    -0.6
+   ],
+   "ao": [
+    0.2999969481490524,
+    -0.5999755859375
+   ],
+   "ai": [
+    0.29572435682241277,
+    -0.5987548828125
+   ],
+   "valid": [
+    true,
+    true
+   ],
+   "wkc": 10
+  }
+ ],
+ "loopback_final": {
+  "wkc": 10,
+  "armed": false,
+  "ao": [
+   0.0,
+   0.0,
+   0.0,
+   0.0,
+   0.0,
+   0.0,
+   0.0,
+   0.0
+  ]
+ },
+ "parameters": [
+  {
+   "module": "EL5152",
+   "field": "counter_modes",
+   "target": "counter",
+   "connection": "OP"
+  },
+  {
+   "module": "EL5152",
+   "field": "counter_modes",
+   "target": "encoder",
+   "connection": "OP"
+  },
+  {
+   "module": "EL3202",
+   "field": "sensor_types",
+   "target": 2,
+   "connection": "OP"
+  },
+  {
+   "module": "EL3202",
+   "field": "sensor_types",
+   "target": 0,
+   "connection": "OP"
+  }
+ ],
+ "legacy": {
+  "length": 1460,
+  "header": "aaaa",
+  "sequence": 1
+ },
+ "typed": [
+  {
+   "kind": "counter",
+   "unit": "count",
+   "value": 0,
+   "valid": true,
+   "raw": 0,
+   "flags": {
+    "set_counter_done": false,
+    "input_a": false,
+    "input_b": false,
+    "sync_error": false,
+    "toggle": 1,
+    "extrapolation_stall": false
+   }
+  },
+  {
+   "kind": "counter",
+   "unit": "count",
+   "value": 0,
+   "valid": true,
+   "raw": 0,
+   "flags": {
+    "set_counter_done": false,
+    "input_a": false,
+    "input_b": false,
+    "sync_error": false,
+    "toggle": 1,
+    "extrapolation_stall": false
+   }
+  },
+  {
+   "kind": "temperature",
+   "unit": "°C",
+   "value": null,
+   "valid": false,
+   "raw": 8500,
+   "flags": {
+    "underrange": false,
+    "overrange": true,
+    "error": true,
+    "sync_error": false,
+    "invalid": false,
+    "toggle": 0
+   }
+  },
+  {
+   "kind": "temperature",
+   "unit": "°C",
+   "value": null,
+   "valid": false,
+   "raw": 8500,
+   "flags": {
+    "underrange": false,
+    "overrange": true,
+    "error": true,
+    "sync_error": false,
+    "invalid": false,
+    "toggle": 1
+   }
+  }
+ ],
+ "csv_window": {
+  "sha256": "fc882f573ff7de572ec5d7ec6a9a5574296fe89042e917988706fe5d4de3c2d7",
+  "samples": 16433,
+  "first_seq": 8866,
+  "last_seq": 25298,
+  "wkc_errors": 10,
+  "interval_ms": {
+   "count": 16433,
+   "min": 1.4538,
+   "median": 10.0095,
+   "p50": 10.0095,
+   "p95": 10.6018,
+   "p99": 11.6168,
+   "p99_9": 40.3156,
+   "max": 134.6271
+  },
+  "roundtrip_ms": {
+   "count": 16433,
+   "min": 0.0933,
+   "median": 0.1485,
+   "p50": 0.1485,
+   "p95": 0.2977,
+   "p99": 0.7446,
+   "p99_9": 6.7533,
+   "max": 58.589
+  },
+  "tail": [
+   {
+    "seq": 25286,
+    "wkc": 10,
+    "expected_wkc": 10,
+    "interval_ms": 64.6365,
+    "roundtrip_ms": 20.5925,
+    "ao_valid": true
+   },
+   {
+    "seq": 25287,
+    "wkc": 10,
+    "expected_wkc": 10,
+    "interval_ms": 59.4842,
+    "roundtrip_ms": 15.8264,
+    "ao_valid": true
+   },
+   {
+    "seq": 25288,
+    "wkc": 10,
+    "expected_wkc": 10,
+    "interval_ms": 76.2667,
+    "roundtrip_ms": 7.9097,
+    "ao_valid": true
+   },
+   {
+    "seq": 25289,
+    "wkc": 8,
+    "expected_wkc": 10,
+    "interval_ms": 134.6271,
+    "roundtrip_ms": 0.1272,
+    "ao_valid": false
+   },
+   {
+    "seq": 25290,
+    "wkc": 8,
+    "expected_wkc": 10,
+    "interval_ms": 39.8433,
+    "roundtrip_ms": 0.222,
+    "ao_valid": false
+   },
+   {
+    "seq": 25291,
+    "wkc": 8,
+    "expected_wkc": 10,
+    "interval_ms": 10.0691,
+    "roundtrip_ms": 0.1643,
+    "ao_valid": false
+   },
+   {
+    "seq": 25292,
+    "wkc": 8,
+    "expected_wkc": 10,
+    "interval_ms": 10.2727,
+    "roundtrip_ms": 0.1471,
+    "ao_valid": false
+   },
+   {
+    "seq": 25293,
+    "wkc": 8,
+    "expected_wkc": 10,
+    "interval_ms": 9.6386,
+    "roundtrip_ms": 0.2183,
+    "ao_valid": false
+   },
+   {
+    "seq": 25294,
+    "wkc": 8,
+    "expected_wkc": 10,
+    "interval_ms": 10.209,
+    "roundtrip_ms": 0.429,
+    "ao_valid": false
+   },
+   {
+    "seq": 25295,
+    "wkc": 8,
+    "expected_wkc": 10,
+    "interval_ms": 10.3394,
+    "roundtrip_ms": 0.1565,
+    "ao_valid": false
+   },
+   {
+    "seq": 25296,
+    "wkc": 8,
+    "expected_wkc": 10,
+    "interval_ms": 10.4066,
+    "roundtrip_ms": 0.1652,
+    "ao_valid": false
+   },
+   {
+    "seq": 25297,
+    "wkc": 8,
+    "expected_wkc": 10,
+    "interval_ms": 9.4378,
+    "roundtrip_ms": 0.1786,
+    "ao_valid": false
+   },
+   {
+    "seq": 25298,
+    "wkc": 8,
+    "expected_wkc": 10,
+    "interval_ms": 10.1675,
+    "roundtrip_ms": 0.1359,
+    "ao_valid": false
+   }
+  ]
+ }
+}

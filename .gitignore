@@ -9,6 +9,39 @@ logs/
 recordings/
 .tooling/
 
+# 现场配置和凭据不得进入公开仓库，教学配置直接写在文档中
+settings.json
+settings.backup.json
+settings-before-*.json
+settings-damaged-*.json
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+
+# 原始采集、总线追踪和转储留在本机，保留前端测试使用的合成 CSV
+*.csv
+!/tests/frontend/receipt-sequence.csv
+*.jsonl
+*.ecvt
+*.pcap
+*.pcapng
+*.etl
+*.dmp
+
+# 临时归档和安装程序不入库，原生依赖的上游源码包按锁文件跟踪
+*.zip
+*.7z
+*.rar
+*.tar
+*.tar.gz
+!/viewer/native/third_party/soem/pysoem-1.1.13.tar.gz
+*.exe
+*.msi
+*.dll
+
 # Windows 单文件构建目录和发布文件
 /build/
 /dist/

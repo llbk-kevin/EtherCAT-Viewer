@@ -117,6 +117,7 @@ def connect_outcome(service, result):
 class Service(RecordingSession):
     def __init__(self, settings=None, journal=None, hub=None):
         self.hub = hub
+        self.data_dir = getattr(hub, "data_dir", None) or data_root()
         self.emergency_seq = 0
         self.authorization_lock = asyncio.Lock()
         self.stopping = False
@@ -148,7 +149,7 @@ class Service(RecordingSession):
         self.adapter_cache = None
         self.recent = deque(maxlen=3000)
         self.history = History()
-        self.journal = journal if journal is not None else Journal(data_root()/"logs"/"diagnostics")
+        self.journal = journal if journal is not None else Journal(self.data_dir/"logs"/"diagnostics")
         self.bridge = Bridge(self.bridge_request,self.critical_zero,bus_id=self.settings.data.get("id",""))
         self.bridge.config = deepcopy(self.settings.data["bridge"])
         self.bridge.persist_callback = self.persist_bridge
@@ -186,7 +187,7 @@ class Service(RecordingSession):
         self.command_seq = 0
         self.emergency_seq = 0
         self.worker = NativeRuntime(self.run_id,self.settings.data,
-                                    shutdown_log=data_root()/"logs"/"backend-shutdown.jsonl")
+                                    shutdown_log=self.data_dir/"logs"/"backend-shutdown.jsonl")
         self.status = self.worker.view.status()
         self._select_telemetry_scope(self.worker.current_scope,self.status["session"])
         self.protections = getattr(self.worker, "protections", self.worker.commands)
@@ -513,7 +514,7 @@ class Service(RecordingSession):
             self.unconfirmed_protection("网页失联保护未确认：" + reason)
 
     def record_start(self):
-        self.begin_recording(data_root() / "recordings")
+        self.begin_recording(self.data_dir / "recordings")
 
     def invalidate_worker_state(self, reason):
         confirmation = dict(self.status.get("output_confirmation") or {})

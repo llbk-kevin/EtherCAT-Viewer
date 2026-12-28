@@ -2,6 +2,7 @@ param([switch]$KeepWindowOnError, [switch]$CheckOnly, [switch]$Replay)
 
 $ErrorActionPreference = 'Stop'
 $python = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
+$previousPath = $env:Path
 $verify = 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 12) and sys.maxsize > 2**32 else 1)'
 Push-Location -LiteralPath $PSScriptRoot
 try {
@@ -26,6 +27,8 @@ try {
         & $executable @options -m venv .venv
         if ($LASTEXITCODE -ne 0) { throw 'Python virtual environment creation failed.' }
     }
+    # A double click starts a fresh shell. Prefer the tools installed for this checkout.
+    $env:Path = (Split-Path -Parent $python) + ';' + $previousPath
     & $python -B -c $verify
     if ($LASTEXITCODE -ne 0) { throw 'Recreate .venv with Python 3.12 x64. Do not reuse a copied virtual environment.' }
     if ($CheckOnly) {
@@ -45,5 +48,6 @@ try {
     }
     exit 1
 } finally {
+    $env:Path = $previousPath
     Pop-Location
 }

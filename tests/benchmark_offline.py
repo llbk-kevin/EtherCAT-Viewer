@@ -23,6 +23,14 @@ def metric(values):
             "p95": round(ordered[math.ceil(.95 * len(ordered)) - 1], 4), "max": round(ordered[-1], 4)}
 
 
+def comparable_length(size, metadata):
+    """按历史 14 位主机时钟比较 JSON 字节。真实 wire 长度和计时不作更改。"""
+    stamps = [metadata[k] for k in ("logical_start_ns", "host_send_ns", "host_return_ns")]
+    if any(type(v) is not int or v < 0 for v in stamps):
+        raise ValueError("缺少可比较的主机时间戳")
+    return size + sum(14-len(str(value)) for value in stamps)
+
+
 def profile(channel, count):
     from viewer.calibration import validate_profile
 
@@ -95,6 +103,7 @@ async def protocol_case(count, mode, n):
         return None
     session.start_stream([0], 100, **kwargs)
     sizes, encoding, decoding, backlog = [], [], [], []
+    comparable = []
     for i in range(1, n+1):
         row = sample(i, session.stream_started_ns + 1000 + (i-1)*10_000_000)
         start = time.perf_counter_ns()
@@ -116,10 +125,12 @@ async def protocol_case(count, mode, n):
         meta = json.loads(data[4:4+length])
         code, = struct.unpack("<h", data[4+length:])
         decoding.append((time.perf_counter_ns()-start) / 1000)
+        comparable.append(comparable_length(len(packet), meta))
         assert op == protocol.DATA and meta["source_seq"] == i and meta["sample_count"] == 1 and code == 1638
         if i == 1 or mode == "every_frame":
             assert meta["channel_profiles"]["ai1"]["engineering"]["unit"] == "kPa"
     return dict(history_per_ai=count, metadata=mode, first_bytes=sizes[0], frame_bytes=metric(sizes[1:]),
+                first_bytes_14_digits=comparable[0], frame_bytes_14_digits=metric(comparable[1:]),
                 peak_queued_bytes=max(backlog), encode_us=metric(encoding), decode_us=metric(decoding))
 
 

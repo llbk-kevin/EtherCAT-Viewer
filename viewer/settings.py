@@ -275,8 +275,8 @@ def _staged_file(target, contents):
 
 
 class Settings:
-    def __init__(self):
-        self.path = settings_path()
+    def __init__(self, *, path=None):
+        self.path = settings_path() if path is None else Path(path)
         self._write_lock = Lock()
         self._snapshot_lock = Lock()
         try:
