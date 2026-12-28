@@ -158,6 +158,8 @@ def test_offline_business_combines_real_protocols_and_writer(tmp_path, monkeypat
 
 def test_live_requires_explicit_flag_and_isolated_readonly_mapping():
     with pytest.raises(SystemExit):
+        main(["package"])
+    with pytest.raises(SystemExit):
         main(["load", "--adapter-guid", "guid", "--bus-id", "line"])
     config = model_config("line")
     original = deepcopy(config)
@@ -208,3 +210,22 @@ def test_limit_gate_never_promotes_short_runs_or_source_gaps():
         report = base | changes
         load.verdict(report)
         assert report["within_1ms_limits"] is expected
+
+
+def test_local_lifecycle_rejects_wrong_build_or_checksum_without_launch(tmp_path):
+    from experiments.package import digest, local_build
+    folder = tmp_path / "dist"
+    folder.mkdir()
+    exe = folder/"EtherCAT-Viewer-v1-windows-x64.exe"
+    exe.write_bytes(b"inert")
+    sha = digest(exe)
+    manifest = dict(asset=dict(name=exe.name, size_bytes=exe.stat().st_size, sha256=sha),
+                    native=dict(app_version="1"), application=dict(git_head="head"))
+    exe.with_suffix(".exe.manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    exe.with_suffix(".exe.sha256").write_text(sha+"  "+exe.name+"\n", encoding="utf-8")
+    assert local_build(tmp_path.resolve(), "1", "head") == (exe, sha)
+    with pytest.raises(RuntimeError, match="提交"):
+        local_build(tmp_path.resolve(), "1", "other")
+    exe.write_bytes(b"changed")
+    with pytest.raises(RuntimeError, match="校验值"):
+        local_build(tmp_path.resolve(), "1", "head")

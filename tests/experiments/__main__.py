@@ -3,6 +3,7 @@ import argparse
 import asyncio
 import json
 from pathlib import Path
+import subprocess
 import sys
 
 from . import evidence, faults, milestones, trace
@@ -33,6 +34,9 @@ def parser():
     difference.add_argument("after", type=Path)
     cases = offline("faults", "仅运行指定的离线故障组，详细日志和 JUnit 结果写入 logs/experiments")
     cases.add_argument("--group", choices=("all", "native", *faults.SUITES), default="all")
+    test_exe = commands.add_parser("package", help="显式运行当前提交本地构建的单文件，两次离线启动与退出")
+    test_exe.add_argument("--run-local-exe", action="store_true", required=True,
+                          help="仅在信任当前构建和独占 8765 端口时使用，禁止连接实机")
     live = commands.add_parser("load", help="仅实机，启动锁零联合负载。须先关闭占用目标网卡的应用")
     live.add_argument("--live", action="store_true", required=True, help="明确启动所选总线的实机通信")
     live.add_argument("--adapter-guid", required=True)
@@ -69,6 +73,9 @@ def execute(args):
     if args.name == "load" and args.live:
         from .load import run
         return asyncio.run(run(args))
+    if args.name == "package" and args.run_local_exe:
+        from .package import run
+        return run()
     raise ValueError("未选择有效实验")
 
 
@@ -84,7 +91,7 @@ def main(argv=None):
         else:
             print(text)
         return 1 if args.name in ("load", "faults") and not result["passed"] else 0
-    except (OSError, ValueError, TypeError, RuntimeError, KeyError, OverflowError, RecursionError) as exc:
+    except (OSError, ValueError, TypeError, RuntimeError, KeyError, OverflowError, subprocess.SubprocessError) as exc:
         print("实验未完成。", str(exc) or type(exc).__name__, file=sys.stderr)
         return 2
 
