@@ -102,9 +102,11 @@ def adapters():
     for row in rows:
         guid = adapter_guid(row["InterfaceGuid"])
         ident = fr"\Device\NPF_{{{guid}}}"
-        items.append(dict(guid=guid, name=row["Name"], description=row["InterfaceDescription"],
-                          status=row["Status"], speed=row["LinkSpeed"], driver_version=row.get("DriverVersion"),
-                          interface=visible.get(ident.upper())))
+        item = dict(guid=guid, name=row["Name"], description=row["InterfaceDescription"],
+                    status=row["Status"], speed=row["LinkSpeed"], interface=visible.get(ident.upper()))
+        if row.get("DriverVersion"):
+            item["driver_version"] = row["DriverVersion"]
+        items.append(item)
     return {"items": items, "error": error}
 
 

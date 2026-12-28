@@ -30,7 +30,7 @@ def test_adapter_listing_matches_npcap_and_windows_guid(monkeypatch):
     assert result["error"] is None
     first, second = result["items"]
     assert first["guid"] == GUID and first["interface"] == INTERFACE.lower()
-    assert first["driver_version"] == "1.2.3.4" and second["driver_version"] is None
+    assert first["driver_version"] == "1.2.3.4" and "driver_version" not in second
     assert second["guid"] == OTHER_GUID and second["interface"] is None
 
 
