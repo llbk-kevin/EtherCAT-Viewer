@@ -16,7 +16,7 @@ def adapter(status="Up", interface=INTERFACE):
 
 def test_adapter_listing_matches_npcap_and_windows_guid(monkeypatch):
     rows = [{"InterfaceGuid": f"{{{GUID.lower()}}}", "Name": "有线一",
-             "Status": "Up", "LinkSpeed": "100 Mbps", "InterfaceDescription": "USB Ethernet"},
+             "Status": "Up", "LinkSpeed": "100 Mbps", "InterfaceDescription": "USB Ethernet", "DriverVersion": "1.2.3.4"},
             {"InterfaceGuid": OTHER_GUID, "Name": "有线二", "Status": "Disconnected",
              "LinkSpeed": "0 bps", "InterfaceDescription": "Ethernet"}]
 
@@ -30,6 +30,7 @@ def test_adapter_listing_matches_npcap_and_windows_guid(monkeypatch):
     assert result["error"] is None
     first, second = result["items"]
     assert first["guid"] == GUID and first["interface"] == INTERFACE.lower()
+    assert first["driver_version"] == "1.2.3.4" and second["driver_version"] is None
     assert second["guid"] == OTHER_GUID and second["interface"] is None
 
 

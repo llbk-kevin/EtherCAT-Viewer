@@ -121,7 +121,7 @@ class Runtime:
             self.seq += 1
         request = 1 if self.fault == "nonzero" and self.seq == 2 else 0
         sample = dict(run_id=self.run_id, bus_id=self.bus_id, connection_epoch=self.current_scope[2],
-                      cycle_seq=self.seq, expected_wkc=2, wkc=0 if bad else 2,
+                      cycle_seq=self.seq, expected_wkc=2, wkc=0 if bad else 2, host_send_ns=self.clock.now,
                       cycle_outcome="bad_wkc" if bad else "ok", missed_slots=0,
                       interval_ms=20 if bad else 10, roundtrip_ms=1.25 if bad else .2,
                       ao=[None if bad else request], output_confirmation=dict(requested=[request],
@@ -137,6 +137,7 @@ class Runtime:
         if not self.alive or not self.stopping:
             return
         if self.connected:
+            self.clock.now = self.last + 10_000_000
             self.emit()  # This row becomes available only during native exit/drain.
         record = dict(run_id=self.run_id, bus_id=self.bus_id, connection_epoch=self.current_scope[2],
                       was_online=self.connected, zero_acknowledged=self.fault != "zero_lost",
@@ -169,6 +170,14 @@ def test_native_soak_report_includes_tail_and_all_failed_cycles(tmp_path, monkey
     assert report["passed"] == (not fault)
     assert report["cycles"] == runtime.generated and report["tail_cycles"] == int(fault != "review")
     assert json.loads((tmp_path / "logs/zero-soak.json").read_text(encoding="utf-8")) == report
+    saved_run = tmp_path / "logs" / "zero-soak" / report["run_id"] / "report.json"
+    assert json.loads(saved_run.read_text(encoding="utf-8")) == report
+    assert report["full_business"] is False
+    if not fault:
+        assert report["observed_hz"] == pytest.approx(100.)
+    if fault == "wkc":
+        assert report["wkc"] == {"2": runtime.generated - 1, "0": 1}
+        assert [r["cycle_seq"] for r in report["samples"]] == [1, 2, 3, 4, 5]
     if fault == "review":
         assert "拓扑变化" in report["error"] and report["cycles"] == 0
     elif fault in ("", "wkc", "gap", "zero_lost", "log_lost"):
@@ -183,7 +192,81 @@ def test_native_soak_report_includes_tail_and_all_failed_cycles(tmp_path, monkey
         assert report["nonzero_outputs"] == 1 and "非零输出" in report["error"]
 
 
-@pytest.mark.parametrize("duration", [0, 3601])
+@pytest.mark.parametrize("duration", [0, 28801])
 def test_soak_duration_bound_precedes_native_launch(tmp_path, duration):
-    with pytest.raises(ValueError, match="3600"):
+    with pytest.raises(ValueError, match="28800"):
         soak.run_soak({}, duration, tmp_path, {}, runtime_factory=lambda *a, **k: pytest.fail("started process"))
+
+
+@pytest.mark.parametrize("period", [1, 2, 5, 10, 33, 50])
+def test_probe_period_and_receive_budget_are_per_run(period, tmp_path, monkeypatch):
+    store, file = saved(tmp_path, monkeypatch)
+    before = file.read_bytes()
+    config, overrides = soak.prepare_configuration(store, "target", GUID, period_ms=period, receive_timeout_us=700)
+    assert config["hardware"]["period_ms"] == period
+    assert overrides["hardware/receive_timeout_us"] == [2000, 700]
+    assert not config["faults"]["auto_reconnect"] and before == file.read_bytes()
+    obs = soak.Observation("run", config, 1, overrides)
+    assert obs.capacity >= 11000 / period
+    assert not obs.report["timeout_exceeds_period"]
+
+
+def test_long_probe_is_bounded_and_never_confused_with_load_acceptance(tmp_path, monkeypatch):
+    store, _ = saved(tmp_path, monkeypatch)
+    config, overrides = soak.prepare_configuration(store, "target", GUID, period_ms=1)
+    obs = soak.Observation("r", config, 28800, overrides)
+    assert obs.long and obs.report["timeout_exceeds_period"] and not obs.report["full_business"]
+    for x in [0.1, 0.25, 1.20001, 4.0, 5.0002, 120.01, 77777.123]:
+        obs.intervals.append(x)
+    stats = obs.intervals.summary()
+    assert stats["count"] == 7 and stats["median"] == 4 and stats["max"] == stats["p99"] == 77777.123
+    assert len(obs.intervals.bins) == 7
+    for i in range(1, 5000):
+        obs._retain({"cycle_seq": i})
+        obs._retain({"cycle_seq": i})
+    assert len(obs.windows) == 4096 and obs.report["omitted_context_rows"] == 903
+    with pytest.raises(ValueError, match="120000"):
+        soak.run_soak(config, 121, tmp_path, overrides, trace=True)
+    with pytest.raises(ValueError, match="900"):
+        soak.run_soak(config, 1, tmp_path, overrides, spin_tail_us=901)
+
+
+def test_trace_arguments_only_on_explicit_request(monkeypatch, tmp_path):
+    seen = []
+    monkeypatch.setattr(soak.subprocess, "Popen", lambda args: seen.append(args))
+    target = tmp_path / "trace.ecvt"
+    soak.launch_probe(["core"], trace=None, spin_tail_us=0)
+    soak.launch_probe(["core"], trace=target, spin_tail_us=900)
+    assert seen[0] == ["core"]
+    assert seen[1] == ["core", "--timing-trace", str(target), "--trace-capacity", "131072",
+                       "--soem-trace", "1", "--spin-tail-us", "900"]
+
+
+def test_invalid_timestamp_and_unknown_receipt_are_unusable_but_report_survives(tmp_path, monkeypatch):
+    store, _ = saved(tmp_path, monkeypatch)
+    config, overrides = soak.prepare_configuration(store, "target", GUID)
+    clock = Clock()
+    fake = Runtime("run", config, tmp_path/"record.jsonl", clock, "")
+    fake.emit()
+    packet = fake.source.get_nowait()
+    packet["samples"][0].update(interval_ms=float("nan"), host_send_ns=None, ao=[None])
+    obs = soak.Observation("run", config, 1, overrides)
+    obs.packet(packet, False)
+    report = obs.finish(fake, fake.log, True)
+    assert not report["passed"] and report["observed_hz"] is None
+    assert report["invalid_timestamps"] == 2 and report["unknown_output_receipts"] == 1
+    json.dumps(report, allow_nan=False)
+
+
+def test_probe_environment_reports_actual_binary_not_user_paths(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import hashlib
+    exe = tmp_path / "core.exe"
+    dll = tmp_path / "other.dll"
+    exe.write_bytes(b"exe")
+    dll.write_bytes(b"dll")
+    monkeypatch.setattr(soak, "native_binaries", lambda: SimpleNamespace(executable=exe, atomic_dll=dll))
+    info = soak.environment({"driver_version":"1.2.3"})
+    assert info["adapter"]["driver_version"] == "1.2.3"
+    assert info["executable_sha256"] == hashlib.sha256(b"exe").hexdigest()
+    assert str(tmp_path) not in str(info)

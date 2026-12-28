@@ -80,7 +80,7 @@ def _physical_adapters():
     command = (
         "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
         "Get-NetAdapter -Physical | Where-Object InterfaceType -eq 6 | "
-        "Select-Object Name,InterfaceGuid,Status,LinkSpeed,InterfaceDescription | ConvertTo-Json -Compress"
+        "Select-Object Name,InterfaceGuid,Status,LinkSpeed,InterfaceDescription,DriverVersion | ConvertTo-Json -Compress"
     )
     result = subprocess.run(
         [powershell_path(), "-NoProfile", "-NonInteractive", "-Command", command],
@@ -103,7 +103,8 @@ def adapters():
         guid = adapter_guid(row["InterfaceGuid"])
         ident = fr"\Device\NPF_{{{guid}}}"
         items.append(dict(guid=guid, name=row["Name"], description=row["InterfaceDescription"],
-                          status=row["Status"], speed=row["LinkSpeed"], interface=visible.get(ident.upper())))
+                          status=row["Status"], speed=row["LinkSpeed"], driver_version=row.get("DriverVersion"),
+                          interface=visible.get(ident.upper())))
     return {"items": items, "error": error}
 
 
