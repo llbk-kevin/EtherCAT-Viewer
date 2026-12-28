@@ -1,6 +1,8 @@
 """源码迁移到另一台电脑时的缓存、检查入口和脱机回放。"""
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -10,6 +12,26 @@ from viewer import check, replay
 from viewer.dependencies import runtime_versions
 from viewer.frontend import build as frontend
 from viewer.native import build as native
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell 启动入口")
+def test_check_in_unactivated_shell_uses_project_cmake(tmp_path):
+    from viewer.paths import powershell_path
+    root = tmp_path / "独立 检出"
+    scripts = root / ".venv/Scripts"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(root / ".venv")],
+                   check=True, timeout=30)
+    shutil.copy(check.ROOT / "start.ps1", root)
+    (scripts / "cmake.exe").touch()
+    (root / "viewer").mkdir()
+    (root / "viewer/__init__.py").touch()
+    (root / "viewer/check.py").write_text(
+        "import shutil, sys\nfrom pathlib import Path\n"
+        "assert Path(shutil.which('cmake')).parent == Path(sys.executable).parent\n", encoding="utf-8")
+    env = {k:v for k,v in os.environ.items() if k.upper() not in ("VIRTUAL_ENV", "PYTHONPATH")}
+    env["PATH"] = str(Path(powershell_path()).parents[2])
+    subprocess.run([powershell_path(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                    root / "start.ps1", "-CheckOnly"], cwd=tmp_path, env=env, check=True, timeout=30)
 
 
 @pytest.mark.parametrize(("node", "npm", "valid"), [
