@@ -1,0 +1,362 @@
+{
+ "schema": 1,
+ "trials": {
+  "live-protocol": {
+   "passed": true,
+   "sha256": "855129d32ce61783ccc77457cabbd887b1a8844abd54e08ae91e22b2c8bde484",
+   "final": {
+    "period_ms": 10,
+    "expected_wkc": 3,
+    "wkc": 3,
+    "armed": false,
+    "ao": [
+     0.0,
+     0.0,
+     0.0,
+     0.0
+    ]
+   }
+  },
+  "extended": {
+   "passed": true,
+   "sha256": "ce62c54a0b81ca990a644f4b361a39350dbaa5af4bbecde8096a923c6a9b14ce",
+   "blocks": [
+    {
+     "sequence": 1,
+     "source_seq": 30186,
+     "host_send_ns": 42736481614700,
+     "host_return_ns": 42736481760600,
+     "valid": [
+      true,
+      true,
+      true,
+      true
+     ],
+     "mapped": [
+      true,
+      true,
+      true,
+      true
+     ],
+     "clipped": [
+      false,
+      false,
+      false,
+      false
+     ],
+     "held_count": 19,
+     "sampling": "hold",
+     "full_scale": 10,
+     "source_interval_ms": 10.2542,
+     "sample_count": 20,
+     "channel_count": 4,
+     "channels": [
+      0,
+      1,
+      2,
+      3
+     ],
+     "encoding": "i16le"
+    },
+    {
+     "sequence": 2,
+     "source_seq": 30187,
+     "host_send_ns": 42736491606800,
+     "host_return_ns": 42736491742200,
+     "valid": [
+      true,
+      true,
+      true,
+      true
+     ],
+     "mapped": [
+      true,
+      true,
+      true,
+      true
+     ],
+     "clipped": [
+      false,
+      false,
+      false,
+      false
+     ],
+     "held_count": 19,
+     "sampling": "hold",
+     "full_scale": 10,
+     "source_interval_ms": 9.9921,
+     "sample_count": 20,
+     "channel_count": 4,
+     "channels": [
+      0,
+      1,
+      2,
+      3
+     ],
+     "encoding": "i16le"
+    }
+   ]
+  },
+  "bipolar": {
+   "passed": true,
+   "sha256": "80e702c376d0f2ca4fbce7ae103c858f0cfb0196fb4a04e52f3698921dac9910",
+   "targets": [
+    {
+     "code": 2000,
+     "software_v": 1.6117216117216118,
+     "physical_target_v": -0.23199023199023117,
+     "wkc": 3
+    },
+    {
+     "code": 2100,
+     "software_v": 1.6923076923076923,
+     "physical_target_v": 0.2564102564102573,
+     "wkc": 3
+    }
+   ],
+   "physical_zero_after_disconnect": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  "native-lan": {
+   "passed": true,
+   "sha256": "ebc0af41efec20f79f424ecebcc3b20abadb811b60fbd46471706acadbf7d9d0",
+   "blocks": [
+    {
+     "sequence": 1,
+     "source_seq": 19865,
+     "host_send_ns": 41813233992700,
+     "host_return_ns": 41813234124600,
+     "valid": [
+      true,
+      true,
+      true,
+      true
+     ],
+     "mapped": [
+      true,
+      true,
+      true,
+      true
+     ],
+     "clipped": [
+      false,
+      false,
+      false,
+      false
+     ],
+     "held_count": 0,
+     "sampling": "native",
+     "full_scale": 10,
+     "source_interval_ms": 9.9988,
+     "sample_count": 1,
+     "channel_count": 4,
+     "channels": [
+      0,
+      1,
+      2,
+      3
+     ],
+     "encoding": "i16le"
+    },
+    {
+     "sequence": 2,
+     "source_seq": 19867,
+     "host_send_ns": 41813254100800,
+     "host_return_ns": 41813254234900,
+     "valid": [
+      true,
+      true,
+      true,
+      true
+     ],
+     "mapped": [
+      true,
+      true,
+      true,
+      true
+     ],
+     "clipped": [
+      false,
+      false,
+      false,
+      false
+     ],
+     "held_count": 0,
+     "sampling": "native",
+     "full_scale": 10,
+     "source_interval_ms": 10.3255,
+     "sample_count": 1,
+     "channel_count": 4,
+     "channels": [
+      0,
+      1,
+      2,
+      3
+     ],
+     "encoding": "i16le"
+    },
+    {
+     "sequence": 3,
+     "source_seq": 19869,
+     "host_send_ns": 41813274455700,
+     "host_return_ns": 41813274581900,
+     "valid": [
+      true,
+      true,
+      true,
+      true
+     ],
+     "mapped": [
+      true,
+      true,
+      true,
+      true
+     ],
+     "clipped": [
+      false,
+      false,
+      false,
+      false
+     ],
+     "held_count": 0,
+     "sampling": "native",
+     "full_scale": 10,
+     "source_interval_ms": 10.4893,
+     "sample_count": 1,
+     "channel_count": 4,
+     "channels": [
+      0,
+      1,
+      2,
+      3
+     ],
+     "encoding": "i16le"
+    }
+   ],
+   "high_rate_rejected": true,
+   "allowlist_rejection_verified": true
+  },
+  "soak": {
+   "passed": true,
+   "sha256": "96e8e62edade562dffcb37219a5c692ec820c85f8455b4b530f21975c3935d8d",
+   "elapsed_s": 180.82188369999494,
+   "duration_target_s": 180,
+   "streams": {
+    "6000": {
+     "rate": 200000.0,
+     "frames": 401400,
+     "frame_gaps": 0,
+     "bytes": 586044000,
+     "first": 1,
+     "last": 401400,
+     "partial_buffer": 0
+    },
+    "6001": {
+     "rate": 2000.0,
+     "frames": 4014,
+     "frame_gaps": 0,
+     "bytes": 5860440,
+     "first": 1,
+     "last": 4014,
+     "partial_buffer": 0
+    }
+   },
+   "native": {
+    "samples": 18075,
+    "websocket_gaps": 0,
+    "interval_ms": {
+     "count": 18075,
+     "min": 0.9752,
+     "median": 10.005,
+     "p95": 10.672,
+     "max": 42.6323
+    },
+    "roundtrip_ms": {
+     "count": 18075,
+     "min": 0.0863,
+     "median": 0.1494,
+     "p95": 0.2865,
+     "max": 23.2587
+    },
+    "errors": 0,
+    "source_drops": 0,
+    "missed": 18
+   },
+   "final": {
+    "period_ms": 10,
+    "expected_wkc": 3,
+    "wkc": 3,
+    "armed": false,
+    "ao": [
+     0.0,
+     0.0,
+     0.0,
+     0.0
+    ]
+   }
+  },
+  "soak-exe": {
+   "passed": true,
+   "sha256": "cfba3ae493dbe67be604879420e121a29bb1e9c44a4cd5229cf5ff971dee4480",
+   "elapsed_s": 180.82783840000047,
+   "duration_target_s": 180,
+   "streams": {
+    "6000": {
+     "rate": 200000.0,
+     "frames": 401534,
+     "frame_gaps": 0,
+     "bytes": 586239640,
+     "first": 1,
+     "last": 401534,
+     "partial_buffer": 0
+    },
+    "6001": {
+     "rate": 2000.0,
+     "frames": 4015,
+     "frame_gaps": 0,
+     "bytes": 5861900,
+     "first": 1,
+     "last": 4015,
+     "partial_buffer": 0
+    }
+   },
+   "native": {
+    "samples": 18077,
+    "websocket_gaps": 0,
+    "interval_ms": {
+     "count": 18077,
+     "min": 1.0266,
+     "median": 10.008,
+     "p95": 10.6805,
+     "max": 30.8007
+    },
+    "roundtrip_ms": {
+     "count": 18077,
+     "min": 0.0891,
+     "median": 0.1461,
+     "p95": 0.2846,
+     "max": 27.1243
+    },
+    "errors": 0,
+    "source_drops": 0,
+    "missed": 18
+   },
+   "final": {
+    "period_ms": 10,
+    "expected_wkc": 3,
+    "wkc": 3,
+    "armed": false,
+    "ao": [
+     0.0,
+     0.0,
+     0.0,
+     0.0
+    ]
+   }
+  }
+ }
+}
