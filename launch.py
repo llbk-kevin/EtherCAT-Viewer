@@ -10,6 +10,7 @@ from threading import Event, Thread
 import webbrowser
 
 from viewer.console import ConsoleStop, console_message, log_stop
+from viewer.dependencies import runtime_versions
 from viewer.settings import Settings
 
 HOST = "127.0.0.1"
@@ -18,10 +19,7 @@ DASHBOARD_URL = f"http://{HOST}:{PORT}/"
 
 
 def meets_requirements(requirements):
-    for line in requirements.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        package, expected = line.split("==", 1)
+    for package, expected in runtime_versions(requirements).items():
         try:
             if version(package) != expected:
                 return False
@@ -131,7 +129,9 @@ def main():
             requirements = Path(__file__).resolve().parent / "requirements.txt"
             if not meets_requirements(requirements):
                 subprocess.run([sys.executable, "-m", "pip", "install", "--only-binary=:all:",
-                                "-r", str(requirements)], check=True)
+                                "--require-hashes", "-r", str(requirements)], check=True)
+                if not meets_requirements(requirements):
+                    raise RuntimeError("运行依赖版本不一致，请按第 06 篇重新创建虚拟环境。")
         if requested.is_set():
             return 0
 

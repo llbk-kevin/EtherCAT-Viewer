@@ -2,13 +2,15 @@
 
 ## 一、EtherCAT 主站库
 
-P0/P1 对照版本使用 MIT 许可的 PySOEM 1.1.13；其 Windows wheel 静态编入 SOEM。当前原生版本不再包含 PySOEM 扩展或旧 Python 主站，而是从该版本源码包直接构建 SOEM。对应 SOEM 代码使用 GPL-2.0 与链接例外，原生单文件随包提供固定源码与许可。
+P0/P1 对照版本使用 MIT 许可的 PySOEM 1.1.13。当前原生版本从该发行包构建 SOEM，使用 GPL-2.0 与链接例外。单文件随包提供固定源码和许可，无需安装 PySOEM 扩展。
 
 - [PySOEM 1.1.13 对应源码包](https://files.pythonhosted.org/packages/76/32/69116eb84c8f11a64561080a1401187a904afcaee4d7bd4e9717b0a21d4e/pysoem-1.1.13.tar.gz) · [发行页及校验值](https://pypi.org/project/pysoem/1.1.13/#files)
 - 源码包 `pysoem-1.1.13.tar.gz` 的 SHA-256 为 `4be98d8531e492f2ee5d21f6ef51e51493a10ee1322ed22e909c91a8bcfff950`。其中 `soem/` 为 SOEM 源码。
 - [SOEM 1.4 许可证及例外](licenses/SOEM-LICENSE.txt) · [GPL-2.0 完整许可](licenses/GPL-2.0.txt)
 
-原生内核仍从上述固定源码包构建 SOEM，源码中的子模块快照为 `f8cb60b05f74e2329e2153640948bb2cef882449`。下载校验、工具链及局部修复清单见 [原生依赖锁定文件](viewer/native/dependencies.json)。不使用 SOEM 2.0，也不以系统中另外安装的 SOEM 版本替换该快照。
+[仓库中的上游原件](viewer/native/third_party/soem/pysoem-1.1.13.tar.gz) 保留完整发行包与 PySOEM 的 `pysoem-1.1.13/LICENSE`。SOEM 子模块快照为 `f8cb60b05f74e2329e2153640948bb2cef882449`。工具链、哈希及修复清单见 [原生依赖锁定文件](viewer/native/dependencies.json)。不使用 SOEM 2.0。
+
+原件内 `soem/oshw/win32/wpcap/` 保留 WinPcap / libpcap 头文件和导入库。Windows x64 构建链接 `Lib/x64/Packet.lib`、`Lib/x64/wpcap.lib`。随原件保留 `Include/Packet32.h`、`Include/pcap/pcap.h` 等文件开头的版权、许可条件与免责声明，参阅 [WinPcap 许可说明](https://www.winpcap.org/misc/copyright.htm)。运行时 Npcap 的驱动、抓包 DLL 和安装器单独安装。
 
 本项目按依赖锁定文件的顺序，在该固定版本上应用两份局部补丁：
 
@@ -17,7 +19,7 @@ P0/P1 对照版本使用 MIT 许可的 PySOEM 1.1.13；其 Windows wheel 静态�
 
 原始归档哈希不变。每份补丁、绑定头和各阶段目标文件的字节分别锁定，构建时依次校验。单文件构建将原始源码、全部补丁、绑定头和原许可证一并保存于运行资源的 `licenses/SOEM/`。这些资料对应包内 SOEM 组件，完整应用源码以本仓库对应提交为准；不从 SOEM 2.0 或其他许可版本复制实现。
 
-原生控制管道使用 nlohmann/json 3.11.3，遵循 MIT 许可证。[上游源码与发行](https://github.com/nlohmann/json/releases/tag/v3.11.3) · [完整许可](licenses/nlohmann-json-LICENSE.MIT)。构建脚本分别校验单头文件与许可文本的 SHA-256；它们用于低频控制消息，不在每个 PDO 周期构造 JSON 样本。
+原生控制管道使用 [nlohmann/json 3.11.3 单头文件](viewer/native/third_party/nlohmann/json.hpp)，遵循 [MIT 许可](licenses/nlohmann-json-LICENSE.MIT)，对应 [上游发行](https://github.com/nlohmann/json/releases/tag/v3.11.3)。构建脚本分别校验头文件与许可文本的 SHA-256。JSON 只用于低频控制消息。
 
 ## 二、网页和打包依赖
 

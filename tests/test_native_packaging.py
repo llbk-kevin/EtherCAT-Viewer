@@ -174,6 +174,7 @@ class NativePackageTests(unittest.TestCase):
                                    "headers": {"pdo.h": hashlib.sha256(soem_header).hexdigest()}, "files": {}}],
             },
             "json_license": {"sha256": hashlib.sha256(license_text).hexdigest()},
+            "json": {"sha256": hashlib.sha256(b"header").hexdigest()},
         }
         for name, data in {
             "viewer/native/dependencies.json": json.dumps(lock).encode(),
@@ -187,7 +188,9 @@ class NativePackageTests(unittest.TestCase):
             "build/native/Release/ethercat-core.exe": b"native executable",
             "build/native/Release/viewer-atomic.dll": b"atomic dll",
             "build/native/_deps/nlohmann/LICENSE.MIT": license_text,
-            ".tooling/native-core/sources/source.tar.gz": soem,
+            "viewer/native/third_party/soem/source.tar.gz": soem,
+            "viewer/native/third_party/nlohmann/json.hpp": b"header",
+            "licenses/nlohmann-json-LICENSE.MIT": license_text,
             "licenses/SOEM-LICENSE.txt": b"soem exception",
             "licenses/GPL-2.0.txt": b"gpl",
         }.items():

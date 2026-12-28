@@ -12,7 +12,7 @@ import tempfile
 
 from viewer import __version__
 from viewer.frontend import build as frontend_build
-from viewer.native.build import patch_inputs, source_hashes
+from viewer.native.build import JSON_LICENSE, dependency_paths, patch_inputs, source_hashes
 from viewer.native.paths import ATOMIC_NAME, BUNDLE_DIR, CORE_NAME
 from viewer.paths import FRONTEND_BUNDLE_DIR
 
@@ -56,7 +56,7 @@ def write_json(path, value):
 def application_inputs(root):
     viewer = root / "viewer"
     files = [root / name for name in ("launch.py", "build-windows.py", "EtherCAT-Viewer.spec",
-                                      "requirements.txt", "THIRD-PARTY-NOTICES.md")]
+                                      "requirements.txt", "viewer/requirements-build.txt", "THIRD-PARTY-NOTICES.md")]
     reference_only = {viewer / "hardware.py", viewer / "worker.py"}
     for directory, children, names in viewer.walk():
         children[:] = [name for name in children if name not in {"__pycache__", "frontend", "node_modules", "static", "tests"}]
@@ -83,7 +83,7 @@ def stage_native(root, native, stage, sources):
         f"{BUNDLE_DIR}/{CORE_NAME}": native / "Release" / CORE_NAME,
         f"{BUNDLE_DIR}/{ATOMIC_NAME}": native / "Release" / ATOMIC_NAME,
         f"{BUNDLE_DIR}/dependencies.json": lockfile,
-        f"licenses/SOEM/{soem}": root / ".tooling/native-core/sources" / soem,
+        f"licenses/SOEM/{soem}": dependency_paths(root, lock)["soem"],
         "licenses/SOEM-LICENSE.txt": root / "licenses/SOEM-LICENSE.txt",
         "licenses/GPL-2.0.txt": root / "licenses/GPL-2.0.txt",
         "licenses/nlohmann-json-LICENSE.MIT": native / "_deps/nlohmann/LICENSE.MIT",
@@ -252,11 +252,13 @@ def assemble(*, smoke_only=False):
         # A clean native build from a private snapshot also leaves the tested Release binaries usable.
         checkout = staging / "src"
         shutil.copytree(ROOT / BUNDLE_DIR, checkout / BUNDLE_DIR, ignore=shutil.ignore_patterns("__pycache__"))
+        # 原生隔离快照和源码入口使用相同的许可证原件。
+        (checkout / JSON_LICENSE.parent).mkdir(parents=True)
+        shutil.copyfile(ROOT / JSON_LICENSE, checkout / JSON_LICENSE)
         sources = source_hashes(checkout)
         if sources != source_hashes(ROOT):
             raise RuntimeError("原生源码在复制期间发生变化，请重新构建。")
         subprocess.run([sys.executable, "-P", "-X", "utf8", checkout / BUNDLE_DIR / "build.py",
-                        "--source-cache", ROOT / ".tooling/native-core/sources",
                         *(["--development"] if smoke_only else []),
                         "--target", "ethercat-core", "viewer-atomic"], cwd=checkout, check=True)
         manifest = stage_native(ROOT, checkout / "build/native", payload, sources)
@@ -296,7 +298,8 @@ def main():
         if not python.is_file():
             subprocess.run([sys.executable, "-m", "venv", str(env)], cwd=ROOT, check=True)
         subprocess.run([str(python), "-m", "pip", "install", "--only-binary=:all:",
-                        "-r", "requirements.txt", "pyinstaller==6.22.3"], cwd=ROOT, check=True)
+                        "--require-hashes", "-r", "viewer/requirements-build.txt"], cwd=ROOT, check=True)
+        subprocess.run([str(python), "-m", "pip", "check"], cwd=ROOT, check=True)
         subprocess.run([str(python), "-X", "utf8", __file__, "--assemble"], cwd=ROOT, check=True)
 
 

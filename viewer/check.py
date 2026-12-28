@@ -79,11 +79,10 @@ def inventory(*, strict=False, testing=False):
     sdks = sorted(p.name for p in (x86 / "Windows Kits/10/Include").glob("10.*") if (p / "um/Windows.h").is_file())
     report("Windows SDK", ", ".join(sdks) or "未检测到", lock["windows_sdk"] if strict else "已安装 Windows SDK",
            lock["windows_sdk"] in sdks if strict else bool(sdks))
-    for line in (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines():
-        if "==" in line and not line.lstrip().startswith("#"):
-            name, expected = line.strip().split("==", 1)
-            found = installed_package(name)
-            report(name, found, expected, found == expected)
+    from .dependencies import runtime_versions
+    for name, expected in runtime_versions(ROOT / "requirements.txt").items():
+        found = installed_package(name)
+        report(name, found, expected, found == expected)
     pytest_version = installed_package("pytest")
     report("pytest", pytest_version, "pytest 9.x", pytest_version.startswith("9."), optional=not testing)
     installed = (UI / "node_modules/.bin/vitest.cmd").is_file()

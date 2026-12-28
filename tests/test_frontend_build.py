@@ -165,7 +165,7 @@ def test_onefile_verifies_each_embedded_vue_file_and_excludes_node(project, npm_
 
 def test_application_manifest_lists_frontend_inputs_without_developer_installation(project):
     for name in ("launch.py", "build-windows.py", "EtherCAT-Viewer.spec", "requirements.txt", "THIRD-PARTY-NOTICES.md",
-                 "viewer/native/src/hardware.cpp", "viewer/settings.py", "viewer/static/images/modules/e1682.png",
+                 "viewer/requirements-build.txt", "viewer/native/src/hardware.cpp", "viewer/settings.py", "viewer/static/images/modules/e1682.png",
                  "viewer/static/vendor/LICENSE", "licenses/GPL-2.0.txt"):
         write(project / name, name.encode("utf-8"))
     inputs = onefile.application_inputs(project)
